@@ -29,8 +29,6 @@
 extern "C" {
 #endif
 
-// error-accumulation precision boost
-#define BEEPER_FIXEDPOINT_SCALE (16)
 // DC adjust buffer size
 #define BEEPER_DCADJ_BUFLEN (128)
 
@@ -46,6 +44,7 @@ typedef struct {
     int state;
     int period;
     int counter;
+    int sample_step;
     float base_volume;
     float volume;
     float sample;
@@ -88,8 +87,9 @@ void beeper_init(beeper_t* b, const beeper_desc_t* desc) {
     CHIPS_ASSERT(b && desc);
     CHIPS_ASSERT((desc->tick_hz > 0) && (desc->sound_hz > 0));
     *b = (beeper_t){
-        .period = (desc->tick_hz * BEEPER_FIXEDPOINT_SCALE) / desc->sound_hz,
-        .counter = b->period,
+        .period = desc->tick_hz,
+        .counter = desc->tick_hz,
+        .sample_step = desc->sound_hz,
         .base_volume = desc->base_volume,
         .volume = 1.0f,
     };
@@ -100,6 +100,11 @@ void beeper_reset(beeper_t* b) {
     b->state = 0;
     b->counter = b->period;
     b->sample = 0;
+    b->dcadj_sum = 0.0f;
+    b->dcadj_pos = 0;
+    for (unsigned i = 0; i < BEEPER_DCADJ_BUFLEN; ++i) {
+        b->dcadj_buf[i] = 0.0f;
+    }
 }
 
 /* DC adjustment filter from StSound, this moves an "offcenter"
@@ -117,7 +122,8 @@ static void _beeper_dcadjust(beeper_t* bp, float s) {
 bool beeper_tick(beeper_t* bp) {
     _beeper_dcadjust(bp, (float)bp->state * bp->volume * bp->base_volume);
     /* generate a new sample? */
-    bp->counter -= BEEPER_FIXEDPOINT_SCALE;
+    /* Use the exact clock ratio instead of rounding a period in CPU ticks. */
+    bp->counter -= bp->sample_step;
     if (bp->counter <= 0) {
         bp->counter += bp->period;
         bp->sample = bp->dcadj_sum / BEEPER_DCADJ_BUFLEN;

@@ -104,6 +104,7 @@ static bool dsk_parse_mgt_data(
     DskImage *image,
     char *error_buffer,
     size_t error_buffer_size) {
+    image->controller = DSK_INTERFACE_MGT;
     const uint8_t cylinders = image->data_size == MGT_80D_SIZE ? 80 : 40;
     const uint8_t sides = image->data_size == MGT_40S_SIZE ? 1 : 2;
     return dsk_parse_raw_data(
@@ -112,12 +113,14 @@ static bool dsk_parse_mgt_data(
 }
 
 static bool dsk_parse_trd_data(DskImage *image, char *error_buffer, size_t error_buffer_size) {
+    image->controller = DSK_INTERFACE_BETA;
     return dsk_parse_raw_data(
         image, 80, 2, 16, 256, TRD_TRACK_SIZE,
         error_buffer, error_buffer_size);
 }
 
 static bool dsk_parse_opd_data(DskImage *image, char *error_buffer, size_t error_buffer_size) {
+    image->controller = DSK_INTERFACE_OPUS;
     const uint8_t sides = image->data_size == OPD_40S_SIZE ? 1 : 2;
     return dsk_parse_raw_data(
         image, 40, sides, 18, 256, OPD_TRACK_SIZE,
@@ -637,6 +640,8 @@ static bool dsk_load_sad_data(
         return false;
     }
     free(raw);
+    /* The normalized buffer no longer contains the SAD header or layout. */
+    image->source_read_only = true;
     return true;
 }
 
@@ -925,6 +930,50 @@ bool dsk_load_data(
         image, data, data_size, error_buffer, error_buffer_size, false);
 }
 
+bool dsk_load_named_data(
+    DskImage *image, const uint8_t *data, size_t data_size, const char *name,
+    char *error_buffer, size_t error_buffer_size)
+{
+    const char *extension = name != NULL ? strrchr(name, '.') : NULL;
+    if (extension != NULL && _stricmp(extension, ".scl") == 0) {
+        return dsk_load_scl_data(image, data, data_size, error_buffer, error_buffer_size);
+    }
+    if (extension != NULL && _stricmp(extension, ".sad") == 0) {
+        return dsk_load_sad_data(image, data, data_size, error_buffer, error_buffer_size);
+    }
+    if (extension != NULL &&
+        (_stricmp(extension, ".d40") == 0 || _stricmp(extension, ".d80") == 0)) {
+        enum { DIDAKTIK_TRACK_SIZE = 9 * 512 };
+        const uint8_t cylinders = _stricmp(extension, ".d40") == 0 ? 40 : 80;
+        const size_t side_size = (size_t)cylinders * DIDAKTIK_TRACK_SIZE;
+        DskImage loaded;
+
+        if (data_size != side_size && data_size != 2 * side_size) {
+            snprintf(error_buffer, error_buffer_size, "Invalid Didaktik disk image size.");
+            return false;
+        }
+        dsk_init(&loaded);
+        loaded.data = malloc(data_size);
+        if (loaded.data == NULL) {
+            snprintf(error_buffer, error_buffer_size, "Out of memory loading Didaktik disk image.");
+            return false;
+        }
+        memcpy(loaded.data, data, data_size);
+        loaded.data_size = data_size;
+        loaded.controller = DSK_INTERFACE_DIDAKTIK;
+        if (!dsk_parse_raw_data(&loaded, cylinders, (uint8_t)(data_size / side_size),
+                                9, 512, DIDAKTIK_TRACK_SIZE, error_buffer, error_buffer_size)) {
+            dsk_discard(&loaded);
+            return false;
+        }
+        dsk_discard(image);
+        *image = loaded;
+        return true;
+    }
+    return dsk_load_data_ordered(image, data, data_size, error_buffer, error_buffer_size,
+                                 extension != NULL && _stricmp(extension, ".img") == 0);
+}
+
 bool dsk_load_file(
     DskImage *image,
     const char *path,
@@ -935,7 +984,6 @@ bool dsk_load_file(
     uint8_t *data;
     int64_t file_size;
     bool loaded;
-    const char *extension;
 
     if (path == NULL || path[0] == '\0') {
         snprintf(error_buffer, error_buffer_size, "No DSK path was provided.");
@@ -971,39 +1019,133 @@ bool dsk_load_file(
     }
     fclose(file);
 
-    extension = strrchr(path, '.');
-    if (extension != NULL && _stricmp(extension, ".scl") == 0) {
-        loaded = dsk_load_scl_data(image, data, (size_t)file_size, error_buffer, error_buffer_size);
-        if (loaded) {
-            snprintf(image->path, sizeof(image->path), "%s", path);
-        }
-        free(data);
-        return loaded;
-    }
-    if (extension != NULL && _stricmp(extension, ".sad") == 0) {
-        loaded = dsk_load_sad_data(image, data, (size_t)file_size, error_buffer, error_buffer_size);
-        if (loaded) {
-            snprintf(image->path, sizeof(image->path), "%s", path);
-        }
-        free(data);
-        return loaded;
-    }
-    {
-        const bool side_contiguous = extension != NULL &&
-            _stricmp(extension, ".img") == 0;
-        loaded = dsk_load_data_ordered(
-            image,
-            data,
-            (size_t)file_size,
-            error_buffer,
-            error_buffer_size,
-            side_contiguous);
-    }
+    loaded = dsk_load_named_data(image, data, (size_t)file_size, path,
+                                 error_buffer, error_buffer_size);
     free(data);
     if (loaded) {
         snprintf(image->path, sizeof(image->path), "%s", path);
     }
     return loaded;
+}
+
+bool dsk_create_blank(DskImage *image, char *error_buffer, size_t error_buffer_size)
+{
+    enum { TRACKS = 40, SECTORS = 9, SIZE = 512, TRACK_SIZE = 256 + SECTORS * SIZE };
+    const size_t size = 256 + TRACKS * TRACK_SIZE;
+    uint8_t *data = calloc(1, size);
+    if (data == NULL) {
+        snprintf(error_buffer, error_buffer_size, "Out of memory creating blank disk.");
+        return false;
+    }
+    memcpy(data, "MV - CPCEMU Disk-File\r\nDisk-Info\r\n", 34);
+    data[0x30] = TRACKS;
+    data[0x31] = 1;
+    data[0x32] = TRACK_SIZE & 255;
+    data[0x33] = TRACK_SIZE >> 8;
+    for (uint8_t c = 0; c < TRACKS; ++c) {
+        uint8_t *track = data + 256 + (size_t)c * TRACK_SIZE;
+        memcpy(track, "Track-Info\r\n", 12);
+        track[0x10] = c;
+        track[0x14] = 2;
+        track[0x15] = SECTORS;
+        track[0x16] = 0x2A;
+        track[0x17] = 0xE5;
+        for (uint8_t r = 0; r < SECTORS; ++r) {
+            uint8_t *id = track + 0x18 + 8 * r;
+            id[0] = c;
+            id[2] = r + 1;
+            id[3] = 2;
+        }
+        memset(track + 256, 0xE5, SECTORS * SIZE);
+    }
+    const bool loaded = dsk_load_data(image, data, size, error_buffer, error_buffer_size);
+    free(data);
+    return loaded;
+}
+
+bool dsk_format_track(DskImage *image, uint8_t cylinder, uint8_t head,
+                      const uint8_t *ids, uint8_t count, uint8_t fill)
+{
+    if (image == NULL || !image->inserted || image->source_read_only || ids == NULL)
+        return false;
+    DskTrack *track = dsk_find_track(image, cylinder, head);
+    if (track == NULL || count == 0 || count != track->sector_count)
+        return false;
+
+    /* The image stores the track in a fixed-size record. Validate the whole
+       layout before changing any sector or its saved ID. */
+    for (uint8_t i = 0; i < count; ++i) {
+        DskSector *sector = &track->sectors[i];
+        if (sector->descriptor == NULL || sector->data == NULL ||
+            sector->size != dsk_size_from_code(ids[i * 4 + 3]) ||
+            sector->stored_size != sector->size)
+            return false;
+    }
+    for (uint8_t i = 0; i < count; ++i) {
+        DskSector *sector = &track->sectors[i];
+        const uint8_t *id = ids + i * 4;
+        sector->c = id[0];
+        sector->h = id[1];
+        sector->r = id[2];
+        sector->n = id[3];
+        sector->st1 = 0;
+        sector->st2 = 0;
+        memcpy(sector->descriptor, id, 4);
+        sector->descriptor[4] = 0;
+        sector->descriptor[5] = 0;
+        memset(sector->data, fill, sector->size);
+    }
+    image->dirty = true;
+    return true;
+}
+
+bool dsk_write_track(DskImage *image, uint8_t cylinder, uint8_t head,
+                     const Wd1772TrackSector *sectors, unsigned count)
+{
+    if (image == NULL || !image->inserted || image->source_read_only || sectors == NULL)
+        return false;
+    DskTrack *track = dsk_find_track(image, cylinder, head);
+    if (track == NULL || count == 0 || count != track->sector_count)
+        return false;
+
+    DskSector *destinations[256] = {0};
+    for (unsigned i = 0; i < count; ++i) {
+        const Wd1772TrackSector *source = &sectors[i];
+        DskSector *target = &track->sectors[i];
+        if (target->descriptor == NULL) {
+            /* Raw images keep geometry and address marks implicit. */
+            target = dsk_find_sector(image, cylinder, head, source->id[2], source->id[3]);
+            if (target == NULL || target->c != source->id[0] ||
+                target->h != source->id[1] || source->deleted)
+                return false;
+        }
+        if (target->data == NULL || source->data == NULL ||
+            target->size != source->size || target->stored_size != source->size ||
+            source->size != dsk_size_from_code(source->id[3]))
+            return false;
+        for (unsigned previous = 0; previous < i; ++previous)
+            if (destinations[previous] == target) return false;
+        destinations[i] = target;
+    }
+
+    for (unsigned i = 0; i < count; ++i) {
+        DskSector *target = destinations[i];
+        const Wd1772TrackSector *source = &sectors[i];
+        memcpy(target->data, source->data, source->size);
+        target->c = source->id[0];
+        target->h = source->id[1];
+        target->r = source->id[2];
+        target->n = source->id[3];
+        target->st1 = 0;
+        target->st2 = source->deleted ? 0x40 : 0;
+        if (target->descriptor != NULL) {
+            memcpy(target->descriptor, source->id, 4);
+            target->descriptor[4] = target->st1;
+            target->descriptor[5] = target->st2;
+        }
+    }
+    image->dirty = true;
+    return true;
 }
 
 bool dsk_save_file(

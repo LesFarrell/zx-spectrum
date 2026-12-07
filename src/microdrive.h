@@ -17,6 +17,7 @@ typedef struct MicrodriveCartridge {
     size_t data_size;
     bool inserted;
     bool dirty;
+    bool raw;
     bool write_protected;
     bool source_read_only;
     char path[260];
@@ -70,6 +71,9 @@ int microdrive_first_empty(const MicrodriveBank *bank);
 bool microdrive_ready(void *user_data, uint8_t drive);
 bool microdrive_write_protected(void *user_data, uint8_t drive);
 uint32_t microdrive_length(void *user_data, uint8_t drive);
+uint8_t microdrive_raw_flags(void *user_data, uint8_t drive, uint32_t offset);
+void microdrive_raw_write(void *user_data, uint8_t drive, uint32_t offset,
+                          uint8_t value, bool has_data);
 uint8_t microdrive_read_byte(void *user_data, uint8_t drive, uint32_t offset);
 void microdrive_write_byte(void *user_data, uint8_t drive, uint32_t offset, uint8_t value);
 

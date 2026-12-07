@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="windows-1252"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Debugger</title><link rel="stylesheet" href="help.css"></head>
+<body>
+<nav aria-label="Manual"><a href="start.html">Help contents</a> | <a href="start.html#search">Search the manual</a></nav>
+<h1>Debugger</h1>
+<p>Open <strong>Tools &gt; Debugger</strong> or press <kbd>Ctrl+Shift+D</kbd>. Use it to pause the emulator, step through instructions, or stop at an address. It works on classic models and the Spectrum Next.</p>
+<nav class="page-topics" aria-label="On this page"><strong>On this page</strong><ul><li><a href="#stepping">Running and stepping</a></li><li><a href="#find-an-address">Find an address</a></li><li><a href="#read-the-debugger-panes">Read the debugger panes</a></li><li><a href="#breakpoints-and-watchpoints">Breakpoints and watchpoints</a></li><li><a href="#numbers-expressions-and-edits">Numbers, expressions, and edits</a></li></ul></nav>
+<h2 id="stepping">Running and stepping</h2>
+<table>
+<tr><th scope="col">Key</th><th scope="col">Action</th></tr>
+<tr><td>F1</td><td>Open Debugger Help in the default browser.</td></tr>
+<tr><td>F5</td><td>Run or pause.</td></tr>
+<tr><td>F11</td><td>Execute one instruction.</td></tr>
+<tr><td>F10</td><td>Step over calls, DJNZ, repeating block instructions and most RST instructions. RST 08h and RST 28h are single-stepped because they can consume inline data.</td></tr>
+<tr><td>Shift+F11</td><td>Step out of the current subroutine.</td></tr>
+<tr><td>Ctrl+Enter / Run To</td><td>Run until execution reaches the address in the address box.</td></tr>
+<tr><td>Ctrl+F10</td><td>Run to the selected disassembly line.</td></tr>
+<tr><td>Shift+Enter / Run @</td><td>Set PC to the address in the address box and run.</td></tr>
+</table>
+<p>To start paused at the entry point of your own program, use <a href="assembler.html#run">Assemble and Debug</a>.</p>
+<h2 id="find-an-address">Find an address</h2>
+<ul>
+  <li>Type an address and click <strong>Go</strong> or press <kbd>Enter</kbd>.</li>
+  <li>Use <kbd>Ctrl+P</kbd> for the program counter (PC) or <kbd>Ctrl+S</kbd> for the stack pointer (SP).</li>
+  <li>Use <kbd>PgUp</kbd> and <kbd>PgDn</kbd> to move by 256 bytes.</li>
+  <li>Enable <strong>Sync PC</strong> to follow the running program. Click <strong>Refresh</strong> to update the register and memory views.</li>
+</ul>
+<p>From the address box, <kbd>Ctrl+Home</kbd> jumps to PC and <kbd>Ctrl+End</kbd> jumps to SP. Use <kbd>Ctrl+PgUp</kbd> and <kbd>Ctrl+PgDn</kbd> to jump to the previous or next enabled execution breakpoint.</p>
+<h2 id="read-the-debugger-panes">Read the debugger panes</h2>
+<p>A blue highlighted line and arrow mark the current PC. A red circle marks an active breakpoint. The Registers pane shows CPU state, paging and recent stops. The Memory and Stack panes show bytes around the selected address and the stack pointer.</p>
+<p>The eight read-only checkboxes show the bits of the CPU's F register. Hover over a flag to see its name, or over another debugger control for a description of its action.</p>
+<h2 id="breakpoints-and-watchpoints">Breakpoints and watchpoints</h2>
+<p>An execution breakpoint stops before an instruction runs. A watchpoint stops when the program accesses memory or a port.</p>
+<ul>
+  <li>Click the margin next to an instruction to toggle a breakpoint there.</li>
+  <li>To use the address box, enter an address and press <kbd>F9</kbd> for a breakpoint or <kbd>Ctrl+W</kbd> for a write watchpoint.</li>
+  <li>Double-click a list entry to enable or disable it. Select an entry and press <kbd>Delete</kbd> or click <strong>Remove Sel</strong> to remove it.</li>
+</ul>
+<p>The emulator saves breakpoints and watchpoints with its settings.</p>
+<h3>Command examples</h3>
+<p>For more control, type a command in the command box and press <kbd>Enter</kbd> or click <strong>Do</strong>.</p>
+<table>
+<tr><th scope="col">Example</th><th scope="col">Action</th></tr>
+<tr><td><code>bp 8000</code></td><td>Stop before executing the instruction at 8000h.</td></tr>
+<tr><td><code>br 5C00 if VALUE&gt;3</code></td><td>Stop after an instruction reads a value above 3 at 5C00h.</td></tr>
+<tr><td><code>bw 4000-57FF</code></td><td>Stop after an instruction writes to the screen bitmap.</td></tr>
+<tr><td><code>bi 7FFE</code></td><td>Stop after an input from that exact 16-bit port.</td></tr>
+<tr><td><code>bo FE =04</code></td><td>Stop after writing 04h to a port with low byte FEh.</td></tr>
+<tr><td><code>bp 8000 hits 10</code></td><td>Stop on the tenth matching hit and each match after that.</td></tr>
+</table>
+<p>Use <code>bp ADDR</code> or <code>bx ADDR</code> for execution breakpoints, <code>br RANGE</code> and <code>bw RANGE</code> for memory reads and writes, and <code>bi PORT</code> and <code>bo PORT</code> for port input and output. A range can be a single address or <code>START-END</code>. Ports from <code>00</code> through <code>FF</code> match the low byte.</p>
+<p>Add <code>=VAL</code> to match read, write, or port data, <code>if COND</code> to test a condition, or <code>hits N</code> to set a hit threshold. For example, <code>bp 8000 if A=3 &amp;&amp; HL&gt;4000 hits 2</code> breaks when the condition has matched twice.</p>
+<p>Add <code>off</code> to create a disabled breakpoint. Use <code>en N</code>, <code>dis N</code>, <code>del N</code>, and <code>reset N</code> to enable, disable, remove, or reset the hit count for breakpoint number N. Each accepts <code>all</code> in place of N.</p>
+<h2 id="numbers-expressions-and-edits">Numbers, expressions, and edits</h2>
+<p>Addresses and values are hexadecimal by default. You can also write <code>$8000</code>, <code>0x8000</code>, <code>8000h</code>, binary <code>%1010</code>, or decimal <code>#32768</code>. Breakpoint numbers and hit counts are decimal.</p>
+<p>Conditions can use registers such as <code>A</code>, <code>AF</code>, <code>HL</code>, <code>SP</code>, <code>IX</code>, <code>IY</code>, <code>IXH</code>, <code>I</code>, <code>R</code>, and <code>AF'</code>, flags <code>ZF CF SF HF PF NF</code>, <code>ADDR</code> and <code>VALUE</code> for accesses, <code>PEEK(addr)</code> to read a byte, and <code>DPEEK(addr)</code> to read a little-endian word. The debugger supports <code>+ - * / % &amp; | ^ ~ &lt;&lt; &gt;&gt; == = != &lt; &lt;= &gt; &gt;= &amp;&amp; || !</code> in expressions.</p>
+<p>On the Spectrum Next, the debugger disassembles Z80N instructions. Use <code>NR(reg)</code> to read a Next register in a condition.</p>
+<p>Pause first to edit state at a known point. Use <code>REG=expr</code> or <code>poke ADDR B1 B2 ...</code> to edit registers or memory. Enter <code>HL=PEEK(5C00)+1</code> or <code>HL=4000</code> to set a register, <code>PC=8000</code> to move the program counter, or <code>poke 8000 3E 01 C9</code> to write bytes through the current memory map.</p>
+<p><a href="start.html">Getting started</a> | <a href="assembler.html">Assembler</a></p>
+</body></html>

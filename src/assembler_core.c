@@ -1237,18 +1237,36 @@ static bool app_assemble_write_bytes(
     }
     if (ctx->pass == 2 && ctx->write_to_machine)
     {
-        if (ctx->app->machine_kind == APP_MACHINE_NEXT)
+        const size_t max_writes = SIZE_MAX / sizeof(*ctx->writes);
+        if (length > max_writes - ctx->write_count)
         {
-            /* Write through the Next's current MMU mapping, as the CPU would. */
-            for (size_t i = 0; i < length; ++i)
+            snprintf(error_buffer, error_buffer_size, "Assembly output is too large.");
+            return false;
+        }
+        const size_t required = ctx->write_count + length;
+        if (required > ctx->write_capacity)
+        {
+            size_t capacity = ctx->write_capacity <= max_writes / 2
+                                  ? ctx->write_capacity * 2 : max_writes;
+            if (capacity < required)
             {
-                next_machine_write_memory(&ctx->app->next, (uint16_t)(ctx->address + i), bytes[i]);
+                capacity = required;
             }
+            AssemblerWrite *writes = realloc(ctx->writes, capacity * sizeof(*writes));
+            if (writes == NULL)
+            {
+                snprintf(error_buffer, error_buffer_size, "Out of memory staging assembler output.");
+                return false;
+            }
+            ctx->writes = writes;
+            ctx->write_capacity = capacity;
         }
-        else
+        for (size_t i = 0; i < length; ++i)
         {
-            mem_write_range(&ctx->app->spec.machine.mem, ctx->address, bytes, (uint32_t)length);
+            ctx->writes[ctx->write_count + i] =
+                (AssemblerWrite){(uint16_t)(ctx->address + i), bytes[i]};
         }
+        ctx->write_count = required;
     }
     next_address = (size_t)ctx->address + length;
     if (next_address == 0x10000u)
@@ -2884,7 +2902,6 @@ static bool app_assemble_source(
     bool success;
 
     memset(&ctx, 0, sizeof(ctx));
-    ctx.app = app;
     ctx.start_address = start_address;
     ctx.address = start_address;
     ctx.pass = 1;
@@ -3004,10 +3021,29 @@ static bool app_assemble_source(
                 sizeof(final_error));
             snprintf(status_buffer, status_buffer_size, "%s", final_error);
             free(mutable_source);
+            free(ctx.writes);
             return false;
         }
     }
     free(mutable_source);
+
+    /* Commit in source order, including overlapping ORG and MMU aliases. */
+    if (write_to_machine)
+    {
+        for (size_t i = 0; i < ctx.write_count; ++i)
+        {
+            const AssemblerWrite write = ctx.writes[i];
+            if (app->machine_kind == APP_MACHINE_NEXT)
+            {
+                next_machine_write_memory(&app->next, write.address, write.value);
+            }
+            else
+            {
+                mem_wr(&app->spec.machine.mem, write.address, write.value);
+            }
+        }
+    }
+    free(ctx.writes);
 
     snprintf(
         status_buffer,

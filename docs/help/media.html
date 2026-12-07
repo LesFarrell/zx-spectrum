@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="windows-1252"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Tapes, disks and snapshots</title><link rel="stylesheet" href="help.css"></head>
+<body>
+<nav aria-label="Manual"><a href="start.html">Help contents</a> | <a href="start.html#search">Search the manual</a></nav>
+<h1>Tapes, disks and snapshots</h1>
+<nav class="page-topics" aria-label="On this page"><strong>On this page</strong><ul><li><a href="#tape">Tape</a></li><li><a href="#floppy-disks">Floppy disks</a></li><li><a href="#microdrives">Microdrives</a></li><li><a href="#snapshots-and-screens">Snapshots and screens</a></li><li><a href="#zip-archives">ZIP archives</a></li></ul></nav>
+<h2 id="tape">Tape</h2>
+<p>Choose <strong>Tape &gt; Open Tape</strong> to insert a TAP, TZX or PZX file.</p>
+<ul>
+  <li><strong>Classic models with auto-load off</strong> Use <code>LOAD ""</code> in BASIC or select the 128K Tape Loader.</li>
+  <li><strong>Custom loaders</strong> Start the loader in the emulated machine and press <kbd>F3</kbd> to play the tape. On classic models, <strong>Use Fast Tape Loading</strong> speeds up pulse playback.</li>
+  <li><strong>Spectrum Next</strong> Opening a tape leaves the current program running, with tape playback stopped.</li>
+</ul>
+<p>Standard tape blocks can load quickly through the Spectrum ROM loader.</p>
+<p>Use <strong>Save BASIC Program to Tape</strong> or <strong>Save RAM to Tape</strong> to export TAP files on classic models. <strong>Record Cassette Output</strong> captures guest cassette output to TZX. Choose the recording command again when finished.</p>
+<h2 id="floppy-disks">Floppy disks</h2>
+<p>Use <strong>Disk &gt; Open Drive 1</strong> to select the controller and reset to a compatible classic machine. Then use <strong>Open Drive 2</strong> for another image compatible with that controller. The command-line option <code>--disk2=path</code> opens the second drive at startup.</p>
+<table>
+<tr><th scope="col">Image</th><th scope="col">Controller ROM in <code>roms</code></th></tr>
+<tr><td>Standard or extended DSK</td><td><code>plus3.rom</code></td></tr>
+<tr><td>MGT or compatible IMG</td><td><code>plusd.rom</code> or <code>disciple.rom</code></td></tr>
+<tr><td>TRD or SCL</td><td><code>trdos.rom</code></td></tr>
+<tr><td>D40 or D80</td><td><code>didaktik80.rom</code></td></tr>
+<tr><td>OPD or OPU</td><td><code>opus.rom</code></td></tr>
+</table>
+<p>The loader also recognises SAD, SDF, FDI, UDI and normal TD0. Controller selection depends on the image's format and geometry. SCL, SAD, UDI and TD0 are read-only.</p>
+<p>Choose <strong>Create Blank +3 Disk</strong> to make a writable DSK. To save changes to a writable image, use <strong>Save Drive 1</strong> or <strong>Save Drive 2</strong>.</p>
+<h2 id="microdrives">Microdrives</h2>
+<p>Use <strong>Microdrive</strong> to insert, save, or eject MDR and RMD cartridges. Install <code>Interface1-v2.rom</code> in <code>roms</code> and select a compatible 48K, 128K, or +2 model. The <strong>Interface 1 Serial</strong> submenu connects guest serial input and output to files.</p>
+<h2 id="snapshots-and-screens">Snapshots and screens</h2>
+<p>Open SNA, Z80 and SZX snapshots through <strong>File</strong>. On classic machines, <strong>Save Snapshot</strong> exports Z80 or SZX for all five models and SNA for 48K, 128K and +2. Use SZX or Z80 to preserve +2A and +3 paging.</p>
+<p><strong>Save Screen</strong> exports the currently displayed RAM bank as SCR. A standard screen is 6,912 bytes. ULAplus and Timex modes can produce larger files containing palette or screen data.</p>
+<h2 id="zip-archives">ZIP archives</h2>
+<p>Open a ZIP through <strong>File &gt; Open Media or Snapshot</strong>. The emulator accepts stored and Deflate entries and offers a choice when more than one supported file is present. Floppy and Microdrive images opened from ZIP are read-only.</p>
+<p><a href="start.html">Getting started</a></p>
+</body></html>

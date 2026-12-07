@@ -5,13 +5,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
-struct NextMachine;
-
 enum {
     NEXT_COPPER_MAX_INSTRUCTIONS = 1024,
-    NEXT_COPPER_RAM_BYTES = NEXT_COPPER_MAX_INSTRUCTIONS * 2,
-    NEXT_COPPER_CLOCKS_PER_HCOUNT = 4,
-    NEXT_COPPER_HCOUNT_ORIGIN = 12
+    NEXT_COPPER_RAM_BYTES = NEXT_COPPER_MAX_INSTRUCTIONS * 2
 };
 
 typedef enum NextCopperOp {
@@ -42,7 +38,6 @@ typedef struct NextCopper {
     bool restart_pending;
     uint16_t pc;
     bool stopped;
-    uint16_t last_scanline;
 } NextCopper;
 
 void next_copper_init(NextCopper *copper);
@@ -51,12 +46,7 @@ void next_copper_write_data(NextCopper *copper, uint8_t value);
 void next_copper_set_write_ptr_low(NextCopper *copper, uint8_t value);
 void next_copper_set_write_ptr_high_and_mode(NextCopper *copper, uint8_t value);
 bool next_copper_idle(const NextCopper *copper);
-int next_copper_step(
-    struct NextMachine *machine,
-    NextCopper *copper,
-    uint16_t scanline,
-    uint16_t hcount,
-    int max_clocks
-);
+NextCopperInstruction next_copper_step(
+    NextCopper *copper, uint16_t scanline, uint16_t clock);
 
 #endif

@@ -35,9 +35,6 @@ enum {
     NEXT_DISPLAY_MAX_WIDTH = 640,
     NEXT_DISPLAY_HEIGHT = 256,
     NEXT_FRAME_TSTATES = 69888,
-    NEXT_FRAME_LINES = 312,
-    NEXT_LINE_TSTATES = 224,
-    NEXT_COPPER_COLUMNS_PER_LINE = 448,
     NEXT_TILEMAP_MAX_WIDTH = 640,
     NEXT_AUDIO_MAX_SAMPLES = 1024
 };
@@ -65,6 +62,26 @@ typedef struct NextNexLoadResult {
 /* The Next is deliberately a separate machine from the classic Spectrum
    wrapper. Its 2 MB RAM, MMU, registers, ROMs and media lifetime do not alter
    zx_t or the snapshot layout used by the Sinclair models. */
+typedef struct NextCtcChannel {
+    uint16_t count;
+    uint16_t constant;
+    uint8_t control;
+    uint8_t prescaler;
+    bool awaiting_constant;
+    bool awaiting_trigger;
+    bool running;
+    bool trigger_high;
+} NextCtcChannel;
+
+typedef struct NextUlaCell {
+    uint8_t pixels[2];
+    uint8_t attributes[2];
+    uint8_t scroll;
+    uint8_t timex;
+    uint8_t column, row;
+    bool shadow;
+} NextUlaCell;
+
 typedef struct NextMachine {
     z80_t cpu;
     kbd_t keyboard;
@@ -72,11 +89,36 @@ typedef struct NextMachine {
     ay38910_t ay[3];
     uint64_t cpu_pins;
     uint64_t ticks;
+    uint64_t tape_ticks; /* Monotonic 3.5 MHz clock, including DMA stalls. */
+    bool (*tape_input)(void *user_data, uint64_t ticks);
+    void (*tape_output)(void *user_data, bool level, uint64_t ticks);
+    bool mic_level;
+    void *tape_user_data;
+    bool (*tape_load_trap)(void *user_data, struct NextMachine *machine);
     uint64_t frame_count;
     uint32_t frame_tstate;
+    unsigned raster_subcycle;
+    unsigned raster_dots;
+    unsigned raster_lines;
+    unsigned raster_paper_row;
+    unsigned raster_timing;
+    unsigned ula_fetch_clock, ula_fetch_index, ula_fetch_phase;
+    unsigned ula_float_clock;
+    uint8_t ula_float_byte;
+    NextUlaCell ula_cells[2][32];
+    unsigned raster_irq_dot;
     int int_counter;
     uint64_t line_int_offset_tstates;
     bool line_int_pending;
+    uint8_t uart_int_pending;
+    uint8_t uart_int_levels;
+    uint64_t uart_int_until;
+    NextCtcChannel ctc[4];
+    uint8_t ctc_clocked;
+    uint8_t ctc_output;
+    uint8_t ctc_pending;
+    uint64_t ctc_int_until;
+    uint16_t im2_in_service;
     bool frame_int_disabled;
     int cpu_speed_multiplier;
     int audio_cpu_divider;
@@ -102,8 +144,15 @@ typedef struct NextMachine {
     NextDma dma;
     NextCopper copper_state;
     int copper_debt;
+    unsigned raster_span_start;
+    unsigned raster_line_offset;
+    bool raster_wide_frame;
     NextSpriteEngine sprites;
     NextSdCard sd_card;
+    NextSdCard sd_card_2;
+    uint8_t sd_chip_select;
+    uint8_t contention_wait, ula_bus_latch;
+    bool ula_contention_disabled;
     NextRtc rtc;
     NextWifi *wifi;
     uint8_t *ram;
@@ -111,6 +160,7 @@ typedef struct NextMachine {
     uint8_t divmmc_rom[NEXT_BOOT_ROM_SIZE];
     uint8_t divmmc_ram[16 * NEXT_BOOT_ROM_SIZE];
     uint8_t alt_rom[2][NEXT_NEX_BANK_SIZE];
+    uint8_t sram_divmmc_upper[NEXT_BOOT_ROM_SIZE];
     /* 8K Multiface ROM followed by its 8K RAM (SRAM config page 5). */
     uint8_t multiface_mem[NEXT_MULTIFACE_SIZE];
     uint8_t loader_rom[NEXT_BOOT_ROM_SIZE];
@@ -121,6 +171,9 @@ typedef struct NextMachine {
     uint8_t config_page;
     bool divmmc_automap;
     bool divmmc_automap_pending;
+    bool divmmc_nmi_active;
+    bool nmi_ack_pending;
+    uint64_t m1_button_until, drive_button_until;
     uint8_t divmmc_control;
     bool multiface_paged;
     bool multiface_nmi_active;
@@ -147,7 +200,10 @@ typedef struct NextMachine {
     uint8_t layer2_map_control;
     uint8_t layer2_map_offset;
     uint8_t border_color;
-    uint8_t joystick_mask;
+    uint16_t joystick_mask[2];
+    uint8_t joystick_keys[2][12];
+    uint8_t mouse_x, mouse_y, mouse_buttons, mouse_wheel;
+    int mouse_x_remainder, mouse_y_remainder;
     uint8_t palette[NEXT_NEX_PALETTE_SIZE];
     uint16_t hw_palette[8][256];
     uint8_t hw_palette_priority[8][256];
@@ -190,6 +246,8 @@ bool next_machine_load_loader_rom_data(
 );
 void next_machine_discard(NextMachine *machine);
 void next_machine_reset(NextMachine *machine);
+void next_machine_press_nmi(NextMachine *machine);
+void next_machine_press_drive(NextMachine *machine);
 void next_machine_configure_audio(
     NextMachine *machine,
     chips_audio_callback_t callback,
@@ -217,16 +275,23 @@ bool next_machine_open_sd_image(
 );
 
 uint8_t next_machine_read_memory(const NextMachine *machine, uint16_t address);
+uint8_t next_machine_read_sram(NextMachine *machine, uint32_t address);
+void next_machine_write_sram(NextMachine *machine, uint32_t address, uint8_t value);
 void next_machine_write_memory(NextMachine *machine, uint16_t address, uint8_t value);
 uint8_t next_machine_read_nextreg(const NextMachine *machine, uint8_t reg);
 void next_machine_write_nextreg(NextMachine *machine, uint8_t reg, uint8_t value);
 uint8_t next_machine_read_port(NextMachine *machine, uint16_t port);
 void next_machine_write_port(NextMachine *machine, uint16_t port, uint8_t value);
 void next_machine_exec_frame(NextMachine *machine);
+double next_machine_frame_duration_ms(const NextMachine *machine);
+uint32_t next_machine_base_clock_hz(const NextMachine *machine);
 void next_machine_render_frame(NextMachine *machine);
 void next_machine_key_down(NextMachine *machine, int key_code);
 void next_machine_key_up(NextMachine *machine, int key_code);
-void next_machine_set_joystick_mask(NextMachine *machine, uint8_t mask);
+void next_machine_set_joystick_mask(NextMachine *machine, unsigned port, uint16_t mask);
+void next_machine_move_mouse(NextMachine *machine, int dx, int dy);
+void next_machine_set_mouse_buttons(NextMachine *machine, uint8_t buttons);
+void next_machine_scroll_mouse(NextMachine *machine, int steps);
 void next_machine_set_host_networking(NextMachine *machine, bool enabled);
 bool next_machine_host_networking_enabled(const NextMachine *machine);
 

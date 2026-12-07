@@ -80,10 +80,120 @@ static bool fake_write(void *user_data, uint8_t drive, uint8_t track,
 {
     FakeFdc *fake = (FakeFdc *)user_data;
     (void)drive; (void)track; (void)side; (void)sector;
+    if (buffer == NULL && data_size == 0) return true;
     if (data_size != sizeof(fake->bytes)) return false;
     memcpy(fake->bytes, buffer, sizeof(fake->bytes));
     fake->writes++;
     return true;
+}
+
+static bool fake_sector_position(void *user_data, uint8_t drive, uint8_t track,
+    uint8_t side, uint8_t sector, unsigned *index, unsigned *count)
+{
+    (void)user_data; (void)drive; (void)track; (void)side; (void)sector;
+    *index = 1;
+    *count = 2;
+    return true;
+}
+
+static bool fake_two_sector_read(void *user_data, uint8_t drive, uint8_t track,
+    uint8_t side, uint8_t sector, uint8_t *buffer, uint32_t buffer_size,
+    uint32_t *data_size)
+{
+    return sector >= 1 && sector <= 2 &&
+        fake_read(user_data, drive, track, side, sector, buffer, buffer_size, data_size);
+}
+
+static bool fake_read_id(void *user_data, uint8_t drive, uint8_t track,
+    uint8_t side, uint8_t index, uint8_t id[4], bool *deleted)
+{
+    (void)user_data;
+    if (drive != 0 || index >= 2) return false;
+    id[0] = track;
+    id[1] = side;
+    id[2] = index + 1;
+    id[3] = 2;
+    if (deleted != NULL) *deleted = index == 1;
+    return true;
+}
+
+static bool fake_track_read(void *user_data, uint8_t drive, uint8_t track,
+    uint8_t side, uint8_t sector, uint8_t *buffer, uint32_t buffer_size,
+    uint32_t *data_size)
+{
+    (void)user_data; (void)track; (void)side;
+    if (drive != 0 || sector < 1 || sector > 2 || buffer_size < 512) return false;
+    memset(buffer, sector, 512);
+    *data_size = 512;
+    return true;
+}
+
+static bool fake_write_track(void *user_data, uint8_t drive, uint8_t track,
+    uint8_t side, const Wd1772TrackSector *sectors, unsigned count)
+{
+    FakeFdc *fake = user_data;
+    if (drive != 0 || track != 0 || side != 0 || count != 1 ||
+        sectors[0].id[2] != 1 || sectors[0].size != 128 || sectors[0].deleted)
+        return false;
+    memcpy(fake->bytes, sectors[0].data, sizeof(fake->bytes));
+    ++fake->writes;
+    return true;
+}
+
+static void test_wd1772_extended_commands(void)
+{
+    FakeFdc fake = {{1, 2, 3, 4}, 0};
+    Wd1772 fdc;
+    wd1772_init(&fdc, fake_two_sector_read, fake_write, &fake);
+    fdc.read_id = fake_read_id;
+    wd1772_write_register(&fdc, 0, 0x90);
+    for (uint8_t sector = 1; sector <= 2; ++sector) {
+        CHECK(wd1772_read_register(&fdc, 2) == sector);
+        for (unsigned i = 0; i < sizeof(fake.bytes); ++i)
+            CHECK(wd1772_read_register(&fdc, 3) == fake.bytes[i]);
+    }
+    CHECK(wd1772_read_register(&fdc, 2) == 3);
+    CHECK(wd1772_read_register(&fdc, 0) == 0x10);
+
+    wd1772_write_register(&fdc, 2, 1);
+    wd1772_write_register(&fdc, 0, 0xB0);
+    for (unsigned i = 0; i < 8; ++i) wd1772_write_register(&fdc, 3, (uint8_t)i);
+    CHECK(fake.writes == 2 && fake.bytes[0] == 4 && fake.bytes[3] == 7);
+    CHECK(wd1772_read_register(&fdc, 0) == 0x10);
+
+    wd1772_write_register(&fdc, 0, 0xC0);
+    const uint8_t address[] = {0, 0, 1, 2, 0xCA, 0x6F};
+    for (unsigned i = 0; i < sizeof(address); ++i)
+        CHECK(wd1772_read_register(&fdc, 3) == address[i]);
+    CHECK(wd1772_read_register(&fdc, 0) == 0);
+
+    fdc.read_sector = fake_track_read;
+    wd1772_write_register(&fdc, 0, 0xE0);
+    for (unsigned i = 0; i < 6250; ++i) {
+        const uint8_t value = wd1772_read_register(&fdc, 3);
+        switch (i) {
+            case 0: case 6249: CHECK(value == 0x4E); break;
+            case 75: CHECK(value == 0xFE); break;
+            case 78: CHECK(value == 1); break;
+            case 119: CHECK(value == 0xFB); break;
+            case 120: CHECK(value == 1); break;
+            case 713: CHECK(value == 0xF8); break;
+            default: break;
+        }
+    }
+    CHECK(wd1772_read_register(&fdc, 0) == 0);
+
+    fdc.write_track = fake_write_track;
+    wd1772_write_register(&fdc, 0, 0xF0);
+    const uint8_t format[] = {0xF5, 0xF5, 0xF5, 0xFE, 0, 0, 1, 0, 0xF7,
+                              0x4E, 0xF5, 0xF5, 0xF5, 0xFB};
+    for (unsigned i = 0; i < sizeof(format); ++i) wd1772_write_register(&fdc, 3, format[i]);
+    for (unsigned i = 0; i < 128; ++i) wd1772_write_register(&fdc, 3, 0xE5);
+    wd1772_write_register(&fdc, 3, 0xF7);
+    for (unsigned i = sizeof(format) + 131; i < 6250; ++i)
+        wd1772_write_register(&fdc, 3, 0x4E);
+    CHECK(fake.writes == 3 && fake.bytes[0] == 0xE5);
+    CHECK(wd1772_read_register(&fdc, 0) == 0);
 }
 
 static void test_disk(void)
@@ -214,6 +324,75 @@ static void test_mgt_file_support(void)
     }
 }
 
+static void test_blank_disk_format(void)
+{
+    const char *path = "build/tests/test-blank-plus3.dsk";
+    DskImage image = {0};
+    DskImage reloaded = {0};
+    uint8_t ids[9 * 4] = {0};
+    char error[256] = {0};
+
+    if (!dsk_create_blank(&image, error, sizeof(error))) {
+        CHECK(false);
+        return;
+    }
+    for (uint8_t i = 0; i < 9; ++i) {
+        ids[i * 4 + 2] = (uint8_t)(0xC1 + i);
+        ids[i * 4 + 3] = 2;
+    }
+    CHECK(!dsk_format_track(&image, 0, 0, ids, 8, 0));
+    CHECK(!image.dirty && image.tracks[0].sectors[0].r == 1);
+    CHECK(dsk_format_track(&image, 0, 0, ids, 9, 0xA5));
+    CHECK(image.dirty && image.tracks[0].sectors[0].r == 0xC1);
+    uint8_t track_data[512];
+    Wd1772TrackSector sectors[9] = {0};
+    memset(track_data, 0x5A, sizeof(track_data));
+    for (unsigned i = 0; i < 9; ++i) {
+        memcpy(sectors[i].id, ids + 4 * i, 4);
+        sectors[i].data = track_data;
+        sectors[i].size = sizeof(track_data);
+    }
+    sectors[8].size--;
+    CHECK(!dsk_write_track(&image, 0, 0, sectors, 9));
+    CHECK(image.tracks[0].sectors[0].data[0] == 0xA5);
+    sectors[8].size++;
+    sectors[8].deleted = true;
+    CHECK(dsk_write_track(&image, 0, 0, sectors, 9));
+    snprintf(image.path, sizeof(image.path), "%s", path);
+    if (dsk_save_file(&image, error, sizeof(error)) &&
+        dsk_load_file(&reloaded, path, error, sizeof(error))) {
+        CHECK(!image.dirty && !reloaded.dirty);
+        CHECK(reloaded.tracks[0].sectors[0].r == 0xC1);
+        CHECK(reloaded.tracks[0].sectors[8].data[511] == 0x5A);
+        CHECK(reloaded.tracks[0].sectors[8].st2 == 0x40);
+    }
+    else {
+        CHECK(false);
+    }
+    dsk_discard(&reloaded);
+    dsk_discard(&image);
+    remove(path);
+}
+
+static void test_named_disk_geometry(void)
+{
+    /* A single-sided D80 has the same byte length as a double-sided OPD. */
+    static uint8_t data[368640];
+    DskImage image;
+    char error[256] = {0};
+
+    dsk_init(&image);
+    CHECK(dsk_load_named_data(&image, data, sizeof(data), "test.d80", error, sizeof(error)));
+    CHECK(image.controller == DSK_INTERFACE_DIDAKTIK);
+    CHECK(image.cylinder_count == 80 && image.side_count == 1);
+    CHECK(dsk_load_named_data(&image, data, sizeof(data), "test.opd", error, sizeof(error)));
+    CHECK(image.controller == DSK_INTERFACE_OPUS);
+    CHECK(image.cylinder_count == 40 && image.side_count == 2);
+    CHECK(!dsk_load_named_data(&image, data, sizeof(data) - 1, "bad.d80", error, sizeof(error)));
+    CHECK(image.controller == DSK_INTERFACE_OPUS);
+    dsk_discard(&image);
+}
+
 static void test_wd1772(void)
 {
     FakeFdc fake = {{1, 2, 3, 4}, 0};
@@ -222,6 +401,8 @@ static void test_wd1772(void)
     wd1772_init(&fdc, fake_read, fake_write, &fake);
     wd1772_write_register(&fdc, 0, 0x80);
     CHECK((wd1772_read_register(&fdc, 0) & 3) == 3);
+    wd1772_write_register(&fdc, 0, 0x00);
+    CHECK((wd1772_read_register(&fdc, 0) & 3) == 3);
     for (size_t i = 0; i < sizeof(values); ++i)
         values[i] = wd1772_read_register(&fdc, 3);
     CHECK(memcmp(values, fake.bytes, sizeof(values)) == 0);
@@ -229,11 +410,77 @@ static void test_wd1772(void)
     for (size_t i = 0; i < sizeof(values); ++i)
         wd1772_write_register(&fdc, 3, (uint8_t)(9 + i));
     CHECK(fake.writes == 1 && fake.bytes[0] == 9 && fake.bytes[3] == 12);
+    wd1772_write_register(&fdc, 0, 0xA0);
+    wd1772_write_register(&fdc, 3, 0xFF);
+    wd1772_write_register(&fdc, 0, 0xD0);
+    CHECK((wd1772_read_register(&fdc, 0) & 3) == 0);
+    CHECK(fake.writes == 1);
     wd1772_write_register(&fdc, 1, 5);
     wd1772_write_register(&fdc, 0, 0x40);
-    CHECK(wd1772_read_register(&fdc, 1) == 6);
+    CHECK(wd1772_read_register(&fdc, 1) == 5);
+    CHECK(fdc.head_track[0] == 1);
     wd1772_write_register(&fdc, 0, 0x20);
-    CHECK(wd1772_read_register(&fdc, 1) == 7);
+    CHECK(wd1772_read_register(&fdc, 1) == 5);
+    CHECK(fdc.head_track[0] == 2);
+    wd1772_write_register(&fdc, 0, 0x31);
+    CHECK(wd1772_read_register(&fdc, 1) == 6 && fdc.head_track[0] == 3);
+    wd1772_write_register(&fdc, 0, 0x51);
+    CHECK(wd1772_read_register(&fdc, 1) == 7 && fdc.head_track[0] == 4);
+    wd1772_write_register(&fdc, 0, 0x60);
+    CHECK(wd1772_read_register(&fdc, 1) == 7 && fdc.head_track[0] == 3);
+    wd1772_write_register(&fdc, 0, 0x71);
+    CHECK(wd1772_read_register(&fdc, 1) == 6 && fdc.head_track[0] == 2);
+    wd1772_write_register(&fdc, 0, 0x80);
+    CHECK(wd1772_read_register(&fdc, 0) == 0x10);
+    wd1772_write_register(&fdc, 1, 2);
+    wd1772_write_register(&fdc, 0, 0x80);
+    CHECK(wd1772_read_register(&fdc, 0) == 3);
+    wd1772_write_register(&fdc, 0, 0xD0);
+
+    wd1772_set_drive(&fdc, 1, 1);
+    wd1772_write_register(&fdc, 0, 0x00);
+    CHECK(wd1772_read_register(&fdc, 0) == 4);
+    CHECK(fdc.head_track[0] == 2 && fdc.head_track[1] == 0);
+    wd1772_write_register(&fdc, 3, 4);
+    wd1772_write_register(&fdc, 0, 0x10);
+    CHECK(wd1772_read_register(&fdc, 1) == 4 && fdc.head_track[1] == 4);
+    wd1772_set_drive(&fdc, 0, 0);
+    wd1772_write_register(&fdc, 0, 0x71);
+    wd1772_write_register(&fdc, 0, 0x71);
+    CHECK(wd1772_read_register(&fdc, 1) == 2 && fdc.head_track[0] == 0);
+    wd1772_write_register(&fdc, 0, 0x71);
+    CHECK(wd1772_read_register(&fdc, 1) == 0 && fdc.head_track[0] == 0);
+
+    wd1772_reset(&fdc);
+    wd1772_sync(&fdc, 100, 3500000);
+    wd1772_write_register(&fdc, 0, 0x80);
+    wd1772_sync(&fdc, 211, 3500000);
+    CHECK(wd1772_read_register(&fdc, 0) == 1);
+    wd1772_sync(&fdc, 212, 3500000);
+    CHECK(wd1772_request_lines(&fdc) == 0x40);
+    CHECK(wd1772_read_register(&fdc, 3) == 9);
+    CHECK(wd1772_request_lines(&fdc) == 0);
+    wd1772_sync(&fdc, 436, 3500000); /* Miss the second byte. */
+    CHECK(wd1772_read_register(&fdc, 0) == 7);
+    CHECK(wd1772_read_register(&fdc, 3) == 11);
+    wd1772_sync(&fdc, 548, 3500000);
+    CHECK(wd1772_read_register(&fdc, 3) == 12);
+    CHECK(wd1772_request_lines(&fdc) == 0x80);
+    CHECK(wd1772_read_register(&fdc, 0) == 4);
+    CHECK(wd1772_request_lines(&fdc) == 0);
+
+    wd1772_reset(&fdc);
+    fdc.sector_position = fake_sector_position;
+    wd1772_sync(&fdc, 200, 3500000);
+    wd1772_write_register(&fdc, 0, 0xA0);
+    wd1772_sync(&fdc, 350111, 3500000); /* Half of a revolution plus one byte. */
+    CHECK(wd1772_read_register(&fdc, 0) == 1);
+    wd1772_sync(&fdc, 350112, 3500000);
+    CHECK(wd1772_request_lines(&fdc) == 0x40);
+    wd1772_write_register(&fdc, 3, 0xAA);
+    wd1772_sync(&fdc, 350560, 3500000);
+    CHECK(fake.writes == 2 && fake.bytes[0] == 0xAA && fake.bytes[3] == 0);
+    CHECK(wd1772_read_register(&fdc, 0) == 4);
 }
 
 static void test_tape(void)
@@ -292,6 +539,32 @@ static void test_microdrive(void)
     remove(path);
 }
 
+static void test_raw_microdrive(void)
+{
+    uint8_t image[256 + 2 * 16] = {0};
+    MicrodriveBank bank = {0};
+    char error[256] = {0};
+    memcpy(image, "RAWMDV", 6);
+    memcpy(image + 37, "Spectrum", 8);
+    image[256 + 16 + 3] = 3; /* A bad data position must survive a write. */
+    if (!microdrive_load_data(&bank, 0, image, sizeof(image), "test.rmd",
+                             false, error, sizeof(error))) {
+        CHECK(false);
+        return;
+    }
+    CHECK(microdrive_length(&bank, 0) == 16 && microdrive_raw_flags(&bank, 0, 3) == 3);
+    microdrive_raw_write(&bank, 0, 3, 0xAB, true);
+    CHECK(microdrive_read_byte(&bank, 0, 3) == 0);
+    microdrive_raw_write(&bank, 0, 4, 0xAB, true);
+    CHECK(microdrive_read_byte(&bank, 0, 4) == 0xAB && microdrive_raw_flags(&bank, 0, 4) == 1);
+    microdrive_raw_write(&bank, 0, 4, 0, false);
+    CHECK(microdrive_raw_flags(&bank, 0, 4) == 0);
+    CHECK(!microdrive_load_data(&bank, 0, image, sizeof(image) - 1, "broken.rmd",
+                               false, error, sizeof(error)));
+    CHECK(microdrive_length(&bank, 0) == 16);
+    microdrive_bank_discard(&bank);
+}
+
 static void test_z80_core(void)
 {
     static const uint8_t program[] = {
@@ -344,10 +617,14 @@ int main(void)
     test_disk();
     test_mgt_layout();
     test_mgt_file_support();
+    test_named_disk_geometry();
+    test_blank_disk_format();
     test_wd1772();
+    test_wd1772_extended_commands();
     test_tape();
     test_inflate_and_zip();
     test_microdrive();
+    test_raw_microdrive();
     test_z80_core();
     if (failures != 0) {
         fprintf(stderr, "%d test checks failed.\n", failures);

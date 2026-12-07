@@ -9,12 +9,16 @@ Spectrum Next, and includes a debugger, an assembler, and a poke tool.
 
 ## Documentation
 
+- [Offline manual source](docs/help/start.html) - getting started, media,
+  shortcuts, tools, and troubleshooting. Build the emulator to generate the
+  searchable copy in `redist/help`.
+
 - [Spectrum Next](docs/spectrum-next.md) - setting up NextZXOS, running NEX
   and SNX files, and what the Next model emulates
-- [Debugger](docs/debugger.md) - breakpoints, watchpoints, conditions,
-  stepping, and the command box
-- [Assembler](docs/assembler.md) - editor keys, syntax, directives, Z80N
-  instructions, and the sample programs
+- [Debugger](docs/debugger.md) - CPU flags, stepping, Run to Cursor,
+  breakpoint navigation, watchpoints, and conditions
+- [Assembler](docs/assembler.md) - editor shortcuts, Assemble and Debug,
+  syntax, Z80N instructions, and sample programs
 
 ## Current scope
 
@@ -34,7 +38,8 @@ Spectrum Next, and includes a debugger, an assembler, and a poke tool.
 - Native CPU and frame timing: 3.5 MHz with 69,888 T-states per 48K frame,
   and 3.546894 MHz with 70,908 T-states per 128K-family frame
 - Memory-side ULA contention timing for 48K and 128K RAM accesses
-- Standard-screen floating-bus reads from port `0xFF` during active ULA fetches
+- Standard-screen floating-bus reads during active ULA fetches on 48K, 128K
+  and +2, plus the latched bus on +2A/+3 printer-status reads such as `0x0FFD`
 - Selectable standard, early, and late ULA fetch timing variants in the core
 - Keyboard matrix input
 - Selectable Kempston, Sinclair 1, Sinclair 2, and Cursor/Protek/AGF joystick
@@ -54,7 +59,9 @@ Spectrum Next, and includes a debugger, an assembler, and a poke tool.
   three AY chips, DACs, divMMC, optional host-backed ESP-AT networking, and
   `.nex`/`.snx` loading; see
   [docs/spectrum-next.md](docs/spectrum-next.md)
-- `.tap` tape loading
+- TAP tape loading and cassette output recording to TZX on classic and Next
+  machines. Use **Tape / Record Cassette Output** to start, then select it
+  again to stop and save.
 - `.tzx` v1.20 tape loading, including direct recording, RLE/Z-RLE CSW,
   generalized data, loop/jump/call flow, and interactive select blocks
 - `.pzx` v1.x tape loading with pulse, data, pause, browse, extension, and
@@ -62,6 +69,10 @@ Spectrum Next, and includes a debugger, an assembler, and a poke tool.
 - Standard and extended `.dsk` disk images for the Spectrum +3, including
   sector reads, catalogs, bootable disks, sector writes, and saving changes
   back to the source image
+- MGT and compatible IMG through +D or DISCiPLE, TRD and SCL through Beta Disk,
+  D40 and D80 through Didaktik, and OPD/OPU through Opus Discovery. Install the
+  matching controller ROM in `roms`. The loader also recognises SAD, SDF, FDI,
+  UDI, and normal TD0 images. SCL, SAD, UDI, and TD0 are read-only.
 - `.z80` snapshot loading for 48K, 128K, +2, +2A, and +3 snapshots
 - `.z80` snapshot saving for 48K, 128K, +2, +2A, and +3 machines
 - `.sna` snapshot loading for 48K and 128K snapshots
@@ -79,55 +90,101 @@ Spectrum Next, and includes a debugger, an assembler, and a poke tool.
 - A two-second in-memory rewind history sampled every 25 emulated frames
   (approximately 500 ms) on the Sinclair models
 - A debugger with execution, memory read/write, and port breakpoints,
-  conditions, hit counts, step over/out, and breakpoints saved between runs
-- A Z80 and Z80N assembler that writes straight into emulated RAM
+  conditions, hit counts, and saved breakpoints. The disassembly supports
+  gutter breakpoints, previous and next breakpoint navigation, and Run to
+  Cursor. Read-only checkboxes show the eight Z80 flags. Hover over flags and
+  other controls for descriptions.
+- A Z80 and Z80N assembler that loads code into emulated RAM and can start it
+  running or open the debugger paused at its entry address.
 - The bundled cycle-stepped Z80 core passes the available ZEXALL instruction
   exerciser; the harness is in `tests/run_zexall.c`
 - Eight remembered recent-media paths
 
-## Not implemented
+### Classic snapshots and Interface 1
 
-- 128K SNA snapshots captured with the TR-DOS ROM paged in
-- Pixel-accurate mid-scanline border and screen changes (the current renderer
-  is scanline-granular)
+- TR-DOS-paged 128K SNA snapshots load and save when a compatible trdos.rom
+  is installed.
+- SZX export covers all five classic models, including +2A/+3 paging and
+  supported Interface 1 ROM state.
+- Open MDR or RMD cartridges through Open Media or the Microdrive menu.
+  Choose the raw blank cartridge format when creating an RMD for guest
+  formatting.
+- **Microdrive / Interface 1 Serial** connects guest RS-232 input and output to
+  binary files. Choose the same baud rate in the guest and emulator.
+
+## Known limitations
+
+- Classic bitmap and attribute fetches, border colors, ULAplus palette
+  changes, and Timex display modes are sampled within the scanline.
+  Exact fetch phases for Timex hardware variants still need comparison.
+- Flux-level floppy emulation. WD-style sector timing estimates the angular
+  positions from image order and does not model physical gaps or weak bits.
+  Read Track reconstructs a byte stream from sector images. Write Track
+  supports complete tracks within the image's existing track geometry.
 - SZX machine variants outside the five currently emulated Sinclair models;
   unrelated peripheral blocks are skipped while core state is restored
-- Creating or formatting DSK tracks
-- Saving +2A/+3 snapshots as `.sna`; use the supported `.z80` writer instead
-- Interface 1 RS-232 and Sinclair Network connections, and raw/unformatted
-  Microdrive media (standard formatted `.mdr` images are supported)
+- Changing an existing DSK track's sector count or sizes during guest formatting.
+  **Disk / Create Blank +3 Disk** creates a standard 40-track image, and the
+  guest can format tracks within that layout.
+- The SNA format cannot preserve +2A/+3 paging. Save those models as SZX or Z80.
+- Sinclair Network connections and physical RS-232 devices
 
 See [docs/spectrum-next.md](docs/spectrum-next.md#known-limitations) for the
 Next model's limitations.
 
 ## Build
 
-Install Visual Studio with the **Desktop development with C++** workload and
-put `premake5.exe` on `PATH`. Then run:
+Install Visual Studio with the **Desktop development with C++** workload.
+Then run:
 
 ```powershell
 .\src\build.bat
 ```
 
-The script runs `premake5 vs2022`, locates MSBuild through Visual Studio's
-`vswhere.exe`, and builds the 64-bit Release configuration with MSVC. The
-generated solution is `build\msvc\zx-spectrum.sln`.
+When Premake and the Visual Studio 2022 toolset are available, the script
+generates and builds the 64-bit Release solution in build/msvc. Otherwise it
+builds the same executable directly with the installed x64 MSVC toolchain.
 
-The build uses the static MSVC runtime and writes the self-contained output to
-`.\redist`: `zx-spectrum.exe`, `Scintilla.dll`, and a copy of the ROMs in
-`.\redist\roms`.
+The build uses the static MSVC runtime and writes `zx-spectrum.exe` and
+`Scintilla.dll` to `redist`. It copies the classic ROMs to `redist/roms`,
+packages the offline manual in `redist/help`, and creates `redist/sdcard`
+for importing Next files. Install the NextZXOS boot files separately.
+
+From the repository root, run the automated tests in PowerShell.
+
+```powershell
+.\tests\build-tests.bat
+```
+
+The runner covers the emulator core, CPU and display timing, floating-bus
+reads, screen rendering, audio output, and Next SD-card folder imports, Wi-Fi, TLS, and UART behavior.
+Test build files go under
+`build/tests/`. The TLS tests use Windows PowerShell, a temporary
+certificate, and a loopback server.
 
 ## Run
+
+Press **F1** or choose **Help / Help Contents** to open the offline manual.
+The build packages the HTML manual and its offline search index in `redist/help`.
+The manual opens in your default browser. F1 in the Debugger or Assembler
+source editor opens that tool's topic. Rebuild after editing the HTML source
+in `docs/help` to refresh the packaged files and search index.
 
 With no arguments, the emulator looks for `plus3.rom`, `plus2a.rom`,
 `plus2.rom`, `128.rom`, and `48.rom` in `.\redist\roms`. It enables Interface 1 on
 48K/128K/+2 machines when `Interface1-v2.rom` is present there. When dedicated +2
 or +2A ROMs are absent, the 128K or +3 ROM set is used as a compatible
-fallback. It restores the last selected model when its ROM is available, or the ZX
-Spectrum Next if that was in use and NextZXOS is installed.
+fallback. A plain launch restores the last available model, including the Next
+when its boot files are installed. Without a saved model, the classic startup
+order is +3, 128K, then 48K.
 
 The ZX Spectrum Next needs the NextZXOS emulator package unpacked into
 `.\redist\nextzxos`; see [docs/spectrum-next.md](docs/spectrum-next.md#setting-up-nextzxos).
+Put Windows files in `redist/sdcard`. At mount, new files and files with newer
+timestamps are imported into `redist/sdcard.img`, where NextZXOS also keeps
+its saves. Restart the emulator to import changes made while the card was
+mounted.
+See [Use the Windows SD card folder](docs/spectrum-next.md#use-the-windows-sd-card-folder).
 
 Optional Multiface ROMs are discovered in the same folder as
 `multiface1.rom`, `multiface128.rom`, and `multiface3.rom`. The matching image
@@ -200,11 +257,15 @@ Spectrum +3 with one combined 64 KB ROM:
 
 ## Menu
 
-- `File -> Open Media/Snapshot...` opens `.nex`, `.snx`, `.zip`, `.tap`, `.tzx`, `.pzx`, `.mdr`, `.dsk`, `.scr`, `.z80`, `.sna`, or `.szx` files
-- Opening a `.nex` or `.snx` file switches to the ZX Spectrum Next and starts it
-- `File -> Save Snapshot...` writes every supported model as `.z80`, or writes
-  48K/128K/+2 machines as `.sna` when that extension is selected
-- `File -> Save Screen...` writes the visible Spectrum screen as a 6912-byte `.scr`
+- `File -> Open Media or Snapshot...` opens NEX, SNX, ZIP, TAP, TZX, PZX,
+  MDR, RMD, supported floppy images, SCR, Z80, SNA, and SZX files.
+- Opening a NEX or SNX switches to the Next. Launch through the NextZXOS
+  Browser when a title needs NextZXOS services, companion data files, or
+  an open handle to its own NEX file. Keep the whole game folder on the card.
+- `File -> Save Snapshot...` exports Z80 and SZX on all five classic models
+  and SNA on 48K, 128K, and +2.
+- `File -> Save Screen...` exports the displayed classic screen as SCR,
+  including the extra data for ULAplus and Timex modes when active.
 - `File -> Recent Media` remembers the eight most recently opened media files
 - Drag one supported media, screen, archive, or snapshot file onto the emulator
   window to load it through the same media handling
@@ -215,17 +276,22 @@ Spectrum +3 with one combined 64 KB ROM:
   error.
 - Opening a `.dsk` inserts it as +3 drive `A:`, switches to the +3 model,
   and starts the ROM Loader so bootable disks run automatically
-- `Disk -> Save Disk` writes sector changes back to the inserted DSK
-- `Disk -> Eject Disk` offers to save a modified disk before removing it
-- `Microdrive -> Drive 1` and `Drive 2` insert/eject `.mdr` cartridges
-  and controls their write-protect state. `New Empty Cartridge...` creates a
+- `Disk -> Open Drive 1...` selects the controller and resets to a compatible
+  classic model. Drive 2 takes a compatible image. At startup, use
+  `--disk2=path` to mount the second image.
+- Use `Save Drive 1` or `Save Drive 2` to write changes to a writable image.
+  Ejecting a modified disk offers to save the changes.
+- `Microdrive -> Drive 1` and `Drive 2` insert and eject MDR or RMD cartridges
+  and control their write-protect state. New Empty Cartridge... creates a
   formatted 254-sector image whose cartridge label comes from the filename;
   changed cartridges can be saved explicitly or on eject/exit
 - Opening or dropping an `.mdr` inserts it into the first free Microdrive. If
   +2A or +3 is active, the emulator switches to an Interface 1-compatible model.
-- `Tape -> Auto-load Tapes On Open` toggles whether opening a tape starts loading automatically
-- With auto-load on, opening a tape inspects the tape and chooses `48 BASIC` or the `128K` tape loader automatically
-- With auto-load off, opening a tape just inserts and rewinds it for manual loading
+- On classic models, `Tape -> Auto-load Tapes On Open` starts a BASIC or ROM
+  tape loader when you open a tape. With the setting off, the emulator
+  inserts and rewinds the tape for manual loading.
+- On the Next, opening a tape inserts and rewinds it while leaving the current
+  program running. Use `Play Tape` for a custom loader that needs live pulses.
 - Tape and snapshot files are read in the background so opening larger `.tap`,
   `.tzx`, `.pzx`, `.z80`, `.sna`, or `.szx` files does not stall the main window
 - Standard ROM `LOAD ""` operations fast-load automatically for `.tap`,
@@ -233,10 +299,10 @@ Spectrum +3 with one combined 64 KB ROM:
 - `Tape -> Use Fast Tape Loading` runs custom and turbo tape loaders as quickly as the host CPU allows, without generating intermediate audio or frames; it is enabled by default
 - Use `F3` or `Tape -> Play Tape` only for custom loaders or real-time tape playback
 - Press `F4` or use `Tape -> Stop Tape` to stop real-time playback
-- `File -> Reset` resets the active machine
-- `File -> Save Program To Tape...` writes the current BASIC program as a
+- `Machine -> Reset` resets the active machine
+- `Tape -> Save BASIC Program to Tape...` writes the current BASIC program as a
   standard two-block `.tap` image
-- `File -> Save RAM To Tape...` writes the visible `0x4000`-`0xFFFF` RAM range
+- `Tape -> Save RAM to Tape...` writes the visible `0x4000`-`0xFFFF` RAM range
   as a CODE block in a `.tap` image
 - `File -> Exit` closes the emulator
 - `Machine` switches among 48K, 128K, +3, +2, +2A, and ZX Spectrum Next. The
@@ -260,11 +326,14 @@ Spectrum +3 with one combined 64 KB ROM:
 - The Sound menu also enables Fuller AY, SpecDrum, and Covox; the Machine menu
   attaches the matching Multiface and `Alt+F5` presses its NMI button
 - `Tools -> Assembler...` (`Ctrl+Shift+A`) opens a small RAM patching
-  assembler; see [docs/assembler.md](docs/assembler.md)
+  assembler. Press `Ctrl+F5` to assemble and run, or `Ctrl+Shift+F5` to
+  assemble and start paused in the debugger. See [Assembler](docs/assembler.md).
 - `Tools -> Debugger...` (`Ctrl+Shift+D`) opens the debugger on any model,
-  including the Next; see [docs/debugger.md](docs/debugger.md)
+  including the Next. Use `Ctrl+F10` to run to the disassembly cursor and
+  `Ctrl+PgUp` / `Ctrl+PgDn` to browse enabled execution breakpoints.
+  See [Debugger](docs/debugger.md).
 - `Tools -> Poke...` (`Ctrl+Shift+P`) opens a small RAM poke tool for writing
-  one or more byte values directly to memory
+  one or more byte values directly to memory on classic models.
 
 ## Settings
 

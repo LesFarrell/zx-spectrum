@@ -6,6 +6,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+enum { RMD_HEADER_SIZE = 256, RMD_MAX_CELLS = 1024 * 1024 };
+
 void microdrive_bank_init(MicrodriveBank *bank) {
     if (bank != NULL) {
         memset(bank, 0, sizeof(*bank));
@@ -53,10 +55,9 @@ static bool microdrive_read_file(
         snprintf(error_buffer, error_buffer_size, "Could not determine Microdrive cartridge size: %s", path);
         return false;
     }
-    if (file_size < (int64_t)(MICRODRIVE_MIN_SECTORS * MICRODRIVE_SECTOR_SIZE) ||
-        file_size > (int64_t)(MICRODRIVE_MAX_SECTORS * MICRODRIVE_SECTOR_SIZE + 1)) {
+    if (file_size < 1 || file_size > RMD_HEADER_SIZE + 2 * RMD_MAX_CELLS) {
         fclose(file);
-        snprintf(error_buffer, error_buffer_size, "Invalid MDR image size: %s", path);
+        snprintf(error_buffer, error_buffer_size, "Invalid Microdrive cartridge size: %s", path);
         return false;
     }
     rewind(file);
@@ -131,6 +132,15 @@ bool microdrive_load_data(
         return false;
     }
 
+    const bool raw = data_size >= 6 && memcmp(data, "RAWMDV", 6) == 0;
+    if (raw ? (data_size <= RMD_HEADER_SIZE || data_size > RMD_HEADER_SIZE + 2 * RMD_MAX_CELLS ||
+               data[6] != 0 || (data_size - RMD_HEADER_SIZE) % 2 != 0 ||
+               memcmp(data + 37, "QL", 2) == 0) :
+              (data_size < MICRODRIVE_MIN_SECTORS * MICRODRIVE_SECTOR_SIZE ||
+               data_size > MICRODRIVE_MAX_SECTORS * MICRODRIVE_SECTOR_SIZE + 1)) {
+        snprintf(error_buffer, error_buffer_size, "Invalid or unsupported MDR/RMD cartridge.");
+        return false;
+    }
     memset(&loaded, 0, sizeof(loaded));
     loaded.data = (uint8_t *)malloc(data_size);
     if (loaded.data == NULL) {
@@ -139,6 +149,17 @@ bool microdrive_load_data(
     }
     memcpy(loaded.data, data, data_size);
     loaded.data_size = data_size;
+    if (raw) {
+        loaded.data_size = (data_size - RMD_HEADER_SIZE) / 2;
+        loaded.raw = true;
+        loaded.inserted = true;
+        loaded.source_read_only = source_read_only;
+        loaded.write_protected = source_read_only;
+        snprintf(loaded.path, sizeof(loaded.path), "%s", display_path);
+        microdrive_eject(bank, drive);
+        bank->drives[drive] = loaded;
+        return true;
+    }
 
     sector_bytes = loaded.data_size - (loaded.data_size % MICRODRIVE_SECTOR_SIZE);
     if ((loaded.data_size % MICRODRIVE_SECTOR_SIZE) > 1 ||
@@ -226,8 +247,22 @@ bool microdrive_create_file(
         return false;
     }
 
+    const char *extension = strrchr(path, '.');
+    if (extension != NULL && _stricmp(extension, ".rmd") == 0) {
+        free(created.data);
+        created.raw = true;
+        created.data_size = 160 * 1024;
+        created.data = calloc(1, RMD_HEADER_SIZE + 2 * created.data_size);
+        if (created.data == NULL) {
+            snprintf(error_buffer, error_buffer_size, "Out of memory creating raw cartridge.");
+            return false;
+        }
+        memcpy(created.data, "RAWMDV", 6);
+        memcpy(created.data + 7, "ZX Spectrum Emulator", 20);
+        memcpy(created.data + 37, "Spectrum", 8);
+    }
     microdrive_label_from_path(path, label);
-    for (size_t sector_index = 0; sector_index < MICRODRIVE_MAX_SECTORS; ++sector_index) {
+    for (size_t sector_index = 0; !created.raw && sector_index < MICRODRIVE_MAX_SECTORS; ++sector_index) {
         uint8_t *sector = created.data + sector_index * MICRODRIVE_SECTOR_SIZE;
         sector[0] = 0x01;
         sector[1] = (uint8_t)(MICRODRIVE_MAX_SECTORS - sector_index);
@@ -236,12 +271,13 @@ bool microdrive_create_file(
         /* A zero record header and zero data/checksum mark a free sector. */
     }
 
-    chunks[0] = (FileWriteChunk){created.data, created.data_size};
+    chunks[0] = (FileWriteChunk){created.data, created.raw ?
+        RMD_HEADER_SIZE + 2 * created.data_size : created.data_size};
     chunks[1] = (FileWriteChunk){&write_protect, 1};
     if (!file_write_atomic(
             path,
             chunks,
-            2,
+            created.raw ? 1 : 2,
             "Microdrive cartridge",
             error_buffer,
             error_buffer_size)) {
@@ -281,12 +317,13 @@ bool microdrive_save(
     }
 
     write_protect = cartridge->write_protected ? 1 : 0;
-    chunks[0] = (FileWriteChunk){cartridge->data, cartridge->data_size};
+    chunks[0] = (FileWriteChunk){cartridge->data, cartridge->raw ?
+        RMD_HEADER_SIZE + 2 * cartridge->data_size : cartridge->data_size};
     chunks[1] = (FileWriteChunk){&write_protect, 1};
     if (!file_write_atomic(
             cartridge->path,
             chunks,
-            2,
+            cartridge->raw ? 1 : 2,
             "Microdrive cartridge",
             error_buffer,
             error_buffer_size)) {
@@ -334,7 +371,8 @@ uint8_t microdrive_read_byte(void *user_data, uint8_t drive, uint32_t offset) {
         !bank->drives[drive].inserted || offset >= bank->drives[drive].data_size) {
         return 0xFF;
     }
-    return bank->drives[drive].data[offset];
+    MicrodriveCartridge *cartridge = &bank->drives[drive];
+    return cartridge->data[offset + (cartridge->raw ? RMD_HEADER_SIZE : 0)];
 }
 
 void microdrive_write_byte(void *user_data, uint8_t drive, uint32_t offset, uint8_t value) {
@@ -348,8 +386,40 @@ void microdrive_write_byte(void *user_data, uint8_t drive, uint32_t offset, uint
     if (!cartridge->inserted || cartridge->write_protected || offset >= cartridge->data_size) {
         return;
     }
+    if (cartridge->raw) {
+        microdrive_raw_write(user_data, drive, offset, value, true);
+        return;
+    }
     if (cartridge->data[offset] != value) {
         cartridge->data[offset] = value;
+        cartridge->dirty = true;
+    }
+}
+
+uint8_t microdrive_raw_flags(void *user_data, uint8_t drive, uint32_t offset)
+{
+    MicrodriveBank *bank = user_data;
+    if (!microdrive_ready(bank, drive) || !bank->drives[drive].raw)
+        return 0xFF;
+    MicrodriveCartridge *cartridge = &bank->drives[drive];
+    return offset < cartridge->data_size ?
+        cartridge->data[RMD_HEADER_SIZE + cartridge->data_size + offset] & 3 : 0;
+}
+
+void microdrive_raw_write(void *user_data, uint8_t drive, uint32_t offset,
+                          uint8_t value, bool has_data)
+{
+    MicrodriveBank *bank = user_data;
+    if (microdrive_write_protected(bank, drive))
+        return;
+    MicrodriveCartridge *cartridge = &bank->drives[drive];
+    if (!cartridge->raw || offset >= cartridge->data_size)
+        return;
+    uint8_t *flags = cartridge->data + RMD_HEADER_SIZE + cartridge->data_size + offset;
+    uint8_t *byte = cartridge->data + RMD_HEADER_SIZE + offset;
+    if ((*flags & 2) == 0 && (*byte != value || (*flags & 1) != has_data)) {
+        *byte = value;
+        *flags = (uint8_t)((*flags & 0xFE) | has_data);
         cartridge->dirty = true;
     }
 }

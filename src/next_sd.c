@@ -44,6 +44,19 @@ static void next_sd_queue_r1(NextSdCard *card, uint8_t value)
     next_sd_queue_byte(card, value);
 }
 
+static uint8_t next_sd_register_crc(const uint8_t data[16])
+{
+    /* CRC-7 (x^7 + x^3 + 1), followed by the register end bit. */
+    uint8_t crc = 0;
+    for (unsigned i = 0; i < 15; ++i)
+    {
+        crc ^= data[i];
+        for (unsigned bit = 0; bit < 8; ++bit)
+            crc = (uint8_t)((crc << 1) ^ ((crc & 0x80) ? 0x12 : 0));
+    }
+    return crc | 1;
+}
+
 static uint16_t next_sd_crc16(const uint8_t *data, size_t size)
 {
     uint16_t crc = 0;
@@ -238,15 +251,17 @@ static void next_sd_dispatch(NextSdCard *card)
     {
         uint8_t csd[16];
         next_sd_build_csd(card, csd);
+        csd[15] = next_sd_register_crc(csd);
         next_sd_queue_r1(card, 0x00);
         next_sd_queue_data(card, csd, sizeof(csd));
         break;
     }
     case 10:
     {
-        static const uint8_t cid[16] = {
+        uint8_t cid[16] = {
             0x03, 'N', 'X', 'E', 'M', 'U', '0', '1',
             0, 0, 0, 1, 0x01, 0xA0, 0, 0};
+        cid[15] = next_sd_register_crc(cid);
         next_sd_queue_r1(card, 0x00);
         next_sd_queue_data(card, cid, sizeof(cid));
         break;

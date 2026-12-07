@@ -1,7 +1,5 @@
 #include "next_copper.h"
 
-#include "next_machine.h"
-
 static NextCopperInstruction next_copper_decode(uint16_t word)
 {
     NextCopperInstruction inst;
@@ -29,11 +27,6 @@ static NextCopperInstruction next_copper_decode(uint16_t word)
     return inst;
 }
 
-static uint16_t next_copper_wait_threshold(uint8_t x)
-{
-    return (uint16_t)(((int)x * 8 + NEXT_COPPER_HCOUNT_ORIGIN) & 0x1FF);
-}
-
 void next_copper_init(NextCopper *copper)
 {
     if (copper == NULL) return;
@@ -52,7 +45,6 @@ void next_copper_reset(NextCopper *copper)
     copper->restart_pending = false;
     copper->pc = 0;
     copper->stopped = true;
-    copper->last_scanline = 0;
 }
 
 void next_copper_write_data(NextCopper *copper, uint8_t value)
@@ -82,6 +74,8 @@ void next_copper_set_write_ptr_high_and_mode(NextCopper *copper, uint8_t value)
                                    ((uint16_t)(value & 0x07) << 8));
     {
         const uint8_t new_mode = (uint8_t)((value >> 6) & 0x03);
+        if (new_mode == NEXT_COPPER_START_STOP)
+            copper->restart_pending = false;
         if (new_mode != copper->mode &&
             (new_mode == NEXT_COPPER_START_FROM_ZERO ||
              new_mode == NEXT_COPPER_START_ON_VBL))
@@ -98,60 +92,23 @@ bool next_copper_idle(const NextCopper *copper)
     return copper->stopped && !copper->restart_pending;
 }
 
-int next_copper_step(
-    NextMachine *machine,
-    NextCopper *copper,
-    uint16_t scanline,
-    uint16_t hcount,
-    int max_clocks)
+NextCopperInstruction next_copper_step(
+    NextCopper *copper, uint16_t scanline, uint16_t clock)
 {
-    int spent = 0;
-    if (copper->mode == NEXT_COPPER_START_ON_VBL && scanline < copper->last_scanline)
+    if (copper->restart_pending ||
+        (copper->mode == NEXT_COPPER_START_ON_VBL && scanline == 0 && clock == 0))
     {
         copper->pc = 0;
+        copper->restart_pending = false;
+        return (NextCopperInstruction){0};
     }
-    copper->last_scanline = scanline;
-    while (spent < max_clocks && copper->pc < NEXT_COPPER_MAX_INSTRUCTIONS)
+    if (copper->stopped)
+        return (NextCopperInstruction){0};
+    const NextCopperInstruction inst = next_copper_decode(copper->program[copper->pc]);
+    if (inst.op != NEXT_COPPER_OP_WAIT ||
+        (scanline == inst.y && clock >= (unsigned)inst.x * 32))
     {
-        if (copper->restart_pending)
-        {
-            copper->restart_pending = false;
-            copper->pc = 0;
-            spent++;
-            continue;
-        }
-        if (copper->stopped)
-        {
-            return spent;
-        }
-        {
-            const NextCopperInstruction inst =
-                next_copper_decode(copper->program[copper->pc]);
-            switch (inst.op)
-            {
-            case NEXT_COPPER_OP_MOVE:
-                next_machine_write_nextreg(machine, inst.reg, inst.value);
-                copper->pc++;
-                spent += 2;
-                break;
-            case NEXT_COPPER_OP_WAIT:
-                if (scanline == inst.y && hcount >= next_copper_wait_threshold(inst.x))
-                {
-                    copper->pc++;
-                    spent++;
-                    continue;
-                }
-                return spent + 1;
-            default:
-                copper->pc++;
-                spent++;
-                break;
-            }
-        }
+        copper->pc = (uint16_t)((copper->pc + 1) % NEXT_COPPER_MAX_INSTRUCTIONS);
     }
-    if (copper->pc >= NEXT_COPPER_MAX_INSTRUCTIONS)
-    {
-        copper->pc = 0;
-    }
-    return spent;
+    return inst;
 }

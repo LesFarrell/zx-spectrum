@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="windows-1252"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Getting started</title><link rel="stylesheet" href="help.css"></head>
+<body>
+<h1>ZX Spectrum Emulator Help</h1>
+<p>Find a topic or search the manual. You can use this help offline.</p>
+<h2 id="search">Search the manual</h2>
+<form id="help-search" role="search" hidden>
+  <label for="help-query">Search terms</label>
+  <input id="help-query" type="search">
+  <button type="submit">Search</button>
+</form>
+<p id="help-search-status" role="status"></p>
+<ul id="help-search-results"></ul>
+<noscript><p>Search requires JavaScript. Use the topic links below to browse the manual.</p></noscript>
+<h2>Browse help topics</h2>
+<ul>
+  <li><a href="controls.html">Controls, shortcuts, and tools</a></li>
+  <li><a href="media.html">Tapes, floppy disks, Microdrives, and snapshots</a></li>
+  <li><a href="assembler.html">Write, assemble, and run Z80 code</a></li>
+  <li><a href="debugger.html">Step through code and set breakpoints</a></li>
+  <li><a href="next.html">Set up ZX Spectrum Next and its SD card</a></li>
+  <li><a href="troubleshooting.html">Troubleshoot startup and media problems</a></li>
+</ul>
+<h2>Get started</h2>
+<ol>
+  <li>Run <code>zx-spectrum.exe</code>. Keep <code>Scintilla.dll</code> and the <code>roms</code> folder next to it.</li>
+  <li>Choose a model from <strong>Machine</strong>. For a Spectrum Next, <a href="next.html">set up NextZXOS first</a>.</li>
+  <li>Press <kbd>Ctrl+O</kbd> to open a game, tape, disk or snapshot. You can also drag a supported file into the emulator window.</li>
+</ol>
+<p>On classic models, enable <strong>Tape &gt; Auto-load Tapes On Open</strong> to start loading when you open a tape. On the Next, opening a tape inserts it with playback stopped.</p>
+<p>On startup, the emulator restores the last available model. With no saved model, it tries +3, 128K, then 48K.</p>
+<script src="search-index.js"></script>
+<script src="search.js"></script>
+</body></html>

@@ -68,7 +68,7 @@ extern "C" {
 #endif
 
 // bump this whenever the zx_t struct layout changes
-#define ZX_SNAPSHOT_VERSION (0x000C)
+#define ZX_SNAPSHOT_VERSION (0x0010)
 
 #define ZX_MAX_AUDIO_SAMPLES (1024)      // max number of audio samples in internal sample buffer
 #define ZX_DEFAULT_AUDIO_SAMPLES (128)   // default number of samples in internal sample buffer
@@ -298,6 +298,7 @@ typedef struct {
     uint8_t specdrum_value;
     uint8_t covox_value;
     uint32_t tick_count;
+    uint8_t asic_bus_latch;
     uint32_t frame_tstate;
     uint8_t last_mem_config;    // last out to 0x7FFD
     uint8_t last_plus3_mem_config; // last out to 0x1FFD
@@ -312,7 +313,19 @@ typedef struct {
     bool ulaplus_enabled;
     uint8_t ulaplus_line_palette[ZX_ULAPLUS_PALETTE_SIZE];
     bool ulaplus_line_enabled;
+    uint8_t line_border_color;
+    uint8_t line_border_mode;
+    uint16_t line_left_border[16];
+    uint16_t next_left_border[16];
+    bool line_left_ulaplus;
+    bool next_left_ulaplus;
+    uint8_t line_bitmap[32];
+    uint8_t line_attributes[32];
+    uint8_t line_video_mode[32];
+    uint32_t line_bitmap_valid;
+    uint32_t line_attributes_valid;
     bool ulaplus_scanline_enabled[ZX_FRAMEBUFFER_HEIGHT];
+    bool hires_scanline[ZX_FRAMEBUFFER_HEIGHT];
     struct {
         uint16_t tstate;
         uint8_t register_index;
@@ -341,6 +354,9 @@ typedef struct {
     zx_disk_read_sector_callback_t disk_read_sector;
     zx_disk_write_sector_callback_t disk_write_sector;
     zx_disk_sector_id_callback_t disk_sector_id;
+    bool (*disk_format_track)(void *, uint8_t, uint8_t, uint8_t,
+                              const uint8_t *, uint8_t, uint8_t);
+    void (*tape_output)(void *, bool, uint64_t);
     void *disk_user_data;
     bool interface1_enabled;
     bool interface1_paged;
@@ -396,6 +412,13 @@ typedef struct {
     zx_microdrive_write_callback_t microdrive_write;
     void *microdrive_user_data;
     uint8_t interface1_comms_clock;
+    uint8_t interface1_control;
+    uint8_t (*interface1_link_read)(void *, uint8_t, bool, uint32_t);
+    void (*interface1_link_write)(void *, uint8_t, uint8_t, uint32_t);
+    void *interface1_link_data;
+    uint16_t interface1_wait;
+    uint8_t (*microdrive_raw_flags)(void *, uint8_t, uint32_t);
+    void (*microdrive_raw_write)(void *, uint8_t, uint32_t, uint8_t, bool);
     struct {
         uint32_t head_pos;
         uint16_t transferred;
@@ -459,6 +482,8 @@ chips_display_info_t zx_display_info(zx_t* sys);
 uint32_t zx_display_color(const zx_t* sys, int y, uint8_t color_index);
 // query the active source width (standard/hi-colour or Timex hi-resolution)
 int zx_display_width(const zx_t* sys);
+/* Redraw the display from current memory without advancing the machine. */
+void zx_refresh_display(zx_t* sys);
 // run ZX Spectrum instance for a given number of microseconds, return number of ticks
 uint32_t zx_exec(zx_t* sys, uint32_t micro_seconds);
 // run ZX Spectrum instance for an exact number of CPU T-states
@@ -539,6 +564,7 @@ static void _zx_plusd_unpage(zx_t* sys);
 static void _zx_disciple_page(zx_t* sys);
 static void _zx_disciple_unpage(zx_t* sys);
 static void _zx_beta_page(zx_t* sys);
+static void _zx_beta_unpage(zx_t* sys);
 static void _zx_didaktik_page(zx_t* sys);
 static void _zx_didaktik_unpage(zx_t* sys);
 static void _zx_opus_page(zx_t* sys);
@@ -602,6 +628,13 @@ static void _zx_ulaplus_begin_scanline(zx_t* sys) {
         sys->ulaplus_palette,
         sizeof(sys->ulaplus_line_palette));
     sys->ulaplus_line_enabled = sys->ulaplus_enabled;
+    sys->line_border_color = sys->border_color;
+    sys->line_border_mode = sys->timex_video_mode;
+    memcpy(sys->line_left_border, sys->next_left_border, sizeof(sys->line_left_border));
+    sys->line_left_ulaplus = sys->next_left_ulaplus;
+    sys->next_left_ulaplus = false;
+    sys->line_bitmap_valid = 0;
+    sys->line_attributes_valid = 0;
     sys->ulaplus_line_event_count = 0;
 }
 
@@ -610,6 +643,10 @@ static void _zx_ulaplus_reset(zx_t* sys) {
     sys->ulaplus_mode = 0;
     sys->ulaplus_enabled = false;
     sys->timex_video_mode = 0;
+    for (unsigned i = 0; i < 16; ++i)
+        sys->next_left_border[i] = (uint16_t)(sys->border_color |
+            (_zx_ulaplus_default_palette[sys->border_color] << 8));
+    sys->next_left_ulaplus = false;
     memcpy(
         sys->ulaplus_palette,
         _zx_ulaplus_default_palette,
@@ -861,7 +898,8 @@ void zx_init(zx_t* sys, const zx_desc_t* desc) {
         sys->opus_memory_write = desc->expansion.opus_memory_write;
         sys->opus_user_data = desc->expansion.opus_user_data;
     }
-    sys->specdrum_value = 0x80;
+    sys->asic_bus_latch = 0xFF;
+    sys->specdrum_value = 0;
     sys->covox_value = 0x80;
     sys->multiface_enabled =
         desc->expansion.multiface_enabled &&
@@ -944,6 +982,7 @@ void zx_reset(zx_t* sys) {
     sys->pins = z80_reset(&sys->cpu);
     beeper_reset(&sys->beeper);
     ay38910_reset(&sys->ay);
+    sys->audio.sample_pos = 0;
     sys->memory_paging_disabled = false;
     sys->kbd_joymask = 0;
     sys->joy_joymask = 0;
@@ -951,7 +990,8 @@ void zx_reset(zx_t* sys) {
     sys->last_mem_config = 0;
     sys->last_plus3_mem_config = 0;
     sys->last_fe_out = 0;
-    sys->specdrum_value = 0x80;
+    sys->asic_bus_latch = 0xFF;
+    sys->specdrum_value = 0;
     sys->covox_value = 0x80;
     sys->multiface_paged = false;
     sys->multiface_software_lockout = false;
@@ -982,7 +1022,15 @@ void zx_reset(zx_t* sys) {
     _zx_interface1_reset(sys);
 }
 
-static bool _zx_decode_scanline(zx_t* sys) {
+static uint8_t _zx_border_index(uint8_t mode, uint8_t color, bool ulaplus) {
+    if ((mode & 7) == 6) {
+        const uint8_t paper = (uint8_t)(7 - ((mode >> 3) & 7));
+        return (uint8_t)((ulaplus ? 24 : 8) + paper);
+    }
+    return (uint8_t)((ulaplus ? 8 : 0) + color);
+}
+
+static void _zx_render_scanline(zx_t* sys, uint16_t y, bool live) {
     /* this is called by the timer callback for every PAL line, controlling
         the vidmem decoding and vblank interrupt
 
@@ -1001,42 +1049,43 @@ static bool _zx_decode_scanline(zx_t* sys) {
         56 border lines bottom border
         48 pixels on each side horizontal border
     */
-    const int top_decode_line = sys->top_border_scanlines - 32;
-    const int btm_decode_line = sys->top_border_scanlines + 192 + 32;
-    if ((sys->scanline_y >= top_decode_line) && (sys->scanline_y < btm_decode_line)) {
-        const uint16_t y = (uint16_t)(sys->scanline_y - top_decode_line);
+    {
         uint8_t video_mode = sys->timex_video_mode & 7;
         const uint8_t* vidmem_bank = sys->ram[sys->display_ram_bank];
         const bool blink = 0 != (sys->blink_counter & 0x10);
         uint8_t line_palette[ZX_ULAPLUS_PALETTE_SIZE];
         uint8_t event_index = 0;
-        bool palette_enabled = sys->ulaplus_line_enabled;
-        bool resolved_color_line = palette_enabled;
+        const uint8_t event_count = live ? sys->ulaplus_line_event_count : 0;
+        bool palette_enabled = live ? sys->ulaplus_line_enabled : sys->ulaplus_enabled;
+        bool resolved_color_line = palette_enabled || (live && sys->line_left_ulaplus);
         bool hires;
         int display_width;
         int border_width;
-        uint8_t border_standard;
-        uint8_t border_ulaplus;
+        uint8_t border_color = live ? sys->line_border_color : sys->border_color;
+        uint8_t border_mode = live ? sys->line_border_mode : sys->timex_video_mode;
+        uint8_t border_standard = _zx_border_index(border_mode, border_color, false);
+        uint8_t border_ulaplus = _zx_border_index(border_mode, border_color, true);
         uint8_t* dst = &sys->fb[y * ZX_FRAMEBUFFER_WIDTH];
 
         if (video_mode != 1 && video_mode != 2 && video_mode != 6) {
             video_mode = 0;
         }
-        hires = video_mode == 6;
+        const bool hires_border = video_mode == 6;
+        hires = hires_border;
+        if (live && !hires) {
+            for (unsigned column = 0; column < 32; ++column) {
+                if ((sys->line_bitmap_valid & (UINT32_C(1) << column)) &&
+                    (sys->line_video_mode[column] & 7) == 6) {
+                    hires = true;
+                    break;
+                }
+            }
+        }
+        sys->hires_scanline[y] = hires;
         display_width = hires ? ZX_HIRES_DISPLAY_WIDTH : ZX_DISPLAY_WIDTH;
         border_width = hires ? 64 : 32;
-        if (hires) {
-            const uint8_t ink = (sys->timex_video_mode >> 3) & 7;
-            border_standard = (uint8_t)(8 | (7 - ink));
-            border_ulaplus = (uint8_t)(24 + (7 - ink));
-        }
-        else {
-            border_standard = sys->border_color;
-            border_ulaplus = (uint8_t)(8 + (sys->border_color & 7));
-        }
-
-        memcpy(line_palette, sys->ulaplus_line_palette, sizeof(line_palette));
-        for (uint8_t event = 0; event < sys->ulaplus_line_event_count; event++) {
+        memcpy(line_palette, live ? sys->ulaplus_line_palette : sys->ulaplus_palette, sizeof(line_palette));
+        for (uint8_t event = 0; event < event_count; event++) {
             if (sys->ulaplus_line_events[event].register_index == ZX_ULAPLUS_PALETTE_SIZE) {
                 resolved_color_line = true;
                 break;
@@ -1046,10 +1095,10 @@ static bool _zx_decode_scanline(zx_t* sys) {
         /* Without ULAplus on this line every pixel is its standard index, so
            the per-pixel palette event handling below can be skipped. */
         const bool plain_line =
-            !resolved_color_line && sys->ulaplus_line_event_count == 0;
+            !resolved_color_line && event_count == 0;
 
 #define _ZX_APPLY_ULAPLUS_EVENTS(tstate_) do { \
-            while ((event_index < sys->ulaplus_line_event_count) && \
+            while ((event_index < event_count) && \
                    (sys->ulaplus_line_events[event_index].tstate <= (tstate_))) { \
                 const uint8_t event_register = \
                     sys->ulaplus_line_events[event_index].register_index; \
@@ -1058,8 +1107,16 @@ static bool _zx_decode_scanline(zx_t* sys) {
                 if (event_register < ZX_ULAPLUS_PALETTE_SIZE) { \
                     line_palette[event_register] = event_value; \
                 } \
-                else { \
+                else if (event_register == ZX_ULAPLUS_PALETTE_SIZE) { \
                     palette_enabled = (event_value & 1) != 0; \
+                } \
+                else { \
+                    if (event_register == ZX_ULAPLUS_PALETTE_SIZE + 1) \
+                        border_color = event_value; \
+                    else \
+                        border_mode = event_value; \
+                    border_standard = _zx_border_index(border_mode, border_color, false); \
+                    border_ulaplus = _zx_border_index(border_mode, border_color, true); \
                 } \
                 event_index++; \
             } \
@@ -1072,16 +1129,23 @@ static bool _zx_decode_scanline(zx_t* sys) {
                     : _zx_ulaplus_default_palette[(std_index_) & 0x0F]) \
                 : (std_index_))
 
+        if (live) {
+            for (int x = 0; x < border_width; x++) {
+                const uint16_t sample = sys->line_left_border[hires ? x >> 2 : x >> 1];
+                *dst++ = (uint8_t)(resolved_color_line ? sample >> 8 : sample);
+            }
+        }
         if (plain_line && ((y < 32) || (y >= 224))) {
-            memset(dst, border_standard, (size_t)display_width);
+            memset(dst, border_standard, (size_t)(display_width - (live ? border_width : 0)));
         }
         else if ((y < 32) || (y >= 224)) {
             // upper/lower border
-            for (int x = 0; x < display_width; x++) {
-                /* The cropped display begins eight t-states into the
-                   hardware line; hi-res pixels are half as wide. */
-                const uint16_t tstate = (uint16_t)(8 + (hires ? (x >> 2) : (x >> 1)));
-                _ZX_APPLY_ULAPLUS_EVENTS(tstate);
+            for (int x = live ? border_width : 0; x < display_width; x++) {
+                const uint16_t tstate = (uint16_t)(hires ? x >> 2 : x >> 1);
+                /* The first sixteen t-states of the crop were emitted
+                   at the end of the preceding hardware line. */
+                const uint16_t line_clock = tstate >= 16 ? tstate - 16 : 0;
+                _ZX_APPLY_ULAPLUS_EVENTS(line_clock);
                 *dst++ = _ZX_RESOLVE_PIXEL(border_standard, border_ulaplus);
             }
         }
@@ -1093,78 +1157,53 @@ static bool _zx_decode_scanline(zx_t* sys) {
                 ((yy & 0xC0) << 5) | ((yy & 0x07) << 8) | ((yy & 0x38) << 2));
 
             // left border
-            if (plain_line) {
-                memset(dst, border_standard, (size_t)border_width);
-                dst += border_width;
-            }
-            else {
+            if (!live) {
                 for (int x = 0; x < border_width; x++) {
-                    _ZX_APPLY_ULAPLUS_EVENTS(
-                        (uint16_t)(8 + (hires ? (x >> 2) : (x >> 1))));
                     *dst++ = _ZX_RESOLVE_PIXEL(border_standard, border_ulaplus);
                 }
             }
 
-            if (hires) {
-                const uint8_t ink = (sys->timex_video_mode >> 3) & 7;
-                const uint8_t paper = (uint8_t)(7 - ink);
-                const uint8_t std_fg = (uint8_t)(8 | ink);
-                const uint8_t std_bg = (uint8_t)(8 | paper);
-                const uint8_t ulaplus_fg = (uint8_t)(24 + ink);
-                const uint8_t ulaplus_bg = (uint8_t)(24 + paper);
-                for (uint16_t x = 0; x < 32; x++) {
-                    const uint8_t even_pixels = vidmem_bank[y_offset | x];
-                    const uint8_t odd_pixels = vidmem_bank[0x2000 | y_offset | x];
-                    for (int px = 7; px >= 0; px--) {
-                        const uint16_t screen_x = (uint16_t)((x * 16) + ((7 - px) * 2));
-                        _ZX_APPLY_ULAPLUS_EVENTS((uint16_t)(24 + (screen_x >> 2)));
-                        *dst++ = even_pixels & (1 << px)
-                            ? _ZX_RESOLVE_PIXEL(std_fg, ulaplus_fg)
-                            : _ZX_RESOLVE_PIXEL(std_bg, ulaplus_bg);
-                        *dst++ = odd_pixels & (1 << px)
-                            ? _ZX_RESOLVE_PIXEL(std_fg, ulaplus_fg)
-                            : _ZX_RESOLVE_PIXEL(std_bg, ulaplus_bg);
-                    }
-                }
-            }
-            else {
-                const uint16_t screen_base = video_mode == 1 ? 0x2000 : 0;
-                for (uint16_t x = 0; x < 32; x++) {
-                    const uint16_t pix_offset = screen_base + y_offset + x;
-                    const uint16_t clr_offset = video_mode == 2
-                        ? (uint16_t)(0x2000 + y_offset + x)
-                        : (uint16_t)(screen_base + 0x1800 + (((yy & ~0x7) << 2) | x));
-                    const uint8_t pix = vidmem_bank[pix_offset];
-                    const uint8_t clr = vidmem_bank[clr_offset];
-                    uint8_t std_fg;
-                    uint8_t std_bg;
-                    const uint8_t clut = (uint8_t)((clr >> 6) * 16);
-                    const uint8_t ulaplus_fg = (uint8_t)(clut | (clr & 7));
-                    const uint8_t ulaplus_bg = (uint8_t)(clut | 8 | ((clr >> 3) & 7));
-                    if ((clr & (1 << 7)) && blink) {
-                        std_fg = (clr >> 3) & 7;
-                        std_bg = clr & 7;
-                    }
-                    else {
-                        std_fg = clr & 7;
-                        std_bg = (clr >> 3) & 7;
-                    }
-                    std_fg |= (clr & (1 << 6)) >> 3;
-                    std_bg |= (clr & (1 << 6)) >> 3;
+            for (unsigned x = 0; x < 32; ++x) {
+                const uint32_t mask = UINT32_C(1) << x;
+                const bool latched = live && (sys->line_bitmap_valid & mask);
+                const uint8_t mode_register = latched
+                    ? sys->line_video_mode[x] : sys->timex_video_mode;
+                const unsigned mode = mode_register & 7;
+                const unsigned screen_base = mode == 1 ? 0x2000 : 0;
+                const unsigned bitmap_addr = screen_base + y_offset + x;
+                const unsigned second_addr = mode == 2 || mode == 6
+                    ? 0x2000u + y_offset + x
+                    : screen_base + 0x1800u + (((yy & ~7u) << 2) | x);
+                const uint8_t bitmap = latched ? sys->line_bitmap[x] : vidmem_bank[bitmap_addr];
+                const uint8_t second = live && (sys->line_attributes_valid & mask)
+                    ? sys->line_attributes[x] : vidmem_bank[second_addr];
 
-                    if (plain_line) {
-                        for (int px = 7; px >= 0; px--) {
-                            *dst++ = (pix & (1 << px)) ? std_fg : std_bg;
-                        }
-                        continue;
+                if (mode == 6) {
+                    const uint8_t ink = (mode_register >> 3) & 7;
+                    const uint8_t paper = (uint8_t)(7 - ink);
+                    const uint16_t pixels = (uint16_t)((bitmap << 8) | second);
+                    for (unsigned pixel = 0; pixel < 16; ++pixel) {
+                        _ZX_APPLY_ULAPLUS_EVENTS((uint16_t)(4 * x + (pixel >> 2)));
+                        const uint8_t color = (pixels & (0x8000u >> pixel)) ? ink : paper;
+                        *dst++ = _ZX_RESOLVE_PIXEL((uint8_t)(8 | color), (uint8_t)(24 + color));
                     }
-                    for (int px = 7; px >= 0; px--) {
-                        const uint16_t screen_x = (uint16_t)((x * 8) + (7 - px));
-                        _ZX_APPLY_ULAPLUS_EVENTS((uint16_t)(24 + (screen_x >> 1)));
-                        *dst++ = pix & (1 << px)
-                            ? _ZX_RESOLVE_PIXEL(std_fg, ulaplus_fg)
-                            : _ZX_RESOLVE_PIXEL(std_bg, ulaplus_bg);
-                    }
+                    continue;
+                }
+
+                const uint8_t bright = (second & 0x40) >> 3;
+                const uint8_t ink = second & 7;
+                const uint8_t paper = (second >> 3) & 7;
+                const bool flash = (second & 0x80) != 0 && blink;
+                const uint8_t std_fg = (flash ? paper : ink) | bright;
+                const uint8_t std_bg = (flash ? ink : paper) | bright;
+                const uint8_t clut = (uint8_t)((second >> 6) * 16);
+                for (unsigned pixel = 0; pixel < 8; ++pixel) {
+                    _ZX_APPLY_ULAPLUS_EVENTS((uint16_t)(4 * x + (pixel >> 1)));
+                    const uint8_t color = (bitmap & (0x80u >> pixel))
+                        ? _ZX_RESOLVE_PIXEL(std_fg, (uint8_t)(clut | ink))
+                        : _ZX_RESOLVE_PIXEL(std_bg, (uint8_t)(clut | 8 | paper));
+                    *dst++ = color;
+                    if (hires) *dst++ = color;
                 }
             }
 
@@ -1176,7 +1215,7 @@ static bool _zx_decode_scanline(zx_t* sys) {
             else {
                 for (int x = 0; x < border_width; x++) {
                     _ZX_APPLY_ULAPLUS_EVENTS(
-                        (uint16_t)(152 + (hires ? (x >> 2) : (x >> 1))));
+                        (uint16_t)(128 + (hires ? (x >> 2) : (x >> 1))));
                     *dst++ = _ZX_RESOLVE_PIXEL(border_standard, border_ulaplus);
                 }
             }
@@ -1185,7 +1224,20 @@ static bool _zx_decode_scanline(zx_t* sys) {
 #undef _ZX_RESOLVE_PIXEL
 #undef _ZX_APPLY_ULAPLUS_EVENTS
     }
+}
 
+void zx_refresh_display(zx_t* sys) {
+    CHIPS_ASSERT(sys && sys->valid);
+    for (uint16_t y = 0; y < ZX_DISPLAY_HEIGHT; ++y) {
+        _zx_render_scanline(sys, y, false);
+    }
+}
+
+static bool _zx_decode_scanline(zx_t* sys) {
+    const int y = sys->scanline_y - (sys->top_border_scanlines - 32);
+    if (y >= 0 && y < ZX_DISPLAY_HEIGHT) {
+        _zx_render_scanline(sys, (uint16_t)y, true);
+    }
     _zx_ulaplus_begin_scanline(sys);
     if (++sys->scanline_y >= sys->frame_scan_lines) {
         // start new frame, request vblank interrupt
@@ -1246,6 +1298,9 @@ static void _zx_update_memory_map_zx128(zx_t* sys, uint8_t data) {
     }
     if (sys->interface1_paged) {
         _zx_interface1_page(sys);
+    }
+    if (sys->beta_paged) {
+        mem_map_rom(&sys->mem, 0, 0x0000, 0x4000, sys->beta_rom);
     }
     if (sys->multiface_paged) {
         _zx_multiface_page(sys);
@@ -1843,7 +1898,22 @@ static void _zx_plus3_fdc_execute(zx_t* sys) {
             sys->plus3_fdc.transfer_h = (head_drive >> 2) & 1;
             sys->plus3_fdc.transfer_r = 0;
             sys->plus3_fdc.transfer_n = sys->plus3_fdc.params[1];
-            _zx_plus3_fdc_finish_data(sys, (uint8_t)(0x40 | head_drive), 0x02, 0);
+            if (!_zx_plus3_disk_ready(sys, drive)) {
+                _zx_plus3_fdc_finish_data(sys, (uint8_t)(0x48 | head_drive), 0, 0);
+            }
+            else if (sys->disk_format_track == NULL || sys->disk_write_sector == NULL ||
+                     !sys->disk_write_sector(sys->disk_user_data, drive, 0, 0, 0, 0, 0, 0)) {
+                _zx_plus3_fdc_finish_data(sys, (uint8_t)(0x40 | head_drive), 0x02, 0);
+            }
+            else if (sys->plus3_fdc.params[2] == 0) {
+                _zx_plus3_fdc_finish_data(sys, (uint8_t)(0x40 | head_drive), 0x04, 0);
+            }
+            else {
+                sys->plus3_fdc.transfer_size = 4u * sys->plus3_fdc.params[2];
+                sys->plus3_fdc.transfer_pos = 0;
+                sys->plus3_fdc.data_ready_tick = sys->tick_count + _zx_plus3_fdc_byte_ticks(sys);
+                sys->plus3_fdc.transfer_mode = _ZX_PLUS3_FDC_TRANSFER_WRITE;
+            }
             break;
         case 0x11: /* Scan Equal */
         case 0x19: /* Scan Low Or Equal */
@@ -1894,7 +1964,24 @@ static void _zx_plus3_fdc_write(zx_t* sys, uint8_t data) {
         sys->plus3_fdc.data_ready_tick =
             sys->tick_count + _zx_plus3_fdc_byte_ticks(sys);
         if (sys->plus3_fdc.transfer_pos == sys->plus3_fdc.transfer_size) {
-            _zx_plus3_fdc_complete_sector(sys, true);
+            if ((sys->plus3_fdc.command & 0x1F) == 0x0D) {
+                const uint8_t drive = sys->plus3_fdc.params[0] & 3;
+                const uint8_t head_drive = sys->plus3_fdc.params[0] & 7;
+                const uint8_t count = sys->plus3_fdc.params[2];
+                const uint8_t *last = sys->plus3_fdc.transfer + 4u * (count - 1u);
+                const bool ok = sys->disk_format_track(sys->disk_user_data, drive,
+                    sys->plus3_fdc.transfer_c, sys->plus3_fdc.transfer_h,
+                    sys->plus3_fdc.transfer, count, sys->plus3_fdc.params[4]);
+                sys->plus3_fdc.transfer_c = last[0];
+                sys->plus3_fdc.transfer_h = last[1];
+                sys->plus3_fdc.transfer_r = last[2];
+                sys->plus3_fdc.transfer_n = last[3];
+                _zx_plus3_fdc_finish_data(sys, (uint8_t)(head_drive | (ok ? 0 : 0x40)),
+                                         ok ? 0 : 0x04, 0);
+            }
+            else {
+                _zx_plus3_fdc_complete_sector(sys, true);
+            }
         }
         return;
     }
@@ -1968,9 +2055,51 @@ static void _zx_microdrive_increment_head(zx_t* sys, uint8_t drive) {
 /* The Interface 1 ULA exposes only the 15-byte sector header or the following
    528-byte record at each transfer. Moving between its ports re-arms the
    byte counter and advances across the physical inter-record gap. */
+enum { _ZX_RAW_MDR_TICKS_PER_BYTE = 168, _ZX_MDR_SECTORED = 0xFF };
+
+static uint8_t _zx_microdrive_raw_flags(const zx_t* sys, uint8_t drive) {
+    return sys->microdrive_raw_flags != NULL ?
+        sys->microdrive_raw_flags(sys->microdrive_user_data, drive, sys->microdrive[drive].head_pos) :
+        _ZX_MDR_SECTORED;
+}
+
+static void _zx_microdrive_rotate_raw(zx_t* sys) {
+    for (uint8_t drive = 0; drive < ZX_MICRODRIVE_COUNT; ++drive) {
+        if (!sys->microdrive[drive].motor_on) continue;
+        const uint8_t flags = _zx_microdrive_raw_flags(sys, drive);
+        if (flags == _ZX_MDR_SECTORED) continue;
+        if ((sys->interface1_control & 0x0C) == 0x08 && sys->microdrive_raw_write != NULL) {
+            sys->microdrive_raw_write(sys->microdrive_user_data, drive,
+                                      sys->microdrive[drive].head_pos, 0, false);
+        }
+        if ((flags & 3) != 1) {
+            sys->microdrive[drive].gap = 1;
+            sys->microdrive[drive].sync = 0;
+            sys->microdrive[drive].transferred = 0;
+            sys->microdrive[drive].last = 0xFF;
+        }
+        else {
+            const uint8_t byte = sys->microdrive_read != NULL ?
+                sys->microdrive_read(sys->microdrive_user_data, drive, sys->microdrive[drive].head_pos) : 0xFF;
+            sys->microdrive[drive].last = byte;
+            sys->microdrive[drive].gap = 0;
+            if (!sys->microdrive[drive].sync) {
+                if (byte == 0 && sys->microdrive[drive].transferred < 3)
+                    ++sys->microdrive[drive].transferred;
+                else if (byte == 0xFF && sys->microdrive[drive].transferred >= 3)
+                    sys->microdrive[drive].sync = 1;
+                else if (byte != 0)
+                    sys->microdrive[drive].transferred = 0;
+            }
+        }
+        _zx_microdrive_increment_head(sys, drive);
+    }
+}
+
 static void _zx_microdrives_restart(zx_t* sys) {
     for (uint8_t drive = 0; drive < ZX_MICRODRIVE_COUNT; ++drive) {
         const uint32_t length = _zx_microdrive_length(sys, drive);
+        if (_zx_microdrive_raw_flags(sys, drive) != _ZX_MDR_SECTORED) continue;
         if (length == 0) {
             sys->microdrive[drive].head_pos = 0;
             sys->microdrive[drive].max_bytes = 15;
@@ -1990,6 +2119,8 @@ static void _zx_microdrives_restart(zx_t* sys) {
 static void _zx_interface1_reset(zx_t* sys) {
     sys->interface1_paged = false;
     sys->interface1_comms_clock = 0;
+    sys->interface1_control = 0x0C;
+    sys->interface1_wait = 0;
     memset(sys->microdrive, 0, sizeof(sys->microdrive));
     for (uint8_t drive = 0; drive < ZX_MICRODRIVE_COUNT; ++drive) {
         sys->microdrive[drive].last = 0xFF;
@@ -2037,6 +2168,15 @@ static uint8_t _zx_interface1_data_in(zx_t* sys) {
 
     for (uint8_t drive = 0; drive < ZX_MICRODRIVE_COUNT; ++drive) {
         if (sys->microdrive[drive].motor_on && _zx_microdrive_ready(sys, drive)) {
+            const uint8_t flags = _zx_microdrive_raw_flags(sys, drive);
+            if (flags != _ZX_MDR_SECTORED) {
+                sys->interface1_wait = _ZX_RAW_MDR_TICKS_PER_BYTE -
+                                       (sys->tick_count % _ZX_RAW_MDR_TICKS_PER_BYTE);
+                if ((flags & 3) == 1 && sys->microdrive_read != NULL)
+                    result &= sys->microdrive_read(sys->microdrive_user_data, drive,
+                                                   sys->microdrive[drive].head_pos);
+                continue;
+            }
             if (sys->microdrive[drive].transferred <
                     sys->microdrive[drive].max_bytes &&
                 sys->microdrive_read != NULL) {
@@ -2055,9 +2195,18 @@ static uint8_t _zx_interface1_data_in(zx_t* sys) {
 
 static uint8_t _zx_interface1_control_in(zx_t* sys) {
     uint8_t result = 0xE7;
+    if (sys->interface1_link_read != NULL)
+        result |= sys->interface1_link_read(sys->interface1_link_data,
+                                            sys->interface1_control, false, sys->tick_count) & 8;
 
     for (uint8_t drive = 0; drive < ZX_MICRODRIVE_COUNT; ++drive) {
         if (sys->microdrive[drive].motor_on && _zx_microdrive_ready(sys, drive)) {
+            if (_zx_microdrive_raw_flags(sys, drive) != _ZX_MDR_SECTORED) {
+                if (sys->microdrive[drive].gap == 0) result &= (uint8_t)~4;
+                if (sys->microdrive[drive].sync != 0) result &= (uint8_t)~2;
+                if (_zx_microdrive_write_protected(sys, drive)) result &= 0xFE;
+                continue;
+            }
             if (sys->microdrive[drive].gap > 0) {
                 sys->microdrive[drive].gap--;
             }
@@ -2085,6 +2234,14 @@ static void _zx_interface1_data_out(zx_t* sys, uint8_t value) {
         if (!sys->microdrive[drive].motor_on ||
             !_zx_microdrive_ready(sys, drive) ||
             _zx_microdrive_write_protected(sys, drive)) {
+            continue;
+        }
+        if (_zx_microdrive_raw_flags(sys, drive) != _ZX_MDR_SECTORED) {
+            sys->interface1_wait = _ZX_RAW_MDR_TICKS_PER_BYTE -
+                                   (sys->tick_count % _ZX_RAW_MDR_TICKS_PER_BYTE);
+            if ((sys->interface1_control & 0x0C) == 0 && sys->microdrive_raw_write != NULL)
+                sys->microdrive_raw_write(sys->microdrive_user_data, drive,
+                                          sys->microdrive[drive].head_pos, value, true);
             continue;
         }
         /* Twelve preamble/sync bytes precede every MDR-format record and are
@@ -2115,6 +2272,7 @@ static void _zx_interface1_control_out(zx_t* sys, uint8_t value) {
         sys->microdrive[0].motor_on = (value & 1) == 0;
     }
     sys->interface1_comms_clock = new_clock;
+    sys->interface1_control = value;
     _zx_microdrives_restart(sys);
 }
 
@@ -2126,7 +2284,9 @@ static uint8_t _zx_interface1_port_in(zx_t* sys, uint16_t port) {
             return _zx_interface1_control_in(sys);
         case 0x0010:
             _zx_microdrives_restart(sys);
-            return 0x7E;
+            return (uint8_t)(0x7E | (sys->interface1_link_read != NULL ?
+                sys->interface1_link_read(sys->interface1_link_data,
+                                          sys->interface1_control, true, sys->tick_count) : 0));
         default:
             return 0xFF;
     }
@@ -2141,6 +2301,9 @@ static void _zx_interface1_port_out(zx_t* sys, uint16_t port, uint8_t value) {
             _zx_interface1_control_out(sys, value);
             break;
         case 0x0010:
+            if (sys->interface1_link_write != NULL)
+                sys->interface1_link_write(sys->interface1_link_data,
+                                           sys->interface1_control, value, sys->tick_count);
             _zx_microdrives_restart(sys);
             break;
         default:
@@ -2208,9 +2371,16 @@ static uint8_t _zx_contention_delay(const zx_t* sys) {
    floating-bus probe, so return the current bitmap/attribute fetch instead
    of the idle bus value.  This intentionally covers the standard screen
    mode; Timex mode reads are handled by the existing mode register path. */
-static uint8_t _zx_floating_bus_value(const zx_t* sys) {
+static bool _zx_has_gate_array(const zx_t* sys) {
+    return sys->type == ZX_TYPE_PLUS2A || sys->type == ZX_TYPE_PLUS3;
+}
+
+static bool _zx_display_fetch(const zx_t* sys, uint8_t* data, unsigned* column, bool* attribute) {
     const uint32_t line_period = sys->type == ZX_TYPE_48K ? 224u : 228u;
     uint32_t display_start = sys->type == ZX_TYPE_48K ? 14338u : 14364u;
+    if (_zx_has_gate_array(sys)) {
+        display_start = 14367u;
+    }
     const uint32_t tstate = sys->frame_tstate;
     uint32_t relative;
     uint32_t line;
@@ -2223,8 +2393,8 @@ static uint8_t _zx_floating_bus_value(const zx_t* sys) {
         display_start--;
     else if (sys->ula_timing == ZX_ULA_TIMING_LATE)
         display_start++;
-    if (sys->timex_video_mode != 0 || tstate < display_start)
-        return 0xFF;
+    if ((column == NULL && sys->timex_video_mode != 0) || tstate < display_start)
+        return false;
     relative = tstate - display_start;
     line = relative / line_period;
     phase = relative % line_period;
@@ -2232,15 +2402,29 @@ static uint8_t _zx_floating_bus_value(const zx_t* sys) {
        Timing reference: Fuse spectrum_unattached_port and Ramsoft's
        Floating bus technical guide (first fetch 14338/14364). */
     if (line >= 192u || phase >= 128u || (phase & 7u) >= 4u)
-        return 0xFF;
+        return false;
     x = (uint16_t)((phase / 8u) * 2u + ((phase & 3u) / 2u));
     y_offset = (uint16_t)(((line & 0xC0u) << 5) |
                           ((line & 0x07u) << 8) |
                           ((line & 0x38u) << 2));
     address = (uint16_t)(y_offset + x);
-    if ((phase & 1u) != 0)
-        address = (uint16_t)(0x1800u + (((line & ~7u) << 2) | x));
-    return sys->ram[sys->display_ram_bank][address];
+    const uint8_t mode = column != NULL ? sys->timex_video_mode & 7 : 0;
+    if ((phase & 1u) != 0) {
+        if (mode == 2 || mode == 6)
+            address += 0x2000;
+        else
+            address = (uint16_t)(0x1800u + (((line & ~7u) << 2) | x));
+    }
+    if (mode == 1) address += 0x2000;
+    *data = sys->ram[sys->display_ram_bank][address];
+    if (column != NULL) *column = x;
+    if (attribute != NULL) *attribute = (phase & 1u) != 0;
+    return true;
+}
+
+static uint8_t _zx_floating_bus_value(const zx_t* sys) {
+    uint8_t data;
+    return !_zx_has_gate_array(sys) && _zx_display_fetch(sys, &data, NULL, NULL) ? data : 0xFF;
 }
 
 /* Computes the total clock-stretching required by a complete four-T-state
@@ -2371,7 +2555,17 @@ static uint8_t _zx_multiface_page_out_port(const zx_t* sys) {
 #endif
 static _ZX_FORCE_INLINE uint64_t _zx_tick(zx_t* sys, uint64_t pins) {
     bool new_frame = false;
-    bool cpu_stalled = false;
+    const bool gate_array = _zx_has_gate_array(sys);
+    if (gate_array) {
+        /* The +2A/+3 printer status port retains the last video fetch or
+           CPU transfer on the contended RAM bus. */
+        _zx_display_fetch(sys, &sys->asic_bus_latch, NULL, NULL);
+    }
+    if (sys->interface1_enabled && sys->microdrive_raw_flags != NULL &&
+        sys->tick_count % _ZX_RAW_MDR_TICKS_PER_BYTE == 0)
+        _zx_microdrive_rotate_raw(sys);
+    bool cpu_stalled = sys->interface1_wait != 0;
+    if (cpu_stalled) --sys->interface1_wait;
     const bool io_cycle =
         (pins & Z80_IORQ) && !(pins & Z80_M1) &&
         ((pins & (Z80_RD | Z80_WR)) != 0);
@@ -2382,7 +2576,7 @@ static _ZX_FORCE_INLINE uint64_t _zx_tick(zx_t* sys, uint64_t pins) {
     /* The Spectrum ULA stretches the CPU clock itself. Latch and hold the
        current bus cycle for the complete delay; relying on the Z80 WAIT input
        cannot cover every read/write phase exposed by this cycle-stepped core. */
-    if (!sys->contention_cycle_active) {
+    if (!cpu_stalled && !sys->contention_cycle_active) {
         uint8_t delay = 0;
         if (ulaplus_io_cycle) {
             delay = _zx_contention_delay(sys);
@@ -2431,6 +2625,32 @@ static _ZX_FORCE_INLINE uint64_t _zx_tick(zx_t* sys, uint64_t pins) {
     }
     sys->amx_interrupt_ack_active = interrupt_acknowledge;
 
+    // Latch standard screen bytes on the same fetch schedule as the ULA bus.
+    if (sys->scanline_y >= sys->top_border_scanlines &&
+        sys->scanline_y < sys->top_border_scanlines + 192) {
+        uint8_t data;
+        unsigned column;
+        bool attribute;
+        if (_zx_display_fetch(sys, &data, &column, &attribute)) {
+            if (attribute) {
+                sys->line_attributes[column] = data;
+                sys->line_attributes_valid |= UINT32_C(1) << column;
+            }
+            else {
+                sys->line_bitmap[column] = data;
+                sys->line_video_mode[column] = sys->timex_video_mode;
+                sys->line_bitmap_valid |= UINT32_C(1) << column;
+            }
+        }
+    }
+    if (sys->scanline_counter <= 16) {
+        const uint8_t standard = _zx_border_index(sys->timex_video_mode, sys->border_color, false);
+        const uint8_t index = _zx_border_index(sys->timex_video_mode, sys->border_color, true);
+        const uint8_t rgb = sys->ulaplus_enabled ?
+            sys->ulaplus_palette[index] : _zx_ulaplus_default_palette[standard];
+        sys->next_left_border[16 - sys->scanline_counter] = (uint16_t)(standard | (rgb << 8));
+        sys->next_left_ulaplus |= sys->ulaplus_enabled;
+    }
     // video decoding and vblank interrupt
     if (--sys->scanline_counter <= 0) {
         sys->scanline_counter += sys->scanline_period;
@@ -2468,7 +2688,15 @@ static _ZX_FORCE_INLINE uint64_t _zx_tick(zx_t* sys, uint64_t pins) {
                 if (handled) Z80_SET_DATA(pins, value);
             }
             if (!handled) {
-                if (sys->interface1_enabled && (pins & Z80_M1) &&
+                if (sys->beta_enabled && (pins & Z80_M1)) {
+                    if (addr >= 0x4000)
+                        _zx_beta_unpage(sys);
+                    else if (!sys->interface1_paged && !sys->multiface_paged &&
+                             (addr & 0xFF00) == 0x3D00 &&
+                             (sys->type == ZX_TYPE_48K || (sys->last_mem_config & 0x10) != 0))
+                        _zx_beta_page(sys);
+                }
+                if (!sys->beta_paged && sys->interface1_enabled && (pins & Z80_M1) &&
                 (addr == 0x0008 || addr == 0x1708)) {
                     _zx_interface1_page(sys);
                 }
@@ -2489,6 +2717,9 @@ static _ZX_FORCE_INLINE uint64_t _zx_tick(zx_t* sys, uint64_t pins) {
             }
             if (!handled) mem_wr(&sys->mem, addr, Z80_GET_DATA(pins));
         }
+        if (gate_array && (pins & (Z80_RD | Z80_WR)) != 0 && _zx_is_contended_addr(sys, addr)) {
+            sys->asic_bus_latch = Z80_GET_DATA(pins);
+        }
     }
     else if (!cpu_stalled && (pins & Z80_IORQ) && !(pins & Z80_M1)) {
         const uint16_t io_addr = Z80_GET_ADDR(pins);
@@ -2508,11 +2739,10 @@ static _ZX_FORCE_INLINE uint64_t _zx_tick(zx_t* sys, uint64_t pins) {
                 sys->didaktik_port_out(sys->didaktik_user_data, io_addr, Z80_GET_DATA(pins));
             }
         }
-        else if (sys->beta_enabled &&
+        else if (sys->beta_enabled && sys->beta_paged &&
             ((uint8_t)io_addr == 0x1F || (uint8_t)io_addr == 0x3F ||
              (uint8_t)io_addr == 0x5F || (uint8_t)io_addr == 0x7F ||
              (uint8_t)io_addr == 0xFF)) {
-            if ((uint8_t)io_addr == 0xFF) _zx_beta_page(sys);
             if (pins & Z80_RD) {
                 Z80_SET_DATA(pins, sys->beta_port_in != NULL
                     ? sys->beta_port_in(sys->beta_user_data, io_addr) : 0xFF);
@@ -2583,7 +2813,7 @@ static _ZX_FORCE_INLINE uint64_t _zx_tick(zx_t* sys, uint64_t pins) {
                 if (sys->tape_callback != NULL) {
                     ear_high = sys->tape_callback(sys->tape_user_data, sys->tick_count);
                 }
-                else if (sys->last_fe_out & (1<<3|1<<4)) {
+                else if (!gate_array && (sys->last_fe_out & (1<<3|1<<4))) {
                     ear_high = true;
                 }
                 if (ear_high) {
@@ -2597,9 +2827,14 @@ static _ZX_FORCE_INLINE uint64_t _zx_tick(zx_t* sys, uint64_t pins) {
             }
             else if (pins & Z80_WR) {
                 // write to ULA
-                // FIXME: bit 3: MIC output (CAS SAVE, 0=On, 1=Off)
                 const uint8_t data = Z80_GET_DATA(pins);
-                sys->border_color = data & 7;
+                if (sys->tape_output != NULL && ((data ^ sys->last_fe_out) & 8) != 0) {
+                    sys->tape_output(sys->tape_user_data, (data & 8) != 0, sys->tick_count);
+                }
+                if (sys->border_color != (data & 7)) {
+                    sys->border_color = data & 7;
+                    _zx_ulaplus_record_event(sys, ZX_ULAPLUS_PALETTE_SIZE + 1, sys->border_color);
+                }
                 sys->last_fe_out = data;
                 beeper_set(&sys->beeper, 0 != (data & (1<<4)));
             }
@@ -2622,7 +2857,11 @@ static _ZX_FORCE_INLINE uint64_t _zx_tick(zx_t* sys, uint64_t pins) {
                     : _zx_floating_bus_value(sys));
             }
             else if (pins & Z80_WR) {
-                sys->timex_video_mode = Z80_GET_DATA(pins);
+                const uint8_t value = Z80_GET_DATA(pins);
+                if (sys->timex_video_mode != value) {
+                    sys->timex_video_mode = value;
+                    _zx_ulaplus_record_event(sys, ZX_ULAPLUS_PALETTE_SIZE + 2, value);
+                }
             }
         }
         else if (sys->amx_mouse_enabled && (pins & Z80_RD) &&
@@ -2748,7 +2987,7 @@ static _ZX_FORCE_INLINE uint64_t _zx_tick(zx_t* sys, uint64_t pins) {
                  (pins & Z80_WR)) {
             /* SpecDrum and Covox are latch-style DACs; the last byte written
                remains their output level until software writes another. */
-            sys->specdrum_value = Z80_GET_DATA(pins);
+            sys->specdrum_value = (uint8_t)(Z80_GET_DATA(pins) ^ 0x80);
         }
         else if (sys->covox_enabled && (uint8_t)io_addr == 0xFB &&
                  (pins & Z80_WR)) {
@@ -2764,14 +3003,15 @@ static _ZX_FORCE_INLINE uint64_t _zx_tick(zx_t* sys, uint64_t pins) {
                  (pins & Z80_RD) && (uint8_t)io_addr == 0x7F) {
             Z80_SET_DATA(pins, _zx_fuller_joystick_value(sys));
         }
-        else if ((pins & (Z80_RD|Z80_A7|Z80_A6|Z80_A5)) == Z80_RD) {
+        else if (sys->joystick_type == ZX_JOYSTICKTYPE_KEMPSTON &&
+                 (pins & (Z80_RD|Z80_A7|Z80_A6|Z80_A5)) == Z80_RD) {
             // Kempston Joystick (........000.....)
             Z80_SET_DATA(pins, sys->kbd_joymask | sys->joy_joymask);
         }
         else if (pins & Z80_RD) {
-            /* Unattached ports on Ferranti ULA machines expose the video bus. */
-            Z80_SET_DATA(pins, (sys->type == ZX_TYPE_48K || sys->type == ZX_TYPE_128)
-                ? _zx_floating_bus_value(sys) : 0xFF);
+            const bool printer_port = (io_addr & 0xF002) == 0;
+            Z80_SET_DATA(pins, gate_array && printer_port && !sys->memory_paging_disabled
+                ? sys->asic_bus_latch | 1 : _zx_floating_bus_value(sys));
         }
     }
 
@@ -2786,7 +3026,10 @@ static _ZX_FORCE_INLINE uint64_t _zx_tick(zx_t* sys, uint64_t pins) {
     // tick the beeper
     if (beeper_tick(&sys->beeper)) {
         // new sample ready (if this is not a ZX128, sys->ay.sample will be 0)
-        float sample = sys->beeper.sample + sys->ay.sample;
+        float sample = sys->beeper.sample;
+        if (sys->type != ZX_TYPE_48K || sys->fuller_audio_enabled) {
+            sample += sys->ay.sample;
+        }
         if (sys->specdrum_enabled) {
             sample += ((float)(int8_t)sys->specdrum_value / 128.0f) * 0.20f;
         }
@@ -2995,6 +3238,7 @@ void zx_unpage_peripherals(zx_t* sys) {
     if (sys->interface1_paged) {
         _zx_interface1_unpage(sys);
     }
+    _zx_beta_unpage(sys);
 }
 
 void zx_set_multiface_enabled(zx_t* sys, bool enabled) {
@@ -3061,8 +3305,11 @@ static void _zx_init_memory_map(zx_t* sys) {
         sys->type == ZX_TYPE_PLUS3) {
         mem_map_ram(&sys->mem, 0, 0x4000, 0x4000, sys->ram[5]);
         mem_map_ram(&sys->mem, 0, 0x8000, 0x4000, sys->ram[2]);
-        mem_map_ram(&sys->mem, 0, 0xC000, 0x4000, sys->ram[0]);
-        mem_map_rom(&sys->mem, 0, 0x0000, 0x4000, sys->rom[0]);
+        mem_map_ram(&sys->mem, 0, 0xC000, 0x4000, sys->ram[sys->last_mem_config & 7]);
+        if (sys->type == ZX_TYPE_128)
+            mem_map_rom(&sys->mem, 0, 0x0000, 0x4000, sys->rom[(sys->last_mem_config >> 4) & 1]);
+        else
+            _zx_update_memory_map_plus3(sys);
     }
     else {
         mem_map_ram(&sys->mem, 0, 0x4000, 0x4000, sys->ram[0]);
@@ -3122,7 +3369,17 @@ static void _zx_disciple_unpage(zx_t* sys) {
 static void _zx_beta_page(zx_t* sys) {
     if (sys->beta_enabled && !sys->beta_paged) {
         sys->beta_paged = true;
-        _zx_init_memory_map(sys);
+        mem_map_rom(&sys->mem, 0, 0x0000, 0x4000, sys->beta_rom);
+    }
+}
+
+static void _zx_beta_unpage(zx_t* sys) {
+    if (sys->beta_paged) {
+        sys->beta_paged = false;
+        const unsigned rom = sys->type == ZX_TYPE_128 ? (sys->last_mem_config >> 4) & 1 : 0;
+        mem_map_rom(&sys->mem, 0, 0x0000, 0x4000, sys->rom[rom]);
+        if (sys->interface1_paged) _zx_interface1_page(sys);
+        if (sys->multiface_paged) _zx_multiface_page(sys);
     }
 }
 
@@ -3483,9 +3740,12 @@ uint32_t zx_display_color(const zx_t* sys, int y, uint8_t color_index) {
 
 int zx_display_width(const zx_t* sys) {
     CHIPS_ASSERT(sys && sys->valid);
-    return (sys->timex_video_mode & 7) == 6
-        ? ZX_HIRES_DISPLAY_WIDTH
-        : ZX_DISPLAY_WIDTH;
+    for (int y = 0; y < ZX_DISPLAY_HEIGHT; ++y) {
+        if (sys->hires_scanline[y]) {
+            return ZX_HIRES_DISPLAY_WIDTH;
+        }
+    }
+    return ZX_DISPLAY_WIDTH;
 }
 
 chips_display_info_t zx_display_info(zx_t* sys) {
@@ -3526,6 +3786,13 @@ uint32_t zx_save_snapshot(zx_t* sys, zx_t* dst) {
     dst->disk_read_sector = 0;
     dst->disk_write_sector = 0;
     dst->disk_sector_id = 0;
+    dst->disk_format_track = 0;
+    dst->tape_output = 0;
+    dst->interface1_link_read = 0;
+    dst->interface1_link_write = 0;
+    dst->interface1_link_data = 0;
+    dst->microdrive_raw_flags = 0;
+    dst->microdrive_raw_write = 0;
     dst->disk_user_data = 0;
     chips_debug_snapshot_onsave(&dst->debug);
     chips_audio_callback_snapshot_onsave(&dst->audio.callback);
@@ -3548,6 +3815,13 @@ bool zx_load_snapshot(zx_t* sys, uint32_t version, zx_t* src) {
     im.disk_read_sector = sys->disk_read_sector;
     im.disk_write_sector = sys->disk_write_sector;
     im.disk_sector_id = sys->disk_sector_id;
+    im.disk_format_track = sys->disk_format_track;
+    im.tape_output = sys->tape_output;
+    im.interface1_link_read = sys->interface1_link_read;
+    im.interface1_link_write = sys->interface1_link_write;
+    im.interface1_link_data = sys->interface1_link_data;
+    im.microdrive_raw_flags = sys->microdrive_raw_flags;
+    im.microdrive_raw_write = sys->microdrive_raw_write;
     im.disk_user_data = sys->disk_user_data;
     chips_debug_snapshot_onload(&im.debug, &sys->debug);
     chips_audio_callback_snapshot_onload(&im.audio.callback, &sys->audio.callback);

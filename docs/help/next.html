@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="windows-1252"><meta name="viewport" content="width=device-width, initial-scale=1"><title>ZX Spectrum Next</title><link rel="stylesheet" href="help.css"></head>
+<body>
+<nav aria-label="Manual"><a href="start.html">Help contents</a> | <a href="start.html#search">Search the manual</a></nav>
+<h1>ZX Spectrum Next</h1>
+<nav class="page-topics" aria-label="On this page"><strong>On this page</strong><ul><li><a href="#set-up-nextzxos">Set up NextZXOS</a></li><li><a href="#sd-card">SD card files</a></li><li><a href="#launch">Launching Next programs</a></li><li><a href="#tapes-on-the-next">Tapes on the Next</a></li><li><a href="#networking">Networking</a></li></ul></nav>
+<h2 id="set-up-nextzxos">Set up NextZXOS</h2>
+<ol>
+  <li>Unpack the official NextZXOS emulator package into a <code>nextzxos</code> folder beside the emulator. The files may be directly inside it or in an <code>sn-emulator-*</code> subfolder.</li>
+  <li>Check that the folder contains these files.
+    <ul>
+      <li><code>tbblue_loader.rom</code> for the FPGA boot loader</li>
+      <li><code>enNextZX.rom</code> for NextZXOS</li>
+      <li><code>enNxtmmc.rom</code> for divMMC</li>
+      <li><code>cspect-next-*.img</code> for the boot SD card. The emulator prefers a <code>cspect-next-*-fixed.img</code> file when present.</li>
+    </ul>
+  </li>
+  <li>Choose <strong>Machine &gt; ZX Spectrum Next</strong> or press <kbd>Ctrl+6</kbd>.</li>
+</ol>
+<h2 id="sd-card">SD card files</h2>
+<h3>Using a Windows folder</h3>
+<p>Copy the files and folders from your Spectrum Next SD card into the <code>sdcard</code> folder beside <code>zx-spectrum.exe</code> (<code>redist\sdcard</code> in a repository build). Keep the original folder structure.</p>
+<p>The first time you start the Next, the emulator copies the boot image to <code>sdcard.img</code>. Restart the emulator after adding or updating files in Windows. It imports new files and files with newer timestamps when it mounts the card.</p>
+<p class="note"><strong>Where saves go</strong> Files you save in NextZXOS stay in <code>sdcard.img</code>.</p>
+<h3>Using an SD card image</h3>
+<p>Switch to the Next, then choose <strong>Disk &gt; Open Next SD Card Image</strong> to mount an <code>.img</code> file for the session. The emulator tries read/write access first, then read-only, and resets the Next after mounting it. An <code>.img</code> placed inside the <code>sdcard</code> folder is imported as an ordinary file.</p>
+<h2 id="launch">Launching Next programs</h2>
+<p>Press <kbd>Ctrl+O</kbd> or drag a NEX or SNX file onto the emulator window. You can also open these files from a ZIP archive.</p>
+<p>If a game needs extra files or NextZXOS services, copy its whole folder to <code>sdcard</code> and open the game from the <strong>NextZXOS Browser</strong>. This also lets NextZXOS supply the open file handle requested by some NEX games.</p>
+<h2 id="tapes-on-the-next">Tapes on the Next</h2>
+<p>The Next can flash-load standard tape blocks when the mapped 48K ROM loader is in use. For custom loaders, start the program and use <strong>Tape &gt; Play Tape</strong>. Use <strong>Tape &gt; Record Cassette Output</strong> to capture MIC output to TZX. Snapshot and SCR export, rewind and the Poke tool are classic-only.</p>
+<h2 id="networking">Networking</h2>
+<p>Enable <strong>Machine &gt; Next Host Networking</strong> to attach the emulated ESP8266 to the host network. The setting is off by default until enabled and is remembered between sessions.</p>
+<p><a href="start.html">Getting started</a></p>
+</body></html>

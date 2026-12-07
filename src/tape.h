@@ -97,6 +97,10 @@ bool tape_input_level(TapePlayer *player, uint64_t tick_count);
 bool tape_is_in_pause(TapePlayer *player, uint64_t tick_count);
 bool tape_has_tape(const TapePlayer *player);
 TapeAutoloadTarget tape_autoload_target(const TapePlayer *player);
+typedef uint8_t (*TapeReadByte)(void *memory, uint16_t address);
+typedef void (*TapeWriteByte)(void *memory, uint16_t address, uint8_t value);
+bool tape_try_fast_load_cpu(TapePlayer *player, void *cpu_state, uint64_t ticks,
+    void *memory, TapeReadByte read_byte, TapeWriteByte write_byte);
 bool tape_try_fast_load(TapePlayer *player, void *machine);
 /* Copies the 10-character name from the first standard header block. */
 bool tape_first_header_name(const TapePlayer *player, char *name, size_t name_size);

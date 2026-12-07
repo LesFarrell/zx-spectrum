@@ -162,7 +162,6 @@ extern "C" {
 // number of registers
 #define AY38910_NUM_REGISTERS (16)
 // error-accumulation precision boost
-#define AY38910_FIXEDPOINT_SCALE (16)
 // number of channels
 #define AY38910_NUM_CHANNELS (3)
 // DC adjustment buffer length
@@ -265,6 +264,7 @@ typedef struct {
     // sample generation state
     int sample_period;
     int sample_counter;
+    int sample_step;
     float mag;
     float sample;
     float dcadj_sum;
@@ -444,7 +444,8 @@ void ay38910_init(ay38910_t* ay, const ay38910_desc_t* desc) {
     ay->user_data = desc->user_data;
     ay->type = desc->type;
     ay->noise.rng = 1;
-    ay->sample_period = (desc->tick_hz * AY38910_FIXEDPOINT_SCALE) / desc->sound_hz;
+    ay->sample_period = desc->tick_hz;
+    ay->sample_step = desc->sound_hz;
     ay->sample_counter = ay->sample_period;
     ay->mag = desc->magnitude;
     _ay38910_update_values(ay);
@@ -455,6 +456,13 @@ void ay38910_reset(ay38910_t* ay) {
     CHIPS_ASSERT(ay);
     ay->addr = 0;
     ay->tick = 0;
+    ay->sample_counter = ay->sample_period;
+    ay->sample = 0.0f;
+    ay->dcadj_sum = 0.0f;
+    ay->dcadj_pos = 0;
+    for (unsigned i = 0; i < AY38910_DCADJ_BUFLEN; ++i) {
+        ay->dcadj_buf[i] = 0.0f;
+    }
     for (int i = 0; i < AY38910_NUM_REGISTERS; i++) {
         ay->reg[i] = 0;
     }
@@ -505,7 +513,7 @@ bool ay38910_tick(ay38910_t* ay) {
     }
 
     // generate new sample?
-    ay->sample_counter -= AY38910_FIXEDPOINT_SCALE;
+    ay->sample_counter -= ay->sample_step;
     if (ay->sample_counter <= 0) {
         ay->sample_counter += ay->sample_period;
         float sm = 0.0f;

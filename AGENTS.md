@@ -10,11 +10,14 @@ Run commands from the repository root in PowerShell:
 
 ```powershell
 .\src\build.bat
+.\tests\build-tests.bat
 .\redist\zx-spectrum.exe
 git diff --check
 ```
 
-`build.bat` runs `premake5 vs2022`, locates MSBuild with Visual Studio's `vswhere.exe`, and builds the 64-bit Release configuration with MSVC. The generated solution is `build/msvc/zx-spectrum.sln`. The build uses the static MSVC runtime and writes the self-contained output to `redist/` at the repository root: `zx-spectrum.exe`, `Scintilla.dll`, and a copy of the ROMs in `redist/roms/`. The executable expects ROMs in `redist/roms/` unless ROM paths are supplied on the command line. `redist/` and `build/` are generated output and are not committed. There is currently no committed automated test suite; a warning-free build is the minimum validation.
+`build.bat` builds the 64-bit Release configuration with MSVC using Premake and MSBuild when available, with a direct MSVC fallback. The generated solution is `build/msvc/zx-spectrum.sln`. The build uses the static MSVC runtime and puts `zx-spectrum.exe`, `Scintilla.dll`, and a copy of the ROMs under `redist/`. The executable expects ROMs in `redist/roms/` unless ROM paths are supplied on the command line. Keep generated `redist/` and `build/` files out of commits.
+
+`tests/build-tests.bat` builds and runs the core, timing, floating-bus, video, audio, and Spectrum Next Wi-Fi, TLS, and UART tests with MSVC. Test outputs go to `build/tests/`. The TLS tests use Windows PowerShell and a loopback server with a temporary certificate.
 
 ## Coding Style & Naming Conventions
 

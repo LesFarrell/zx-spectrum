@@ -39,9 +39,90 @@ enum
     NEXT_DEFAULT_AUDIO_SAMPLES = 256
 };
 
-static void next_machine_render_frame_internal(
-    NextMachine *machine, bool advance_copper);
+static void next_advance_raster(NextMachine *machine, uint32_t ticks);
+static void next_flush_before_video_write(NextMachine *machine);
 static uint16_t next_classic_palette_rgb(uint8_t index);
+
+static void next_select_sd(NextMachine *machine, uint8_t value)
+{
+    machine->sd_chip_select = value;
+    const bool swap = (machine->nextregs[0x0A] & 0x20) != 0;
+    const unsigned selects = value & 3;
+    next_sd_write_chip_select(&machine->sd_card, selects != (swap ? 1u : 2u));
+    next_sd_write_chip_select(&machine->sd_card_2, selects != (swap ? 2u : 1u));
+}
+
+static const uint32_t next_system_clocks[] = {
+    28000000, 28571429, 29464286, 30000000,
+    31000000, 32000000, 33000000, 27000000
+};
+
+enum { NEXT_UPPER_SRAM_SIZE = 0x200000 };
+
+static unsigned next_ula_timing(const NextMachine *machine)
+{
+    return machine->raster_timing;
+}
+
+static void next_update_raster(NextMachine *machine)
+{
+    const unsigned mode = (machine->nextregs[0x03] >> 4) & 7;
+    machine->raster_timing = mode;
+    const bool hz60 = (machine->nextregs[0x05] & 4) != 0;
+    if ((machine->nextregs[0x11] & 7) == 7)
+    {
+        machine->raster_dots = hz60 ? 858 : 864;
+        machine->raster_lines = hz60 ? 262 : 312;
+        machine->raster_paper_row = hz60 ? 27 : 56;
+        machine->raster_irq_dot = 8;
+    }
+    else if (mode >= 4)
+    {
+        machine->raster_dots = 896;
+        machine->raster_lines = 320;
+        machine->raster_paper_row = 81;
+        machine->raster_irq_dot = 646;
+    }
+    else
+    {
+        const bool timing128 = mode == 2 || mode == 3;
+        machine->raster_dots = timing128 ? 912 : 896;
+        machine->raster_lines = hz60 ? 264 : 312 - timing128;
+        machine->raster_paper_row = hz60 ? 40 : 64 - timing128;
+        machine->raster_irq_dot = mode == 2 ? 8 : mode == 3 ? 4 : 0;
+    }
+    machine->ula_fetch_clock = machine->raster_paper_row * machine->raster_dots * 2 - 28;
+    machine->ula_fetch_index = 0;
+    machine->ula_fetch_phase = 0;
+    machine->ula_float_clock = UINT32_MAX;
+}
+
+double next_machine_frame_duration_ms(const NextMachine *machine)
+{
+    return (2000.0 * machine->raster_dots * machine->raster_lines) /
+           next_system_clocks[machine->nextregs[0x11] & 7];
+}
+
+uint32_t next_machine_base_clock_hz(const NextMachine *machine)
+{
+    return (next_system_clocks[machine->nextregs[0x11] & 7] + 4) / 8;
+}
+
+static void next_update_line_interrupt(NextMachine *machine)
+{
+    const unsigned target = machine->nextregs[0x23] |
+                            ((machine->nextregs[0x22] & 1u) << 8);
+    const unsigned lines = machine->raster_lines;
+    machine->line_int_offset_tstates = UINT32_MAX;
+    if (target < lines)
+    {
+        const unsigned previous = (target + machine->raster_paper_row + 2 * lines -
+                                   machine->raster_line_offset - 1) % lines;
+        machine->line_int_offset_tstates =
+            ((previous * machine->raster_dots + 486) *
+             (unsigned)machine->cpu_speed_multiplier + 3) / 4;
+    }
+}
 
 static void next_set_error(char *buffer, size_t buffer_size, const char *message)
 {
@@ -58,6 +139,14 @@ static void next_z80n_write_reg(void *user_data, uint8_t reg, uint8_t value)
 
 static uint8_t *next_runtime_ram_page(NextMachine *machine, uint8_t page)
 {
+    return machine->ram + (size_t)page * NEXT_MMU_SLOT_SIZE;
+}
+
+static uint8_t *next_sram_ram_page(const NextMachine *machine, uint8_t page)
+{
+    if (page == 10 || page == 11 || page == 14)
+        return machine->ram + NEXT_RAM_SIZE + NEXT_UPPER_SRAM_SIZE +
+               (page == 14 ? 2 : page - 10) * NEXT_MMU_SLOT_SIZE;
     return machine->ram + (size_t)page * NEXT_MMU_SLOT_SIZE;
 }
 
@@ -96,7 +185,6 @@ static const float next_ym_volumes[32] = {
 
 /* Output gains per stereo side. Three AYs at full volume reach about 0.9;
    the soft limiter keeps rare peaks with the beeper and DACs from clipping. */
-#define NEXT_AY_GAIN 0.2f
 #define NEXT_DAC_GAIN (1.0f / 512.0f)
 
 static void next_init_audio(
@@ -105,8 +193,9 @@ static void next_init_audio(
     float beeper_volume,
     float ay_volume)
 {
+    const int clock = (int)next_machine_base_clock_hz(machine);
     beeper_init(&machine->beeper, &(beeper_desc_t){
-                                      .tick_hz = NEXT_BASE_CLOCK_HZ,
+                                      .tick_hz = clock,
                                       .sound_hz = sample_rate,
                                       .base_volume = beeper_volume,
                                   });
@@ -114,7 +203,7 @@ static void next_init_audio(
     {
         ay38910_init(&machine->ay[chip], &(ay38910_desc_t){
                                              .type = AY38910_TYPE_8912,
-                                             .tick_hz = NEXT_BASE_CLOCK_HZ / 2,
+                                             .tick_hz = clock / 2,
                                              .sound_hz = sample_rate,
                                              .magnitude = ay_volume,
                                          });
@@ -168,9 +257,9 @@ static void next_ay_accumulate(NextMachine *machine, unsigned chip, bool ym)
         right = level[2] + level[1] * 0.5f;
     }
     if ((machine->ay_pan[chip] & 0x02) != 0)
-        machine->audio_ay_level_left += left;
+        machine->audio_ay_level_left += left * ay->mag;
     if ((machine->ay_pan[chip] & 0x01) != 0)
-        machine->audio_ay_level_right += right;
+        machine->audio_ay_level_right += right * ay->mag;
 }
 
 /* Recomputes the summed AY stereo level from all audible chips. */
@@ -210,11 +299,16 @@ static float next_audio_soft_limit(float sample)
 
 /* Runs at 3.5 MHz regardless of CPU turbo: the AYs tick at 1.75 MHz and are
    averaged between output samples, which the beeper paces at the host rate. */
+static void next_machine_sync_uart(NextMachine *machine);
+
 static void next_audio_tick(NextMachine *machine)
 {
     const bool ay_held = next_ay_held(machine);
     const bool turbosound = (machine->nextregs[0x08] & 0x02) != 0;
 
+    ++machine->tape_ticks;
+    if ((machine->tape_ticks & 31u) == 0 && (machine->nextregs[0xC6] & 0x77) != 0)
+        next_machine_sync_uart(machine);
     if (++machine->ay_clock_divider == 2)
     {
         machine->ay_clock_divider = 0;
@@ -253,7 +347,7 @@ static void next_audio_tick(NextMachine *machine)
         }
         if (machine->audio_ay_count > 0)
         {
-            const float scale = NEXT_AY_GAIN / (float)machine->audio_ay_count;
+            const float scale = 1.0f / (float)machine->audio_ay_count;
             left += machine->audio_ay_left * scale;
             right += machine->audio_ay_right * scale;
         }
@@ -312,10 +406,42 @@ static void next_multiface_reset(NextMachine *machine)
     machine->multiface_nmi_active = false;
     machine->multiface_invisible = true;
     machine->nmi_request = false;
+    machine->divmmc_nmi_active = false;
+    machine->nmi_ack_pending = false;
     machine->last_m1_ed_prefix = false;
     machine->nmi_stackless_retn = false;
     machine->nmi_retn_reads = 0;
     machine->nmi_write_count = 0;
+}
+
+static bool next_request_nmi(NextMachine *machine, bool divmmc)
+{
+    if (machine->multiface_nmi_active || machine->divmmc_nmi_active)
+        return false;
+
+    machine->divmmc_nmi_active = divmmc;
+    machine->multiface_nmi_active = !divmmc;
+    if (!divmmc)
+        machine->multiface_invisible = false;
+    machine->nmi_request = true;
+    machine->nmi_ack_pending = true;
+    machine->nmi_write_count = 0;
+    return true;
+}
+
+void next_machine_press_nmi(NextMachine *machine)
+{
+    machine->m1_button_until = machine->tape_ticks + 35000;
+    /* NextReg $06 bit 3 enables the physical M1 button. */
+    if ((machine->nextregs[0x06] & 0x08) != 0)
+        next_request_nmi(machine, false);
+}
+
+void next_machine_press_drive(NextMachine *machine)
+{
+    machine->drive_button_until = machine->tape_ticks + 35000;
+    if ((machine->nextregs[0x06] & 0x10) != 0 && (machine->nextregs[0x83] & 1) != 0)
+        next_request_nmi(machine, true);
 }
 
 /* Called on the first opcode fetch of the NMI handler. The acknowledge
@@ -324,6 +450,7 @@ static void next_multiface_reset(NextMachine *machine)
    restored so the NMI leaves memory untouched. */
 static void next_nmi_acknowledged(NextMachine *machine)
 {
+    machine->nmi_ack_pending = false;
     const uint16_t sp = machine->cpu.sp;
 
     machine->nextregs[0xC2] = next_machine_read_memory(machine, sp);
@@ -343,6 +470,122 @@ static void next_nmi_acknowledged(NextMachine *machine)
     machine->nmi_write_count = 0;
 }
 
+static void next_ctc_reset(NextMachine *machine)
+{
+    memset(machine->ctc, 0, sizeof(machine->ctc));
+    machine->ctc_clocked = 0;
+    machine->ctc_output = 0;
+    machine->ctc_pending = 0;
+    machine->ctc_int_until = 0;
+    machine->im2_in_service = 0;
+    machine->nextregs[0xC5] = 0;
+    machine->nextregs[0xC9] = 0;
+}
+
+static void next_ctc_interrupt(NextMachine *machine, uint8_t sources)
+{
+    machine->nextregs[0xC9] |= sources;
+    if ((machine->nextregs[0xC0] & 1) != 0)
+        machine->ctc_pending |= sources & (uint8_t)~(machine->im2_in_service >> 3);
+    else if (sources != 0 && machine->ticks >= machine->ctc_int_until)
+    {
+        const unsigned timing = next_ula_timing(machine);
+        machine->ctc_int_until = machine->ticks + (timing == 2 || timing >= 4 ? 36 : 32);
+    }
+}
+
+static void next_ctc_count(NextMachine *machine, unsigned index)
+{
+    NextCtcChannel *channel = &machine->ctc[index];
+    if (channel->count == 0)
+        channel->count = channel->constant;
+    if (--channel->count == 0)
+    {
+        const uint8_t bit = (uint8_t)(1u << index);
+        machine->ctc_output |= bit;
+        machine->nextregs[0xC9] |= bit;
+        next_ctc_interrupt(machine, machine->nextregs[0xC5] & bit);
+    }
+}
+
+static void next_ctc_advance(NextMachine *machine, uint64_t clocks)
+{
+    while (clocks-- != 0)
+    {
+        const uint8_t output = machine->ctc_output;
+        machine->ctc_output = 0;
+        for (unsigned index = 0; index < 4; ++index)
+        {
+            NextCtcChannel *channel = &machine->ctc[index];
+            const bool high = (output & (1u << ((index + 3) & 3))) != 0;
+            const bool trigger = high != channel->trigger_high &&
+                                 high == ((channel->control & 0x10) != 0);
+            channel->trigger_high = high;
+            if (channel->awaiting_trigger && trigger)
+            {
+                channel->awaiting_trigger = false;
+                channel->running = true;
+                continue;
+            }
+            if (!channel->running)
+                continue;
+            if (channel->count == 0)
+                channel->count = channel->constant;
+            const unsigned mask = (channel->control & 0x20) != 0 ? 255 : 15;
+            if ((channel->control & 0x40) != 0
+                    ? trigger
+                    : (++channel->prescaler & mask) == 0)
+                next_ctc_count(machine, index);
+        }
+    }
+}
+
+static void next_ctc_write(NextMachine *machine, unsigned index, uint8_t value)
+{
+    NextCtcChannel *channel = &machine->ctc[index];
+    const uint8_t bit = (uint8_t)(1u << index);
+    if (channel->awaiting_constant)
+    {
+        channel->constant = value == 0 ? 256 : value;
+        channel->awaiting_constant = false;
+        if (!channel->running)
+        {
+            channel->count = channel->constant;
+            channel->awaiting_trigger = (channel->control & 0x48) == 0x08;
+            channel->running = !channel->awaiting_trigger;
+            machine->ctc_clocked |= bit;
+        }
+        return;
+    }
+    if ((value & 1) == 0)
+        return;
+
+    const bool changed_edge = ((channel->control ^ value) & 0x10) != 0;
+    channel->control = value;
+    if ((value & 0x80) != 0)
+        machine->nextregs[0xC5] |= bit;
+    else
+        machine->nextregs[0xC5] &= (uint8_t)~bit;
+    channel->awaiting_constant = (value & 4) != 0;
+    if ((value & 2) != 0)
+    {
+        channel->running = false;
+        channel->awaiting_trigger = false;
+        channel->count = channel->constant;
+        channel->prescaler = 0;
+        machine->ctc_clocked &= (uint8_t)~bit;
+    }
+    else if (changed_edge && channel->awaiting_trigger)
+    {
+        channel->awaiting_trigger = false;
+        channel->running = true;
+    }
+    else if (changed_edge && channel->running && (value & 0x40) != 0)
+    {
+        next_ctc_count(machine, index);
+    }
+}
+
 static void next_soft_reset(NextMachine *machine)
 {
     const uint16_t af = machine->cpu.af;
@@ -359,6 +602,9 @@ static void next_soft_reset(NextMachine *machine)
 
     machine->initial_pc = 0;
     machine->initial_sp = 0;
+    machine->contention_wait = 0;
+    machine->nextregs[0xA0] = 0;
+    next_wifi_route_pi_uart(machine->wifi, false);
     machine->int_counter = 0;
     machine->rom_bank = 0;
     machine->port_7ffd = 0;
@@ -369,6 +615,7 @@ static void next_soft_reset(NextMachine *machine)
     machine->divmmc_automap = false;
     machine->divmmc_automap_pending = false;
     next_multiface_reset(machine);
+    next_ctc_reset(machine);
     {
         static const uint8_t reset_mmu[NEXT_MMU_SLOT_COUNT] = {
             0xFF, 0xFF, 10, 11, 4, 5, 0, 1};
@@ -651,7 +898,8 @@ bool next_machine_init(
     }
 
     memset(machine, 0, sizeof(*machine));
-    machine->ram = (uint8_t *)calloc(1, NEXT_RAM_SIZE);
+    machine->ram = (uint8_t *)calloc(1, NEXT_RAM_SIZE + NEXT_UPPER_SRAM_SIZE +
+                                        3 * NEXT_MMU_SLOT_SIZE);
     if (machine->ram == NULL)
     {
         next_set_error(error_buffer, error_buffer_size, "Unable to allocate 2 MB of Next RAM.");
@@ -680,13 +928,14 @@ bool next_machine_init(
 
     machine->initialized = true;
     next_sd_init(&machine->sd_card);
+    next_sd_init(&machine->sd_card_2);
     next_rtc_init(&machine->rtc);
     next_dma_init(&machine->dma);
     next_copper_init(&machine->copper_state);
     next_sprite_init(&machine->sprites);
     machine->cpu_pins = z80_init(&machine->cpu);
     machine->audio_num_samples = NEXT_DEFAULT_AUDIO_SAMPLES;
-    next_init_audio(machine, NEXT_DEFAULT_SAMPLE_RATE, 0.35f, 0.14f);
+    next_init_audio(machine, NEXT_DEFAULT_SAMPLE_RATE, 0.35f, 0.20f);
     next_init_keyboard(machine);
     next_machine_reset(machine);
     return true;
@@ -719,6 +968,7 @@ void next_machine_discard(NextMachine *machine)
         return;
     next_wifi_destroy(machine->wifi);
     next_sd_close(&machine->sd_card);
+    next_sd_close(&machine->sd_card_2);
     free(machine->ram);
     free(machine->framebuffer);
     memset(machine, 0, sizeof(*machine));
@@ -748,11 +998,12 @@ void next_machine_reset(NextMachine *machine)
     if (machine == NULL || !machine->initialized)
         return;
     next_wifi_reset(machine->wifi);
+    next_wifi_route_pi_uart(machine->wifi, false);
     memset(machine->nextregs, 0, sizeof(machine->nextregs));
     memcpy(machine->mmu, default_mmu, sizeof(machine->mmu));
     machine->selected_nextreg = 0;
     machine->nextregs[NEXT_REG_MACHINE_ID] = NEXT_MACHINE_ID;
-    machine->nextregs[0x01] = 0x32;
+    machine->nextregs[0x01] = 0x33;
     machine->nextregs[NEXT_REG_MACHINE_TYPE] =
         (uint8_t)((NEXT_MACHINE_TYPE & 0xF8) | 0x02);
     machine->reset_type = 0x04;
@@ -763,12 +1014,23 @@ void next_machine_reset(NextMachine *machine)
     machine->port_dffd = 0;
     machine->timex_video_mode = 0;
     machine->paging_locked = false;
-    machine->nextregs[0x05] = 0x01;
+    machine->nextregs[0x05] = 0x71;
+    memset(machine->joystick_keys, 0x07, sizeof(machine->joystick_keys));
     machine->nextregs[0x06] = 0xA0;
     machine->nextregs[0x08] = 0x10;
-    machine->nextregs[0x0A] = 0x10;
+    machine->ula_contention_disabled = false;
+    machine->contention_wait = 0;
+    machine->ula_bus_latch = 0xFF;
+    machine->nextregs[0x0A] = 0x11;
+    machine->nextregs[0x82] = 0xFF;
+    machine->nextregs[0x83] = 0xFF;
+    machine->nextregs[0x85] = 0xFF;
+    machine->m1_button_until = 0;
+    machine->drive_button_until = 0;
     machine->nextregs[0x0E] = 0x03;
+    /* Firmware from the bundled 24.11 emulator kit predates Issue 5. */
     machine->nextregs[0x0F] = 0x01;
+    next_select_sd(machine, 0xFF);
     machine->nextregs[NEXT_REG_LAYER2_BASE] = 0x08;
     machine->nextregs[0x13] = 0x0B;
     machine->nextregs[NEXT_REG_GLOBAL_TRANSPARENCY] = 0xE3;
@@ -783,6 +1045,10 @@ void next_machine_reset(NextMachine *machine)
     machine->nextregs[0xB8] = 0x83;
     machine->nextregs[0xBB] = 0xCD;
     machine->nextregs[0xC4] = 0x81;
+    machine->uart_int_pending = 0;
+    machine->uart_int_levels = 0;
+    machine->uart_int_until = 0;
+    next_ctc_reset(machine);
     for (unsigned slot = 0; slot < NEXT_MMU_SLOT_COUNT; ++slot)
     {
         machine->nextregs[NEXT_REG_MMU0 + slot] = machine->mmu[slot];
@@ -792,6 +1058,11 @@ void next_machine_reset(NextMachine *machine)
     machine->ticks = 0;
     machine->frame_count = 0;
     machine->frame_tstate = 0;
+    machine->raster_subcycle = 0;
+    machine->raster_span_start = 0;
+    machine->raster_line_offset = 0;
+    machine->raster_wide_frame = false;
+    next_update_raster(machine);
     machine->int_counter = 0;
     machine->border_color = 0;
     machine->layer2_control = 0;
@@ -809,11 +1080,19 @@ void next_machine_reset(NextMachine *machine)
     next_copper_reset(&machine->copper_state);
     machine->copper_debt = 0;
     next_sprite_reset(&machine->sprites);
+    machine->beeper.period = NEXT_BASE_CLOCK_HZ;
+    for (unsigned chip = 0; chip < 3; ++chip)
+        machine->ay[chip].sample_period = NEXT_BASE_CLOCK_HZ / 2;
     beeper_reset(&machine->beeper);
     next_reset_ay(machine);
     machine->audio_cpu_divider = 0;
     machine->ay_clock_divider = 0;
     machine->audio_sample_pos = 0;
+    machine->audio_ay_left = 0.0f;
+    machine->audio_ay_right = 0.0f;
+    machine->audio_ay_count = 0;
+    memset(machine->audio_dc_in, 0, sizeof(machine->audio_dc_in));
+    memset(machine->audio_dc_out, 0, sizeof(machine->audio_dc_out));
     memset(machine->dac, 0x80, sizeof(machine->dac));
     next_reset_palettes(machine);
     machine->cpu_pins = z80_reset(&machine->cpu);
@@ -953,6 +1232,9 @@ uint8_t next_machine_read_memory(const NextMachine *machine, uint16_t address)
     if (machine->config_mode && address < 0x4000)
     {
         const size_t config_offset = address & 0x3FFF;
+        if ((machine->config_page & 0x80) != 0)
+            return machine->ram[NEXT_RAM_SIZE +
+                (size_t)(machine->config_page & 0x7F) * 0x4000 + config_offset];
         if (machine->config_page <= 3)
         {
             return machine->rom[(size_t)machine->config_page * 0x4000 + config_offset];
@@ -978,7 +1260,8 @@ uint8_t next_machine_read_memory(const NextMachine *machine, uint16_t address)
         if (machine->config_page >= 0x10 && machine->config_page <= 0x7F)
         {
             /* SRAM bank 16 is Next RAM bank 0, after the ROMs and divMMC RAM. */
-            return machine->ram[(size_t)(machine->config_page - 0x10) * 0x4000 + config_offset];
+            return next_sram_ram_page(machine, (uint8_t)((machine->config_page - 0x10) * 2 +
+                   config_offset / NEXT_MMU_SLOT_SIZE))[config_offset & (NEXT_MMU_SLOT_SIZE - 1)];
         }
     }
     if ((machine->layer2_map_control & 0x04) != 0)
@@ -986,7 +1269,7 @@ uint8_t next_machine_read_memory(const NextMachine *machine, uint16_t address)
         uint8_t layer2_page;
         size_t layer2_offset;
         if (next_layer2_redirect(machine, address, &layer2_page, &layer2_offset))
-            return next_runtime_ram_page_const(machine, layer2_page)[layer2_offset];
+            return next_sram_ram_page(machine, layer2_page)[layer2_offset];
     }
     if (address < 0x4000 && page == 0xFF &&
         (machine->nextregs[NEXT_REG_ALT_ROM] & 0xC0) == 0x80)
@@ -1005,6 +1288,77 @@ uint8_t next_machine_read_memory(const NextMachine *machine, uint16_t address)
     return next_runtime_ram_page_const(machine, page)[offset];
 }
 
+static void next_write_ram_page(NextMachine *machine, uint8_t page, size_t offset,
+                                uint8_t value, bool physical)
+{
+    uint8_t *const sram = next_sram_ram_page(machine, page);
+    uint8_t *const logical = next_runtime_ram_page(machine, page);
+    uint8_t *byte = (physical ? sram : logical) + offset;
+    if (*byte == value) return;
+    const unsigned screen_page = (machine->port_7ffd & 8) != 0 ? 14 : 10;
+    const unsigned timex = machine->timex_video_mode & 7;
+    const bool lores = (machine->nextregs[0x15] & 0x80) != 0;
+    const bool ula_write = (machine->nextregs[0x68] & 0x80) == 0 &&
+        ((page == screen_page && offset < 6912) ||
+         (page == screen_page + 1 && (lores || timex == 1 || timex == 2 || timex == 6)));
+    const unsigned layer2_bank = ((page >> 1) - machine->nextregs[NEXT_REG_LAYER2_BASE]) & 0x7F;
+    const unsigned layer2_mode = (machine->nextregs[NEXT_REG_LAYER2_MODE] >> 4) & 3;
+    if ((ula_write && (!physical || sram == logical)) ||
+        ((physical || sram == logical) && (machine->layer2_control & 2) != 0 &&
+         layer2_bank < (layer2_mode == 0 ? 3u : 5u)))
+        next_flush_before_video_write(machine);
+    *byte = value;
+}
+
+static void next_write_ram(NextMachine *machine, uint8_t page, size_t offset, uint8_t value)
+{
+    next_write_ram_page(machine, page, offset, value, false);
+}
+
+/* FPGA configuration and physical DMA see SRAM rather than the MMU.
+   The ULA's BRAM shadows the first three screen pages on the CPU bus. */
+static uint8_t *next_sram_byte(NextMachine *machine, uint32_t address)
+{
+    address &= 0x3FFFFF;
+    if (address >= 0x200000)
+        return machine->ram + NEXT_RAM_SIZE + address - 0x200000;
+    if (address >= 0x40000)
+    {
+        const uint32_t offset = address - 0x40000;
+        return next_sram_ram_page(machine, (uint8_t)(offset / NEXT_MMU_SLOT_SIZE)) +
+               (offset & (NEXT_MMU_SLOT_SIZE - 1));
+    }
+    if (address < 0x10000)
+        return machine->rom + address;
+    if (address < 0x12000)
+        return machine->divmmc_rom + address - 0x10000;
+    if (address < 0x14000)
+        return machine->sram_divmmc_upper + address - 0x12000;
+    if (address < 0x18000)
+        return machine->multiface_mem + address - 0x14000;
+    if (address < 0x20000)
+        return machine->alt_rom[(address >> 14) & 1] + (address & 0x3FFF);
+    return machine->divmmc_ram + address - 0x20000;
+}
+
+uint8_t next_machine_read_sram(NextMachine *machine, uint32_t address)
+{
+    return *next_sram_byte(machine, address);
+}
+
+void next_machine_write_sram(NextMachine *machine, uint32_t address, uint8_t value)
+{
+    address &= 0x3FFFFF;
+    if (address >= 0x40000 && address < 0x200000)
+    {
+        const uint32_t offset = address - 0x40000;
+        const uint8_t page = (uint8_t)(offset / NEXT_MMU_SLOT_SIZE);
+        next_write_ram_page(machine, page, offset & (NEXT_MMU_SLOT_SIZE - 1), value, true);
+        return;
+    }
+    *next_sram_byte(machine, address) = value;
+}
+
 void next_machine_write_memory(NextMachine *machine, uint16_t address, uint8_t value)
 {
     const unsigned slot = address >> 13;
@@ -1015,7 +1369,7 @@ void next_machine_write_memory(NextMachine *machine, uint16_t address, uint8_t v
     if (address >= 0x4000 &&
         (address >= 0xC000 || (machine->layer2_map_control & 0xC1) != 0xC1))
     {
-        next_runtime_ram_page(machine, page)[offset] = value;
+        next_write_ram(machine, page, offset, value);
         return;
     }
 
@@ -1039,6 +1393,12 @@ void next_machine_write_memory(NextMachine *machine, uint16_t address, uint8_t v
     if (machine->config_mode && address < 0x4000)
     {
         const size_t config_offset = address & 0x3FFF;
+        if ((machine->config_page & 0x80) != 0)
+        {
+            next_machine_write_sram(machine, 0x200000u +
+                (uint32_t)(machine->config_page & 0x7F) * 0x4000u + (uint32_t)config_offset, value);
+            return;
+        }
         if (machine->config_page <= 3)
         {
             machine->rom[(size_t)machine->config_page * 0x4000 + config_offset] = value;
@@ -1061,8 +1421,8 @@ void next_machine_write_memory(NextMachine *machine, uint16_t address, uint8_t v
         }
         else if (machine->config_page >= 0x10 && machine->config_page <= 0x7F)
         {
-            machine->ram[(size_t)(machine->config_page - 0x10) * 0x4000 +
-                         config_offset] = value;
+            next_machine_write_sram(machine, (uint32_t)machine->config_page * 0x4000u +
+                                             (uint32_t)config_offset, value);
         }
         return;
     }
@@ -1073,7 +1433,7 @@ void next_machine_write_memory(NextMachine *machine, uint16_t address, uint8_t v
         size_t layer2_offset;
         if (next_layer2_redirect(machine, address, &layer2_page, &layer2_offset))
         {
-            next_runtime_ram_page(machine, layer2_page)[layer2_offset] = value;
+            next_write_ram_page(machine, layer2_page, layer2_offset, value, true);
             return;
         }
     }
@@ -1091,7 +1451,7 @@ void next_machine_write_memory(NextMachine *machine, uint16_t address, uint8_t v
     }
     if (page == 0xFF && slot < 2)
         return;
-    next_runtime_ram_page(machine, page)[offset] = value;
+    next_write_ram(machine, page, offset, value);
 }
 
 static void next_set_rom_bank(NextMachine *machine, uint8_t bank)
@@ -1101,9 +1461,30 @@ static void next_set_rom_bank(NextMachine *machine, uint8_t bank)
 
 uint8_t next_machine_read_nextreg(const NextMachine *machine, uint8_t reg)
 {
+    if (reg == 0x10)
+        return (uint8_t)((machine->tape_ticks < machine->drive_button_until ? 2 : 0) |
+                         (machine->tape_ticks < machine->m1_button_until ? 1 : 0));
+    if (reg == 0xB2)
+    {
+        const uint8_t left = (uint8_t)(machine->joystick_mask[0] >> 8);
+        const uint8_t right = (uint8_t)(machine->joystick_mask[1] >> 8);
+        return (uint8_t)((right << 4) | (left & 0x0F));
+    }
+    if (reg == 0xC0)
+        return (uint8_t)((machine->nextregs[reg] & 0xE9) | (machine->cpu.im << 1));
+    if (reg == 0xC9)
+        return machine->nextregs[0xC9] | machine->ctc_pending |
+               ((machine->im2_in_service >> 3) & 0x0F);
+    if (reg == 0x20)
+        return (uint8_t)((machine->nextregs[0xC8] << 6) |
+                         next_machine_read_nextreg(machine, 0xC9));
+    if (reg == 0xCA)
+        return machine->nextregs[0xCA] |
+               ((machine->nextregs[0xC0] & 1) != 0 ? machine->uart_int_pending : 0);
     if (reg == 0x08)
     {
-        return (uint8_t)((machine->nextregs[0x08] & 0x7F) |
+        return (uint8_t)((machine->nextregs[0x08] & 0x3F) |
+                         (machine->ula_contention_disabled ? 0x40 : 0) |
                          (machine->paging_locked ? 0x00 : 0x80));
     }
     if (reg == NEXT_REG_PALETTE_INDEX)
@@ -1151,11 +1532,11 @@ uint8_t next_machine_read_nextreg(const NextMachine *machine, uint8_t reg)
     }
     if (reg == 0x1E || reg == 0x1F)
     {
-        const uint32_t speed = machine->nextregs[NEXT_REG_CPU_SPEED] & 3;
-        const uint32_t row = machine->frame_tstate / (NEXT_LINE_TSTATES << speed);
-        const uint32_t line = (row + NEXT_FRAME_LINES - 32 +
-                               machine->nextregs[0x64]) %
-                              NEXT_FRAME_LINES;
+        const unsigned clock = machine->frame_tstate * 8 /
+            (unsigned)machine->cpu_speed_multiplier + machine->raster_subcycle;
+        const unsigned row = clock / (machine->raster_dots * 2);
+        const unsigned line = (row + machine->raster_lines - machine->raster_paper_row +
+                               machine->raster_line_offset) % machine->raster_lines;
         return reg == 0x1E ? (uint8_t)(line >> 8) : (uint8_t)(line & 0xFF);
     }
     if (reg == 0x19)
@@ -1197,13 +1578,15 @@ static void next_set_cpu_speed(NextMachine *machine, uint8_t value)
 
     if (new_multiplier != old_multiplier)
     {
-        machine->frame_tstate = (uint32_t)((uint64_t)machine->frame_tstate * new_multiplier / old_multiplier);
-        if (machine->int_counter > 0)
-        {
-            machine->int_counter = (int)(((uint64_t)(unsigned)machine->int_counter * new_multiplier +
-                                          old_multiplier - 1u) /
-                                         old_multiplier);
-        }
+        const unsigned clock = machine->frame_tstate * (8 / old_multiplier) +
+                               machine->raster_subcycle;
+        machine->frame_tstate = clock / (8 / new_multiplier);
+        machine->raster_subcycle = clock % (8 / new_multiplier);
+        if (machine->dma.active_burst && machine->dma.prescaler != 0 &&
+            machine->dma.next_due > machine->ticks)
+            machine->dma.next_due = machine->ticks +
+                ((machine->dma.next_due - machine->ticks) * new_multiplier +
+                 old_multiplier - 1) / old_multiplier;
         machine->audio_cpu_divider = (int)((uint64_t)(unsigned)machine->audio_cpu_divider * new_multiplier /
                                            old_multiplier);
     }
@@ -1211,13 +1594,84 @@ static void next_set_cpu_speed(NextMachine *machine, uint8_t value)
     machine->cpu_speed_multiplier = (int)new_multiplier;
 }
 
-void next_machine_write_nextreg(NextMachine *machine, uint8_t reg, uint8_t value)
+static void next_machine_sync_uart(NextMachine *machine)
+{
+    next_wifi_advance(machine->wifi, machine->tape_ticks,
+                      next_system_clocks[machine->nextregs[0x11] & 7]);
+    const uint8_t status = next_wifi_interrupt_status(machine->wifi);
+    const uint8_t enabled = machine->nextregs[0xC6];
+    uint8_t pending = status & enabled & 0x77;
+    if ((enabled & 2) != 0)
+        pending &= (uint8_t)~1;
+    if ((enabled & 0x20) != 0)
+        pending &= (uint8_t)~0x10;
+    machine->nextregs[0xCA] |= (status & ~machine->uart_int_levels & 0x77) |
+                              (pending & ~machine->uart_int_pending);
+    machine->uart_int_levels = status;
+    if ((pending & ~machine->uart_int_pending) != 0)
+        machine->uart_int_until = machine->tape_ticks + 32;
+    machine->uart_int_pending = pending;
+}
+
+static void next_write_nextreg(NextMachine *machine, uint8_t reg, uint8_t value)
 {
     /* The FPGA core-version bytes are read-only.  Nextoid probes NR$00 by
        writing it, however, so preserve that compatibility behaviour while
        protecting the version it subsequently checks. */
-    if (reg == 0x00 || reg == 0x01 || reg == 0x0E)
+    if (reg == 0x00 || reg == 0x01 || reg == 0x0E || reg == 0x0F)
         return;
+    if (reg == 0x0A && !machine->config_mode)
+        value = (uint8_t)((value & ~0x20) | (machine->nextregs[reg] & 0x20));
+    if (reg == 0x11)
+    {
+        if (!machine->config_mode) return;
+        next_machine_sync_uart(machine);
+        value &= 7;
+        const int old_clock = machine->beeper.period;
+        const int new_clock = (int)((next_system_clocks[value] + 4) / 8);
+        machine->beeper.counter = (int)((int64_t)machine->beeper.counter * new_clock / old_clock);
+        machine->beeper.period = new_clock;
+        for (unsigned chip = 0; chip < 3; ++chip)
+        {
+            ay38910_t *ay = &machine->ay[chip];
+            ay->sample_counter = (int)((int64_t)ay->sample_counter * (new_clock / 2) /
+                                       ay->sample_period);
+            ay->sample_period = new_clock / 2;
+        }
+    }
+    if (reg == 0xC6)
+    {
+        machine->nextregs[reg] = value & 0x77;
+        next_machine_sync_uart(machine);
+        return;
+    }
+    if (reg == 0x2B && (machine->nextregs[0x28] & 0x81) == 0x80)
+    {
+        const unsigned address = machine->nextregs[0x29]++;
+        if (address < 32 && (address & 15) < 12)
+            machine->joystick_keys[address >> 4][address & 15] = value & 0x3F;
+    }
+    if (reg == 0xC5)
+    {
+        machine->nextregs[reg] = value & 0x0F;
+        return;
+    }
+    if (reg == 0xC0 && ((value ^ machine->nextregs[reg]) & 1) != 0)
+    {
+        machine->ctc_pending = 0;
+        machine->im2_in_service = 0;
+        machine->ctc_int_until = 0;
+    }
+    if (reg == 0x20)
+    {
+        next_ctc_interrupt(machine, value & 0x0F);
+        return;
+    }
+    if (reg == 0xCA || reg == 0xC9)
+    {
+        machine->nextregs[reg] &= (uint8_t)~value;
+        return;
+    }
     if (reg == NEXT_REG_RESET)
     {
         if ((value & 0x02) != 0)
@@ -1241,7 +1695,7 @@ void next_machine_write_nextreg(NextMachine *machine, uint8_t reg, uint8_t value
             }
             /* A firmware handoff is a CPU reset.  The configured NextRegs,
                MMU and cleared FPGA-loader mask survive it. */
-            next_sd_write_chip_select(&machine->sd_card, 0xFF);
+            next_select_sd(machine, 0xFF);
             next_soft_reset(machine);
         }
         else
@@ -1250,17 +1704,12 @@ void next_machine_write_nextreg(NextMachine *machine, uint8_t reg, uint8_t value
                the request stands. NextZXOS uses it to hand the final stage
                of a snapshot launch to its Multiface code. Requests are
                ignored while a Multiface NMI is already being serviced. */
-            uint8_t nmi_flags = machine->nextregs[reg] & 0x08;
-            if ((value & 0x08) == 0)
-                nmi_flags = 0;
-            else if (!machine->multiface_nmi_active)
-            {
-                machine->multiface_nmi_active = true;
-                machine->multiface_invisible = false;
-                machine->nmi_request = true;
-                machine->nmi_write_count = 0;
+            uint8_t nmi_flags = machine->nextregs[reg] & value & 0x0C;
+            if ((value & 0x08) != 0 && next_request_nmi(machine, false))
                 nmi_flags = 0x08;
-            }
+            else if ((value & 0x04) != 0 && (machine->nextregs[0x06] & 0x10) != 0 &&
+                     (machine->nextregs[0x83] & 1) != 0 && next_request_nmi(machine, true))
+                nmi_flags = 0x04;
             machine->nextregs[reg] =
                 (uint8_t)((value & 0x80) | nmi_flags | (machine->reset_type & 0x03));
         }
@@ -1268,6 +1717,10 @@ void next_machine_write_nextreg(NextMachine *machine, uint8_t reg, uint8_t value
     }
     if (reg == NEXT_REG_MACHINE_TYPE)
     {
+        const uint8_t previous = machine->nextregs[reg];
+        if ((value & 0x80) == 0)
+            value = (uint8_t)((value & 0x0F) | (previous & 0x70));
+        value &= 0x7F;
         const uint8_t type = value & 7;
         machine->loader_active = false;
         if (type == 7)
@@ -1285,6 +1738,16 @@ void next_machine_write_nextreg(NextMachine *machine, uint8_t reg, uint8_t value
         }
     }
     machine->nextregs[reg] = value;
+    if (reg == 0x0A)
+        next_select_sd(machine, machine->sd_chip_select);
+    if (reg == 0xA0 || reg == 0x0B)
+        next_wifi_route_pi_uart(machine->wifi, (machine->nextregs[0xA0] & 0x30) == 0x30 &&
+                                              (machine->nextregs[0x0B] & 0xB0) != 0xB0);
+    if ((reg == 0x03 || reg == 0x05 || reg == 0x11) && machine->frame_tstate == 0)
+    {
+        next_update_raster(machine);
+        next_update_line_interrupt(machine);
+    }
     if (reg == 0x06 || reg == 0x08 || reg == 0x09)
         machine->audio_ay_dirty = true;
     if (reg == 0x06)
@@ -1321,7 +1784,6 @@ void next_machine_write_nextreg(NextMachine *machine, uint8_t reg, uint8_t value
     if (reg == 0x22 || reg == 0x23 || reg == 0x07)
     {
         const uint8_t nr22 = machine->nextregs[0x22];
-        const uint8_t nr23 = machine->nextregs[0x23];
         machine->frame_int_disabled = (nr22 & 0x04) != 0;
         if ((nr22 & 0x02) == 0)
         {
@@ -1330,13 +1792,7 @@ void next_machine_write_nextreg(NextMachine *machine, uint8_t reg, uint8_t value
         }
         else
         {
-            uint16_t target = (uint16_t)nr23 | (uint16_t)((nr22 & 0x01) << 8);
-            uint64_t line_abs = 310;
-            if (target != 0)
-                line_abs = (uint64_t)target - 1;
-            machine->line_int_offset_tstates =
-                line_abs * NEXT_LINE_TSTATES *
-                (uint64_t)machine->cpu_speed_multiplier;
+            next_update_line_interrupt(machine);
         }
     }
     if (reg == NEXT_REG_PALETTE_INDEX)
@@ -1545,9 +2001,195 @@ static uint8_t next_multiface_disable_port(const NextMachine *machine)
     return ports[machine->nextregs[0x0A] >> 6];
 }
 
+static unsigned next_joystick_mode(const NextMachine *machine, unsigned port)
+{
+    const uint8_t setting = machine->nextregs[0x05];
+    return port == 0 ? ((setting >> 6) & 3) | ((setting >> 1) & 4)
+                     : ((setting >> 4) & 3) | ((setting << 1) & 4);
+}
+
+static uint8_t next_read_joystick(const NextMachine *machine, uint8_t port)
+{
+    uint8_t result = 0;
+    for (unsigned index = 0; index < 2; ++index)
+    {
+        const unsigned mode = next_joystick_mode(machine, index);
+        const uint16_t mask = machine->joystick_mask[index];
+        if (port == 0x1F && (mode == 1 || mode == 5))
+            result |= (uint8_t)(mask & (mode == 1 ? 0x3F : 0xFF));
+        else if (port == 0x37 && (mode == 4 || mode == 6))
+            result |= (uint8_t)(mask & (mode == 4 ? 0x3F : 0xFF));
+    }
+    return result;
+}
+
+static uint16_t next_joystick_key_lines(const NextMachine *machine, uint16_t columns)
+{
+    /* Direction order is right, left, down, up, fire. */
+    static const char keys[4][6] = {"21345", "", "85670", "76890"};
+    uint16_t lines = 0;
+    for (unsigned index = 0; index < 2; ++index)
+    {
+        const unsigned mode = next_joystick_mode(machine, index);
+        const uint16_t mask = machine->joystick_mask[index];
+        if (mode == 0 || mode == 2 || mode == 3)
+        {
+            for (unsigned button = 0; button < 5; ++button)
+            {
+                const uint32_t key = machine->keyboard.key_masks[(uint8_t)keys[mode][button]];
+                if ((mask & (1u << button)) != 0 &&
+                    ((key >> KBD_MAX_LINES) & columns) != 0)
+                    lines |= (uint16_t)(key & 0x1F);
+            }
+        }
+        else
+        {
+            const unsigned first_button = mode == 7 ? 0 :
+                                          (mode == 1 || mode == 4 ? 6 : 8);
+            for (unsigned button = first_button; button < 12; ++button)
+            {
+                const uint8_t key = machine->joystick_keys[index][button];
+                if ((mask & (1u << button)) != 0 && (key & 7) < 5 &&
+                    (columns & (1u << (key >> 3))) != 0)
+                    lines |= (uint16_t)(1u << (key & 7));
+            }
+        }
+    }
+    return lines;
+}
+
+/* The raster's horizontal zero is the first displayed ULA pixel.
+   Memory fetch and contention signals start in the preceding border. */
+static unsigned next_ula_phase(const NextMachine *machine, unsigned lead,
+                               unsigned *paper_line)
+{
+    const unsigned line_clocks = machine->raster_dots * 2;
+    const unsigned beam = machine->frame_tstate * (8u / machine->cpu_speed_multiplier) +
+                          machine->raster_subcycle + lead;
+    const unsigned row = (beam / line_clocks) % machine->raster_lines;
+    *paper_line = (row + machine->raster_lines - machine->raster_paper_row) %
+                  machine->raster_lines;
+    return beam % line_clocks;
+}
+
+static unsigned next_ula_bitmap_offset(unsigned column, unsigned y)
+{
+    return ((y & 0xC0) << 5) | ((y & 7) << 8) | ((y & 0x38) << 2) | column;
+}
+
+static bool next_ula_bus_fetch(const NextMachine *machine, uint8_t *value)
+{
+    unsigned y;
+    const unsigned clock = next_ula_phase(machine, 12, &y);
+    const unsigned phase = clock / 8;
+    if (y >= 192 || phase >= 128 || (phase & 7) >= 4)
+        return false;
+
+    const unsigned beam = machine->frame_tstate * (8u / machine->cpu_speed_multiplier) +
+                          machine->raster_subcycle;
+    if (machine->ula_float_clock == beam - (clock & 7))
+    {
+        *value = machine->ula_float_byte;
+        return true;
+    }
+
+    const bool shadow = (machine->port_7ffd & 8) != 0;
+    const unsigned mode = shadow ? 0 : machine->timex_video_mode & 7;
+    const unsigned x = ((phase >> 3) * 16 + ((phase & 2) != 0 ? 8 : 0) +
+                        machine->nextregs[0x26]) & 255;
+    const unsigned column = x >> 3;
+    y = (y + machine->nextregs[0x27]) % 192;
+    unsigned offset = next_ula_bitmap_offset(column, y);
+    if ((phase & 1) != 0)
+        offset = (mode & 2) != 0 ? offset + 0x2000 : 0x1800 + (y >> 3) * 32 + column;
+    if ((mode & 1) != 0 && ((phase & 1) == 0 || (mode & 2) == 0))
+        offset += 0x2000;
+    *value = machine->ram[(shadow ? 7u : 5u) * 0x4000 + offset];
+    return true;
+}
+
+static bool next_ula_contends_page(unsigned timing, uint8_t page)
+{
+    if (timing == 3) return page >= 8 && page < 16;
+    if (timing == 2) return page < 16 && (page & 2) != 0;
+    return timing < 2 && (page == 10 || page == 11);
+}
+
+static uint8_t next_contention_delay(const NextMachine *machine, uint64_t pins)
+{
+    const unsigned timing = next_ula_timing(machine);
+    if (timing >= 4 || machine->ula_contention_disabled)
+        return 0;
+    const uint16_t address = Z80_GET_ADDR(pins);
+    if ((pins & Z80_MREQ) != 0)
+    {
+        uint8_t page = machine->mmu[address >> 13];
+        size_t offset;
+        const bool layer2 = (machine->layer2_map_control & ((pins & Z80_WR) != 0 ? 1 : 4)) != 0;
+        if (address < 0x4000 &&
+            (machine->loader_active || machine->multiface_paged || machine->divmmc_automap ||
+             (machine->divmmc_control & 0x80) != 0 || machine->config_mode))
+            return 0;
+        if (layer2)
+            next_layer2_redirect(machine, address, &page, &offset);
+        if (!next_ula_contends_page(timing, page))
+            return 0;
+    }
+    else
+    {
+        const uint8_t port_enables = machine->nextregs[0x82];
+        const bool port_1ffd = (port_enables & 8) != 0 && (address & 0xF003) == 0x1001;
+        const bool paging_port = timing == 2 && (port_enables & 2) != 0 &&
+                                 (address & 0x8003) == 1 && !port_1ffd;
+        const bool ulaplus_port = (machine->nextregs[0x85] & 1) != 0 &&
+                                 (address == 0xBF3B || address == 0xFF3B);
+        if ((pins & (Z80_IORQ | Z80_M1)) != Z80_IORQ || timing == 3 ||
+            ((address & 1) != 0 && !paging_port && !ulaplus_port))
+            return 0;
+    }
+
+    unsigned line;
+    /* The ULA counter starts 12 dots before pixel zero. Test the wait
+       signal at each 3.5 MHz clock, including the end of the active line. */
+    unsigned hc = next_ula_phase(machine, 48, &line) / 4;
+    if (line >= 192)
+        return 0;
+    uint8_t delay = 0;
+    while (hc < 256)
+    {
+        const unsigned phase = (hc + 1) & 15;
+        if (phase < 4 && !(timing == 3 && phase < 2))
+            break;
+        ++delay;
+        hc += 2;
+    }
+    return delay;
+}
+
 uint8_t next_machine_read_port(NextMachine *machine, uint16_t port)
 {
     const uint8_t port_lsb = (uint8_t)port;
+    if ((port & 0xF8FF) == 0x183B && (machine->nextregs[0x85] & 8) != 0)
+    {
+        const unsigned channel = (port >> 8) & 7;
+        return channel < 4 ? (uint8_t)machine->ctc[channel].count : 0;
+    }
+    if ((machine->nextregs[0x83] & 0x20) != 0 && port_lsb == 0xDF)
+    {
+        if (port == 0xFBDF)
+            return machine->mouse_x;
+        if (port == 0xFFDF)
+            return machine->mouse_y;
+        if (port == 0xFADF)
+        {
+            uint8_t buttons = machine->mouse_buttons;
+            if ((machine->nextregs[0x0A] & 8) != 0)
+                buttons = (uint8_t)((buttons & 0x0C) | ((buttons & 1) << 1) | ((buttons & 2) >> 1));
+            const uint8_t result = (uint8_t)((machine->mouse_wheel << 4) | (~buttons & 0x0F));
+            machine->mouse_wheel = 0;
+            return result;
+        }
+    }
     if (port_lsb == next_multiface_disable_port(machine))
     {
         machine->multiface_paged = false;
@@ -1582,22 +2224,20 @@ uint8_t next_machine_read_port(NextMachine *machine, uint16_t port)
         return machine->selected_nextreg;
     if (port == 0x253B)
     {
+        if (machine->selected_nextreg == 0xCA)
+            next_machine_sync_uart(machine);
         return next_machine_read_nextreg(machine, machine->selected_nextreg);
     }
     if (port == 0x303B)
         return next_sprite_read_status(&machine->sprites);
     if (port == 0x123B)
         return machine->layer2_control;
+    if (port >= 0x133B && port <= 0x163B && port_lsb == 0x3B)
+        next_machine_sync_uart(machine);
     if (port == 0x133B)
-    {
-        return (next_wifi_read_control(machine->wifi) & 0x40) == 0
-                   ? next_wifi_read_status(machine->wifi)
-                   : 0x10;
-    }
+        return next_wifi_read_status(machine->wifi);
     if (port == 0x143B)
-        return (next_wifi_read_control(machine->wifi) & 0x40) == 0
-                   ? next_wifi_read_rx(machine->wifi)
-                   : 0x00;
+        return next_wifi_read_rx(machine->wifi);
     if (port == 0x153B)
         return next_wifi_read_control(machine->wifi);
     if (port == 0x163B)
@@ -1625,16 +2265,36 @@ uint8_t next_machine_read_port(NextMachine *machine, uint16_t port)
     if ((uint8_t)port == 0xE3)
         return machine->divmmc_control;
     if ((uint8_t)port == 0xEB)
-        return next_sd_read_data(&machine->sd_card);
-    if ((uint8_t)port == 0x1F)
-        return machine->joystick_mask;
-    if (port_lsb == 0xFF && (machine->nextregs[0x08] & 0x04) != 0)
-        return machine->timex_video_mode;
+    {
+        if ((machine->nextregs[0x83] & 8) == 0)
+            return 0xFF;
+        return machine->sd_card_2.selected ? next_sd_read_data(&machine->sd_card_2)
+                                           : next_sd_read_data(&machine->sd_card);
+    }
+    if ((port_lsb == 0x1F && (machine->nextregs[0x82] & 0x40) != 0) ||
+        (port_lsb == 0x37 && (machine->nextregs[0x82] & 0x80) != 0))
+        return next_read_joystick(machine, port_lsb);
+    if (port_lsb == 0xFF && (machine->nextregs[0x82] & 1) != 0)
+    {
+        if ((machine->nextregs[0x08] & 0x04) != 0)
+            return machine->timex_video_mode;
+        uint8_t data;
+        return next_ula_timing(machine) < 3 && next_ula_bus_fetch(machine, &data) ? data : 0xFF;
+    }
+    if ((port & 0xF003) == 1 && next_ula_timing(machine) == 3 &&
+        !machine->paging_locked && (machine->nextregs[0x82] & 0x10) != 0)
+    {
+        uint8_t data = machine->ula_bus_latch;
+        return next_ula_bus_fetch(machine, &data) ? (uint8_t)(data | 1) : data;
+    }
     if ((port & 1) == 0)
     {
         const uint16_t columns = (uint16_t)(~(port >> 8)) & 0xFF;
-        const uint16_t lines = kbd_test_lines(&machine->keyboard, columns);
-        return (uint8_t)(0xE0 | ((~lines) & 0x1F));
+        const uint16_t lines = kbd_test_lines(&machine->keyboard, columns) |
+                               next_joystick_key_lines(machine, columns);
+        const bool ear_high = machine->tape_input == NULL ||
+            machine->tape_input(machine->tape_user_data, machine->tape_ticks);
+        return (uint8_t)(0xA0 | (ear_high ? 0x40 : 0) | ((~lines) & 0x1F));
     }
     return 0xFF;
 }
@@ -1675,9 +2335,27 @@ static void next_apply_all_ram_paging(NextMachine *machine)
     }
 }
 
+void next_machine_write_nextreg(NextMachine *machine, uint8_t reg, uint8_t value)
+{
+    if ((reg >= 0x12 && reg <= 0x1C) ||
+        reg == 0x26 || reg == 0x27 ||
+        (reg >= 0x2F && reg <= 0x39) ||
+        (reg >= 0x40 && reg <= 0x4B) ||
+        (reg >= 0x68 && reg <= 0x71))
+        next_flush_before_video_write(machine);
+    next_write_nextreg(machine, reg, value);
+}
+
 void next_machine_write_port(NextMachine *machine, uint16_t port, uint8_t value)
 {
     const uint8_t port_lsb = (uint8_t)port;
+    if ((port & 0xF8FF) == 0x183B && (machine->nextregs[0x85] & 8) != 0)
+    {
+        const unsigned channel = (port >> 8) & 7;
+        if (channel < 4)
+            next_ctc_write(machine, channel, value);
+        return;
+    }
     /* Writing either Multiface port hides it until the next NMI, so later
        software reading those ports cannot page it in by accident. */
     if (port_lsb == next_multiface_enable_port(machine) ||
@@ -1701,10 +2379,11 @@ void next_machine_write_port(NextMachine *machine, uint16_t port, uint8_t value)
         }
         return;
     }
+    if (port >= 0x133B && port <= 0x163B && port_lsb == 0x3B)
+        next_machine_sync_uart(machine);
     if (port == 0x133B)
     {
-        if ((next_wifi_read_control(machine->wifi) & 0x40) == 0)
-            next_wifi_write_tx(machine->wifi, value);
+        next_wifi_write_tx(machine->wifi, value);
         return;
     }
     if (port == 0x143B)
@@ -1828,7 +2507,8 @@ void next_machine_write_port(NextMachine *machine, uint16_t port, uint8_t value)
     }
     else if ((uint8_t)port == 0xE7)
     {
-        next_sd_write_chip_select(&machine->sd_card, value);
+        if ((machine->nextregs[0x83] & 8) != 0)
+            next_select_sd(machine, value);
     }
     else if ((uint8_t)port == 0xE3)
     {
@@ -1836,10 +2516,13 @@ void next_machine_write_port(NextMachine *machine, uint16_t port, uint8_t value)
     }
     else if ((uint8_t)port == 0xEB)
     {
-        next_sd_write_data(&machine->sd_card, value);
+        if ((machine->nextregs[0x83] & 8) != 0)
+            next_sd_write_data(machine->sd_card_2.selected ? &machine->sd_card_2 :
+                                                             &machine->sd_card, value);
     }
     else if (port_lsb == 0xFF)
     {
+        next_flush_before_video_write(machine);
         machine->timex_video_mode = value;
     }
     else if (port == 0x123B)
@@ -1847,6 +2530,7 @@ void next_machine_write_port(NextMachine *machine, uint16_t port, uint8_t value)
         /* With bit 4 set the write only carries the 16K bank offset. */
         if ((value & 0x10) == 0)
         {
+            next_flush_before_video_write(machine);
             machine->layer2_control = value;
             machine->layer2_map_control = value;
         }
@@ -1881,6 +2565,8 @@ void next_machine_write_port(NextMachine *machine, uint16_t port, uint8_t value)
     {
         const uint8_t bank = (uint8_t)(((machine->port_dffd & 0x0F) << 3) |
                                        (value & 7));
+        if ((machine->port_7ffd ^ value) & 8)
+            next_flush_before_video_write(machine);
         machine->port_7ffd = value;
         next_set_rom_bank(machine, (uint8_t)(((machine->port_1ffd & 4) >> 1) |
                                              ((value >> 4) & 1)));
@@ -1893,7 +2579,13 @@ void next_machine_write_port(NextMachine *machine, uint16_t port, uint8_t value)
     }
     else if ((port & 1) == 0)
     {
+        if (machine->border_color != (value & 7))
+            next_flush_before_video_write(machine);
         machine->border_color = value & 7;
+        const bool mic = (value & 8) != 0;
+        if (mic != machine->mic_level && machine->tape_output != NULL)
+            machine->tape_output(machine->tape_user_data, mic, machine->tape_ticks);
+        machine->mic_level = mic;
         beeper_set(&machine->beeper, (value & 0x10) != 0);
     }
 }
@@ -1908,12 +2600,42 @@ void next_machine_write_port(NextMachine *machine, uint16_t port, uint8_t value)
 static NEXT_FORCE_INLINE uint64_t next_machine_tick_inline(NextMachine *machine)
 {
     uint64_t pins;
+    uint64_t sampled_io = 0;
+    bool delay_bus = false;
+    const bool hardware_im2 = (machine->nextregs[0xC0] & 1) != 0;
+    bool interrupt_pauses_dma = false;
 
     /* DMA state is tested inline: this runs every T-state. */
     if (machine->dma.active_burst)
-        next_dma_step(machine, machine->ticks);
+    {
+        if (hardware_im2)
+        {
+            const unsigned in_service = machine->im2_in_service;
+            const unsigned uart_in_service = ((in_service & 2) != 0 ? 3 : 0) |
+                ((in_service & 4) != 0 ? 0x30 : 0) |
+                ((in_service & (1u << 12)) != 0 ? 4 : 0) |
+                ((in_service & (1u << 13)) != 0 ? 0x40 : 0);
+            const unsigned raster_pending = (machine->line_int_pending ? 2 : 0) |
+                ((machine->int_counter != 0 && !machine->line_int_pending) ? 1 : 0);
+            const unsigned raster_in_service = ((in_service & 1) != 0 ? 2 : 0) |
+                ((in_service & (1u << 11)) != 0 ? 1 : 0);
+            const bool dma_nmi = (machine->nextregs[0xCC] & 0x80) != 0 &&
+                (machine->nmi_request || machine->multiface_nmi_active || machine->divmmc_nmi_active);
+            const bool dma_irq =
+                (((raster_pending | raster_in_service) & machine->nextregs[0xCC] & 3) |
+                 ((machine->ctc_pending | (in_service >> 3)) & machine->nextregs[0xCD] & 0x0F) |
+                 ((machine->uart_int_pending | uart_in_service) & machine->nextregs[0xCE] & 0x77)) != 0;
+            interrupt_pauses_dma = dma_nmi || (machine->cpu.im == 2 && dma_irq);
+        }
+        if (interrupt_pauses_dma)
+            ++machine->dma.next_due;
+        else
+            next_dma_step(machine, machine->ticks);
+    }
     /* The Z80 latches NMI on a rising edge, so a one-tick pulse suffices. */
-    if (machine->nmi_request)
+    if (machine->nmi_request && machine->contention_wait == 0 &&
+        !(machine->dma.active_burst && machine->dma.hold_cpu &&
+          !interrupt_pauses_dma))
     {
         machine->cpu_pins |= Z80_NMI;
         machine->nmi_request = false;
@@ -1922,59 +2644,112 @@ static NEXT_FORCE_INLINE uint64_t next_machine_tick_inline(NextMachine *machine)
     {
         machine->cpu_pins &= ~Z80_NMI;
     }
-    if (machine->dma.active_burst && machine->dma.hold_cpu)
+    if (machine->dma.active_burst && machine->dma.hold_cpu && !interrupt_pauses_dma)
     {
         /* A continuous DMA transfer owns the bus: the CPU is frozen and
            drives no bus cycles, but time, interrupts and audio carry on. */
-        pins = machine->cpu_pins & ~Z80_CTRL_PIN_MASK;
+        pins = machine->cpu_pins;
+        delay_bus = true;
+    }
+    else if (machine->contention_wait != 0)
+    {
+        pins = machine->cpu_pins;
+        delay_bus = --machine->contention_wait != 0;
     }
     else
     {
+        /* The classic ROM exchange-and-load entry can also be mapped by
+           NextZXOS. Identify it before bypassing the pulse loader. */
+        if (machine->tape_load_trap != NULL && machine->cpu.step == 192 &&
+            machine->cpu.pc == 0x056C &&
+            next_machine_read_memory(machine, 0x0568) == 0x02 &&
+            next_machine_read_memory(machine, 0x0569) == 0x4F &&
+            next_machine_read_memory(machine, 0x056A) == 0xBF &&
+            next_machine_read_memory(machine, 0x056C) == 0xCD &&
+            next_machine_read_memory(machine, 0x056D) == 0xE7 &&
+            next_machine_read_memory(machine, 0x056E) == 0x05 &&
+            machine->tape_load_trap(machine->tape_user_data, machine))
+            machine->cpu_pins = z80_prefetch(&machine->cpu, machine->cpu.pc);
+        if ((machine->cpu_pins & (Z80_IORQ | Z80_RD | Z80_M1)) == (Z80_IORQ | Z80_RD))
+        {
+            /* Sample on the clock where the Z80 consumes the byte, after
+               any contention, rather than when the I/O strobe starts. */
+            const uint8_t data = next_machine_read_port(machine, Z80_GET_ADDR(machine->cpu_pins));
+            Z80_SET_DATA(machine->cpu_pins, data);
+            sampled_io = machine->cpu_pins;
+        }
         pins = z80_tick(&machine->cpu, machine->cpu_pins);
+        if (machine->cpu_speed_multiplier == 1 &&
+            (pins & (Z80_RD | Z80_WR)) != 0)
+        {
+            machine->contention_wait = next_contention_delay(machine, pins);
+            delay_bus = machine->contention_wait != 0;
+        }
     }
-    /* Test the enable bit rather than the offset: line 1 has offset 0. */
+    const unsigned timing = next_ula_timing(machine);
+    const uint32_t pulse_ticks = timing == 2 || timing >= 4 ? 36u : 32u;
+    uint32_t line_remaining = 0;
+    /* Evaluate against raster time so DMA stalls can neither miss the start
+       of a pulse that's still active nor stretch its end. */
     if ((machine->nextregs[0x22] & 0x02) != 0 &&
         machine->frame_tstate >= machine->line_int_offset_tstates &&
         machine->frame_tstate <
-            machine->line_int_offset_tstates +
-                (uint32_t)(32 * machine->cpu_speed_multiplier))
+            machine->line_int_offset_tstates + pulse_ticks)
     {
-        machine->line_int_pending = true;
+        line_remaining = (uint32_t)(machine->line_int_offset_tstates + pulse_ticks -
+                                    machine->frame_tstate);
     }
-    if (machine->line_int_pending)
+    const uint32_t irq_start =
+        (machine->raster_irq_dot * (uint32_t)machine->cpu_speed_multiplier + 3) / 4;
+    const uint32_t frame_remaining = !machine->frame_int_disabled &&
+                                     machine->frame_tstate >= irq_start &&
+                                     machine->frame_tstate < irq_start + pulse_ticks
+                                         ? irq_start + pulse_ticks - machine->frame_tstate : 0;
+    machine->line_int_pending = line_remaining != 0;
+    machine->int_counter = (int)(line_remaining > frame_remaining ? line_remaining : frame_remaining);
+    unsigned im2_source = 16;
+    bool interrupt = frame_remaining != 0;
+    if (hardware_im2 && machine->cpu.im == 2)
     {
-        if (machine->int_counter == 0)
-            machine->int_counter =
-                32 * machine->cpu_speed_multiplier;
-        if (machine->int_counter > 0 && --machine->int_counter == 0)
+        if (machine->line_int_pending)
+            im2_source = 0;
+        else if ((machine->uart_int_pending & 3) != 0)
+            im2_source = 1;
+        else if ((machine->uart_int_pending & 0x30) != 0)
+            im2_source = 2;
+        else if (machine->ctc_pending != 0)
         {
-            pins &= ~Z80_INT;
-            machine->line_int_pending = false;
+            unsigned channel = 0;
+            while ((machine->ctc_pending & (1u << channel)) == 0)
+                ++channel;
+            im2_source = 3 + channel;
         }
-        else
-        {
-            pins |= Z80_INT;
-        }
+        else if (frame_remaining != 0)
+            im2_source = 11;
+        else if ((machine->uart_int_pending & 4) != 0)
+            im2_source = 12;
+        else if ((machine->uart_int_pending & 0x40) != 0)
+            im2_source = 13;
+        if (machine->im2_in_service != 0 &&
+            (machine->im2_in_service & ((1u << (im2_source + 1)) - 1)) != 0)
+            im2_source = 16;
+        interrupt = im2_source < 16;
     }
-    else if (machine->frame_tstate == 0)
+    else if (!hardware_im2)
     {
-        if (!machine->frame_int_disabled)
-        {
-            pins |= Z80_INT;
-            machine->int_counter =
-                32 * machine->cpu_speed_multiplier;
-        }
-        else
-        {
-            pins &= ~Z80_INT;
-        }
+        interrupt = machine->int_counter != 0 ||
+                    machine->tape_ticks < machine->uart_int_until ||
+                    machine->ticks < machine->ctc_int_until;
     }
-    else if (machine->int_counter > 0 && --machine->int_counter == 0)
+    if (interrupt)
+        pins |= Z80_INT;
+    else
         pins &= ~Z80_INT;
     /* A paged Multiface owns the bottom 16K, so its own interrupt handler at
        0x0038 must not arm divMMC automap. NextZXOS's snapshot launcher ends
        with RETN to a RET in the 48K ROM, which an armed divMMC would hide. */
-    if ((pins & (Z80_M1 | Z80_MREQ | Z80_RD)) == (Z80_M1 | Z80_MREQ | Z80_RD) &&
+    if (!delay_bus &&
+        (pins & (Z80_M1 | Z80_MREQ | Z80_RD)) == (Z80_M1 | Z80_MREQ | Z80_RD) &&
         !machine->loader_active && !machine->multiface_paged &&
         (machine->nextregs[0x0A] & 0x10) != 0)
     {
@@ -2020,9 +2795,21 @@ static NEXT_FORCE_INLINE uint64_t next_machine_tick_inline(NextMachine *machine)
             machine->divmmc_automap = true;
         }
     }
-    if ((pins & (Z80_M1 | Z80_IORQ)) == (Z80_M1 | Z80_IORQ))
+    if (delay_bus)
     {
-        Z80_SET_DATA(pins, 0xFF);
+        /* The bus transaction is serviced once when the stall ends. */
+    }
+    else if ((pins & (Z80_M1 | Z80_IORQ)) == (Z80_M1 | Z80_IORQ))
+    {
+        uint8_t vector = 0xFF;
+        if (im2_source < 16)
+        {
+            machine->im2_in_service |= (uint16_t)(1u << im2_source);
+            if (im2_source >= 3 && im2_source <= 6)
+                machine->ctc_pending &= (uint8_t)~(1u << (im2_source - 3));
+            vector = (uint8_t)((machine->nextregs[0xC0] & 0xE0) | (im2_source << 1));
+        }
+        Z80_SET_DATA(pins, vector);
     }
     else if (pins & Z80_MREQ)
     {
@@ -2030,11 +2817,18 @@ static NEXT_FORCE_INLINE uint64_t next_machine_tick_inline(NextMachine *machine)
         const bool opcode_fetch = (pins & (Z80_M1 | Z80_RD)) == (Z80_M1 | Z80_RD);
         /* The Multiface pages in as the NMI handler's first opcode is
            fetched from 0x0066, so that opcode already comes from its ROM. */
-        if (opcode_fetch && address == 0x0066 && machine->multiface_nmi_active &&
-            !machine->multiface_paged)
+        if (opcode_fetch && address == 0x0066 && machine->nmi_ack_pending)
         {
             next_nmi_acknowledged(machine);
-            machine->multiface_paged = true;
+            if (machine->multiface_nmi_active)
+                machine->multiface_paged = true;
+            else if ((machine->nextregs[0x0A] & 0x10) != 0)
+            {
+                if ((machine->nextregs[0xBB] & 2) != 0)
+                    machine->divmmc_automap = true;
+                else if ((machine->nextregs[0xBB] & 1) != 0)
+                    machine->divmmc_automap_pending = true;
+            }
         }
         if (pins & Z80_RD)
         {
@@ -2053,6 +2847,8 @@ static NEXT_FORCE_INLINE uint64_t next_machine_tick_inline(NextMachine *machine)
                 --machine->nmi_retn_reads;
             }
             Z80_SET_DATA(pins, read_value);
+            if (timing == 3 && next_ula_contends_page(timing, machine->mmu[address >> 13]))
+                machine->ula_bus_latch = read_value;
             if (opcode_fetch)
             {
                 /* RETN (ED 45 and its mirrors, but not RETI) ends the
@@ -2060,6 +2856,9 @@ static NEXT_FORCE_INLINE uint64_t next_machine_tick_inline(NextMachine *machine)
                 const bool retn = machine->last_m1_ed_prefix &&
                                   (read_value & 0xC7) == 0x45 &&
                                   read_value != 0x4D;
+                if (machine->last_m1_ed_prefix && read_value == 0x4D &&
+                    hardware_im2 && machine->cpu.im == 2)
+                    machine->im2_in_service &= (uint16_t)(machine->im2_in_service - 1);
                 machine->last_m1_ed_prefix =
                     !machine->last_m1_ed_prefix && read_value == 0xED;
                 if (retn && machine->nmi_stackless_retn)
@@ -2072,11 +2871,19 @@ static NEXT_FORCE_INLINE uint64_t next_machine_tick_inline(NextMachine *machine)
                     machine->multiface_nmi_active = false;
                     machine->multiface_paged = false;
                 }
+                if (retn && machine->divmmc_nmi_active)
+                {
+                    machine->divmmc_nmi_active = false;
+                    machine->divmmc_automap = false;
+                    machine->divmmc_automap_pending = false;
+                }
             }
         }
         else if (pins & Z80_WR)
         {
-            if (machine->multiface_nmi_active && !machine->multiface_paged)
+            if (timing == 3 && next_ula_contends_page(timing, machine->mmu[address >> 13]))
+                machine->ula_bus_latch = Z80_GET_DATA(pins);
+            if (machine->nmi_ack_pending)
             {
                 /* Remember what the NMI acknowledge overwrites. */
                 machine->nmi_write_address[0] = machine->nmi_write_address[1];
@@ -2089,37 +2896,30 @@ static NEXT_FORCE_INLINE uint64_t next_machine_tick_inline(NextMachine *machine)
             if (address >= 0x4000 &&
                 (address >= 0xC000 || (machine->layer2_map_control & 0xC1) != 0xC1))
             {
-                machine->ram[(size_t)machine->mmu[address >> 13] * NEXT_MMU_SLOT_SIZE +
-                             (address & (NEXT_MMU_SLOT_SIZE - 1))] = Z80_GET_DATA(pins);
+                next_write_ram(machine, machine->mmu[address >> 13],
+                               address & (NEXT_MMU_SLOT_SIZE - 1), Z80_GET_DATA(pins));
             }
             else
             {
                 next_machine_write_memory(machine, address, Z80_GET_DATA(pins));
             }
         }
-        if (opcode_fetch && address >= 0x1FF8 && address <= 0x1FFF)
+        /* When enabled, the exit window unmaps after the divMMC opcode read. */
+        if (opcode_fetch && address >= 0x1FF8 && address <= 0x1FFF &&
+            (machine->nextregs[0xBB] & 0x40) != 0)
         {
             machine->divmmc_automap = false;
             machine->divmmc_automap_pending = false;
         }
     }
-    else if ((pins & Z80_IORQ) != 0 && (pins & Z80_M1) == 0)
+    else if ((pins & (Z80_IORQ | Z80_WR | Z80_M1)) == (Z80_IORQ | Z80_WR))
     {
         const uint16_t port = Z80_GET_ADDR(pins);
-        if (pins & Z80_RD)
-        {
-            Z80_SET_DATA(pins, next_machine_read_port(machine, port));
-        }
-        else if (pins & Z80_WR)
-        {
-            next_machine_write_port(machine, port, Z80_GET_DATA(pins));
-        }
+        next_machine_write_port(machine, port, Z80_GET_DATA(pins));
     }
     machine->cpu_pins = pins;
     ++machine->ticks;
     {
-        const uint32_t frame_ticks =
-            NEXT_FRAME_TSTATES * (uint32_t)machine->cpu_speed_multiplier;
         const uint64_t charge =
             machine->dma.pending_charge != 0 ? next_dma_take_charge(&machine->dma) : 0;
         if (charge == 0)
@@ -2136,17 +2936,18 @@ static NEXT_FORCE_INLINE uint64_t next_machine_tick_inline(NextMachine *machine)
             next_audio_advance(machine, 1 + charge);
         }
         machine->ticks += charge;
-        machine->frame_tstate += (uint32_t)(charge + 1);
-        while (machine->frame_tstate >= frame_ticks)
-        {
-            machine->frame_tstate -= frame_ticks;
-            ++machine->frame_count;
-            machine->line_int_pending = false;
-            machine->int_counter = 0;
-        }
+        if (machine->ctc_clocked != 0)
+            next_ctc_advance(machine, (charge + 1) * (8u / machine->cpu_speed_multiplier));
+        next_advance_raster(machine, (uint32_t)(charge + 1));
     }
     if (machine->debug.callback.func != NULL)
-        machine->debug.callback.func(machine->debug.callback.user_data, pins);
+    {
+        const bool unsampled_io = (pins & (Z80_IORQ | Z80_RD | Z80_M1)) == (Z80_IORQ | Z80_RD);
+        uint64_t debug_pins = delay_bus || unsampled_io ? pins & ~Z80_CTRL_PIN_MASK : pins;
+        if (sampled_io != 0)
+            debug_pins = (sampled_io & ~Z80_INT) | (pins & Z80_INT);
+        machine->debug.callback.func(machine->debug.callback.user_data, debug_pins);
+    }
     return pins;
 }
 
@@ -2162,12 +2963,11 @@ void next_machine_exec_frame(NextMachine *machine)
 
     if (machine == NULL || !machine->initialized)
         return;
+    next_wifi_poll_pi(machine->wifi);
     target = machine->frame_count + 1;
     if (machine->debug.callback.func != NULL)
     {
-        /* A debugger stop leaves the frame unfinished; the next call
-           completes it, so the frame is only rendered (and the Copper
-           advanced) once. */
+        /* The next call resumes from the same beam and CPU position. */
         while (machine->frame_count < target)
         {
             next_machine_tick_inline(machine);
@@ -2180,8 +2980,8 @@ void next_machine_exec_frame(NextMachine *machine)
         while (machine->frame_count < target)
             next_machine_tick_inline(machine);
     }
+    next_machine_sync_uart(machine);
     kbd_update(&machine->keyboard, 20000);
-    next_machine_render_frame_internal(machine, true);
 }
 
 void next_machine_key_down(NextMachine *machine, int key_code)
@@ -2200,10 +3000,31 @@ void next_machine_key_up(NextMachine *machine, int key_code)
     }
 }
 
-void next_machine_set_joystick_mask(NextMachine *machine, uint8_t mask)
+void next_machine_set_joystick_mask(NextMachine *machine, unsigned port, uint16_t mask)
 {
-    if (machine != NULL)
-        machine->joystick_mask = mask;
+    machine->joystick_mask[port] = mask;
+}
+
+void next_machine_move_mouse(NextMachine *machine, int dx, int dy)
+{
+    static const int scale[] = {1, 2, 3, 4};
+    const int sensitivity = scale[machine->nextregs[0x0A] & 3];
+    machine->mouse_x_remainder += dx * sensitivity;
+    machine->mouse_y_remainder += dy * sensitivity;
+    machine->mouse_x = (uint8_t)(machine->mouse_x + machine->mouse_x_remainder / 2);
+    machine->mouse_y = (uint8_t)(machine->mouse_y + machine->mouse_y_remainder / 2);
+    machine->mouse_x_remainder %= 2;
+    machine->mouse_y_remainder %= 2;
+}
+
+void next_machine_set_mouse_buttons(NextMachine *machine, uint8_t buttons)
+{
+    machine->mouse_buttons = buttons & 0x0F;
+}
+
+void next_machine_scroll_mouse(NextMachine *machine, int steps)
+{
+    machine->mouse_wheel = (uint8_t)((machine->mouse_wheel + steps) & 15);
 }
 
 void next_machine_set_host_networking(NextMachine *machine, bool enabled)
@@ -2644,7 +3465,7 @@ static uint8_t next_layer2_read(const NextMachine *machine, unsigned base_bank,
     const unsigned bank = (base_bank + (unsigned)(offset / NEXT_NEX_BANK_SIZE)) & 0x7F;
     const size_t in_bank = offset & (NEXT_NEX_BANK_SIZE - 1);
     const uint8_t page = (uint8_t)(bank * 2 + (in_bank >= NEXT_MMU_SLOT_SIZE));
-    return next_runtime_ram_page_const(machine, page)[in_bank & (NEXT_MMU_SLOT_SIZE - 1)];
+    return next_sram_ram_page(machine, page)[in_bank & (NEXT_MMU_SLOT_SIZE - 1)];
 }
 
 static bool next_layer2_pixel(const NextMachine *machine, int x, int y,
@@ -2759,6 +3580,73 @@ static uint8_t next_ula_screen_read(const NextMachine *machine, bool shadow,
         machine, (uint8_t)(0x0E + ((offset & 0x3FFF) >> 13)))[offset & 0x1FFF];
 }
 
+static void next_prepare_ula_cell(const NextMachine *machine, NextUlaCell *cell,
+                                  unsigned x, unsigned y)
+{
+    const unsigned scroll = machine->nextregs[0x26];
+    cell->shadow = (machine->port_7ffd & 8) != 0;
+    cell->timex = cell->shadow ? 0 : machine->timex_video_mode;
+    cell->scroll = (uint8_t)((scroll & 7) * 2 + ((machine->nextregs[0x68] >> 2) & 1));
+    cell->row = (uint8_t)((y + machine->nextregs[0x27]) % 192);
+    cell->column = (uint8_t)((x + (scroll >> 3)) & 31);
+}
+
+static void next_fetch_ula_byte(const NextMachine *machine, NextUlaCell *cell, unsigned byte)
+{
+    const unsigned index = byte >> 1;
+    const unsigned column = (cell->column + index) & 31;
+    const unsigned bitmap = next_ula_bitmap_offset(column, cell->row);
+    const unsigned mode = cell->timex & 7;
+    const unsigned base = (mode & 1) != 0 ? 0x2000 : 0;
+    if ((byte & 1) == 0)
+        cell->pixels[index] = next_ula_screen_read(machine, cell->shadow, base + bitmap);
+    else
+    {
+        const unsigned attr = (mode & 2) != 0 ? 0x2000 + bitmap
+                             : base + 0x1800 + (cell->row >> 3) * 32 + column;
+        cell->attributes[index] = next_ula_screen_read(machine, cell->shadow, attr);
+    }
+}
+
+static NextUlaCell next_fetch_ula_cell(const NextMachine *machine, unsigned x, unsigned y)
+{
+    NextUlaCell cell;
+    next_prepare_ula_cell(machine, &cell, x, y);
+    for (unsigned byte = 0; byte < 4; ++byte)
+        next_fetch_ula_byte(machine, &cell, byte);
+    return cell;
+}
+
+static void next_fetch_ula_until(NextMachine *machine, unsigned beam)
+{
+    while (machine->ula_fetch_index < 192 * 32 && machine->ula_fetch_clock < beam)
+    {
+        const unsigned y = machine->ula_fetch_index / 32;
+        const unsigned cell = machine->ula_fetch_index % 32;
+        NextUlaCell *sample = &machine->ula_cells[y & 1][cell];
+        if (machine->ula_fetch_phase == 0)
+            next_prepare_ula_cell(machine, sample, cell, y);
+        /* The first cell of each pair fetches its neighbour first. */
+        const unsigned byte = machine->ula_fetch_phase ^ ((cell & 1) != 0 ? 0 : 2);
+        next_fetch_ula_byte(machine, sample, byte);
+        if (byte < 2)
+        {
+            machine->ula_float_clock = machine->ula_fetch_clock;
+            machine->ula_float_byte = byte == 0 ? sample->pixels[0] : sample->attributes[0];
+        }
+        machine->ula_fetch_clock += 8;
+        if (++machine->ula_fetch_phase == 4)
+        {
+            machine->ula_fetch_phase = 0;
+            ++machine->ula_fetch_index;
+            if (cell == 31)
+                machine->ula_fetch_clock += machine->raster_dots * 2 - 32 * 32;
+        }
+    }
+    if (machine->ula_fetch_index == 192 * 32)
+        machine->ula_fetch_clock = UINT32_MAX;
+}
+
 static uint8_t next_lores_index(const NextMachine *machine, int x, int y)
 {
     const bool radastan = (machine->nextregs[0x6A] & 0x20) != 0;
@@ -2791,7 +3679,8 @@ static uint8_t next_lores_index(const NextMachine *machine, int x, int y)
                       (data & 0x0F)));
 }
 
-static void next_render_scanline(NextMachine *machine, int y, int width)
+static void next_render_span(NextMachine *machine, int y, int width, int start, int end,
+                             bool raster)
 {
     const uint8_t tile_control = machine->nextregs[0x6B];
     const bool tile_enabled = (tile_control & 0x80) != 0;
@@ -2801,9 +3690,8 @@ static void next_render_scanline(NextMachine *machine, int y, int width)
     const bool layer2_master_enabled = (machine->layer2_control & 0x02) != 0;
     const unsigned l2_mode =
         (machine->nextregs[NEXT_REG_LAYER2_MODE] >> 4) & 3;
-    const bool shadow = (machine->port_7ffd & 0x08) != 0;
-    const uint8_t timex_mode = machine->timex_video_mode & 7;
-    const bool timex_hires = timex_mode == 6;
+    const bool timex_hires = (machine->port_7ffd & 8) == 0 &&
+                            (machine->timex_video_mode & 7) == 6;
     const uint8_t hires_attr = next_timex_hires_attribute(machine->timex_video_mode);
     const unsigned ula_palette =
         (machine->nextregs[NEXT_REG_PALETTE_CONTROL] & 0x02) != 0 ? 4 : 0;
@@ -2820,12 +3708,12 @@ static void next_render_scanline(NextMachine *machine, int y, int width)
     uint8_t sprite_present[NEXT_SPRITE_DISPLAY_WIDTH] = {0};
     int tm_width = 0;
     uint32_t *row = machine->framebuffer + (size_t)y * (size_t)width;
-    /* Registers and palettes only change between scanlines (the Copper runs
-       before each one), so per-line values are worked out once here. */
     const int ulanext_ink_bits = next_ulanext_ink_bits(machine->nextregs[0x42]);
     const bool classic_ula_lookup = !ula_next && !lores_enabled;
     bool ula_standard[32];
     NextMixerInput input;
+    NextUlaCell sampled_cell = {0};
+    int last_cell = -1;
 
     if (classic_ula_lookup)
     {
@@ -2851,7 +3739,7 @@ static void next_render_scanline(NextMachine *machine, int y, int width)
                                     machine->nextregs[0x4B], sprite_indices,
                                     sprite_present, NEXT_SPRITE_DISPLAY_WIDTH);
 
-    for (int fb_x = 0; fb_x < width; ++fb_x)
+    for (int fb_x = start; fb_x < end; ++fb_x)
     {
         const int frame_x = width == 640 ? fb_x >> 1 : fb_x;
         const bool border = frame_x < 32 || frame_x >= 288 || y < 32 || y >= 224;
@@ -2873,8 +3761,18 @@ static void next_render_scanline(NextMachine *machine, int y, int width)
 
         if (!border)
         {
-            const int ux = (paper_x + machine->nextregs[0x26]) & 0xFF;
-            const int uy = (paper_y + machine->nextregs[0x27]) % 192;
+            const int sample_x = width == 640 ? fb_x - 64 : paper_x * 2;
+            const int cell = paper_x >> 3;
+            if (last_cell != cell)
+            {
+                const unsigned index = (unsigned)(paper_y * 32 + cell);
+                sampled_cell = raster && index < machine->ula_fetch_index
+                                   ? machine->ula_cells[paper_y & 1][cell]
+                                   : next_fetch_ula_cell(machine, (unsigned)cell, (unsigned)paper_y);
+                last_cell = cell;
+            }
+            const unsigned dot = (sample_x & 15) + sampled_cell.scroll;
+            const unsigned column = dot >> 4;
             ula_clipped = paper_x < machine->ula_clip[0] ||
                           paper_x > machine->ula_clip[1] || paper_y < machine->ula_clip[2] ||
                           paper_y > machine->ula_clip[3];
@@ -2882,31 +3780,18 @@ static void next_render_scanline(NextMachine *machine, int y, int width)
             {
                 ula_index = next_lores_index(machine, paper_x, paper_y);
             }
-            else if (timex_hires)
+            else if ((sampled_cell.timex & 7) == 6)
             {
-                const int hx = width == 640 ? fb_x - 64 : paper_x * 2;
-                const unsigned bitmap_row = (unsigned)((uy & 0xC0) << 5) |
-                                            (unsigned)((uy & 7) << 8) | (unsigned)((uy & 0x38) << 2);
-                const unsigned column = (unsigned)hx >> 3;
-                const uint8_t bits = next_ula_screen_read(machine, shadow,
-                                                          ((column & 1) != 0 ? 0x2000 : 0) + bitmap_row + (column >> 1));
-                ink = (bits & (0x80 >> (hx & 7))) != 0;
-                ula_index = next_ula_palette_entry(machine, hires_attr, ink,
+                const uint8_t bits = (dot & 8) != 0 ? sampled_cell.attributes[column]
+                                                   : sampled_cell.pixels[column];
+                ink = (bits & (0x80 >> (dot & 7))) != 0;
+                ula_index = next_ula_palette_entry(machine, next_timex_hires_attribute(sampled_cell.timex), ink,
                                                    ulanext_ink_bits, &ula_fallback);
             }
             else
             {
-                const unsigned screen_base = timex_mode == 1 ? 0x2000 : 0;
-                const unsigned bitmap_row = (unsigned)((uy & 0xC0) << 5) |
-                                            (unsigned)((uy & 7) << 8) | (unsigned)((uy & 0x38) << 2);
-                const unsigned column = (unsigned)ux >> 3;
-                const uint8_t bits = next_ula_screen_read(
-                    machine, shadow, screen_base + bitmap_row + column);
-                const uint8_t attr = timex_mode == 2
-                                         ? next_ula_screen_read(machine, shadow, 0x2000 + bitmap_row + column)
-                                         : next_ula_screen_read(machine, shadow,
-                                                                screen_base + 6144 + (unsigned)(uy >> 3) * 32 + column);
-                ink = (bits & (0x80 >> (ux & 7))) != 0;
+                const uint8_t attr = sampled_cell.attributes[column];
+                ink = (sampled_cell.pixels[column] & (0x80 >> ((dot >> 1) & 7))) != 0;
                 /* In ULANext mode bit 7 belongs to INK/PAPER, not FLASH. */
                 if (!ula_next && (attr & 0x80) != 0 && (machine->frame_count & 16) != 0)
                     ink = !ink;
@@ -2939,7 +3824,12 @@ static void next_render_scanline(NextMachine *machine, int y, int width)
                 machine, lx, ly, &l2_index, &l2_priority);
         }
 
-        if (ula_next && border && !lores_enabled)
+        if (border && timex_hires && !lores_enabled)
+        {
+            ula_index = next_ula_palette_entry(machine, hires_attr, false,
+                                               ulanext_ink_bits, &ula_fallback);
+        }
+        else if (ula_next && border && !lores_enabled)
         {
             /* The border takes the PAPER colour of the same value. */
             ula_fallback = ulanext_ink_bits < 0;
@@ -2986,51 +3876,143 @@ static void next_render_scanline(NextMachine *machine, int y, int width)
     }
 }
 
-static void next_step_copper_line(NextMachine *machine, uint16_t scanline)
-{
-    for (int hc = 0; hc < NEXT_COPPER_COLUMNS_PER_LINE; ++hc)
-    {
-        const int clocks = NEXT_COPPER_CLOCKS_PER_HCOUNT - machine->copper_debt;
-        const int spent = next_copper_step(
-            machine, &machine->copper_state, scanline, (uint16_t)hc, clocks);
-        machine->copper_debt = spent - clocks;
-        if (machine->copper_debt < 0)
-            machine->copper_debt = 0;
-    }
-}
-
-static void next_machine_render_frame_internal(
-    NextMachine *machine, bool advance_copper)
+static bool next_display_is_wide(const NextMachine *machine)
 {
     const unsigned mode = (machine->nextregs[NEXT_REG_LAYER2_MODE] >> 4) & 3;
     const bool tilemap_80_columns = (machine->nextregs[0x6B] & 0xC0) == 0xC0;
-    const bool wide = mode == 2 || (machine->timex_video_mode & 7) == 6 ||
-                      tilemap_80_columns;
-    const int width = wide ? 640 : 320;
-    const bool copper_active = advance_copper &&
-                               !next_copper_idle(&machine->copper_state);
+    const bool half_scroll = (machine->nextregs[0x68] & 0x04) != 0 &&
+                             (machine->nextregs[NEXT_REG_LAYER_SYSTEM] & 0x80) == 0;
+    return mode == 2 || (machine->timex_video_mode & 7) == 6 ||
+           tilemap_80_columns || half_scroll;
+}
 
-    machine->framebuffer_width = width;
-    for (int y = 0; y < NEXT_DISPLAY_HEIGHT; ++y)
+static void next_flush_raster_span(NextMachine *machine, unsigned row, unsigned clock)
+{
+    const unsigned start = machine->raster_span_start / 2;
+    const unsigned end = clock / 2;
+    machine->raster_span_start = clock;
+    if (end <= start) return;
+    const unsigned lines = machine->raster_lines;
+    const unsigned y = (row + lines + 32 - machine->raster_paper_row) % lines;
+    const unsigned next_y = (y + 1) % lines;
+    const unsigned left = machine->raster_dots - 64;
+    const bool draw_right = y < NEXT_DISPLAY_HEIGHT && start < 576;
+    const bool draw_left = next_y < NEXT_DISPLAY_HEIGHT && end > left;
+    if (!draw_right && !draw_left) return;
+    machine->raster_wide_frame |= next_display_is_wide(machine);
+    if (machine->framebuffer_width == 320 && machine->raster_wide_frame)
     {
-        if (copper_active && y >= 32 && y < 224)
+        for (int i = 320 * NEXT_DISPLAY_HEIGHT; i-- > 0;)
         {
-            next_step_copper_line(machine, (uint16_t)(y - 32));
+            machine->framebuffer[i * 2 + 1] = machine->framebuffer[i];
+            machine->framebuffer[i * 2] = machine->framebuffer[i];
         }
-        next_render_scanline(machine, y, width);
+        machine->framebuffer_width = 640;
     }
-    if (copper_active)
+    const int width = machine->framebuffer_width;
+    const int scale = 640 / width;
+    if (draw_right)
     {
-        for (int y = 192; y < NEXT_FRAME_LINES; ++y)
+        const unsigned right = end < 576 ? end : 576;
+        next_render_span(machine, y, width, (start + 64) / scale, (right + 64) / scale, true);
+    }
+    if (draw_left)
+    {
+        const unsigned first = start > left ? start : left;
+        next_render_span(machine, next_y, width, (first - left) / scale, (end - left) / scale, true);
+    }
+}
+
+static void next_flush_before_video_write(NextMachine *machine)
+{
+    const unsigned line_clocks = machine->raster_dots * 2;
+    const unsigned beam = machine->frame_tstate * (8u / (unsigned)machine->cpu_speed_multiplier) +
+                          machine->raster_subcycle;
+    if (beam != 0)
+        next_flush_raster_span(machine, beam / line_clocks, beam % line_clocks);
+}
+
+static void next_advance_raster(NextMachine *machine, uint32_t ticks)
+{
+    const unsigned clocks_per_tick = 8u / (unsigned)machine->cpu_speed_multiplier;
+    unsigned line_clocks = machine->raster_dots * 2;
+    unsigned frame_clocks = line_clocks * machine->raster_lines;
+    unsigned beam = machine->frame_tstate * clocks_per_tick + machine->raster_subcycle;
+    unsigned remaining = ticks * clocks_per_tick;
+    if (beam >= frame_clocks)
+        beam %= frame_clocks;
+    while (remaining != 0)
+    {
+        const unsigned row = beam / line_clocks;
+        const unsigned clock = beam % line_clocks;
+        const unsigned lines = machine->raster_lines;
+        unsigned advance = line_clocks - clock;
+        if (clock == 0 && row == machine->raster_paper_row)
         {
-            next_step_copper_line(machine, (uint16_t)y);
+            machine->raster_line_offset = machine->nextregs[0x64];
+            next_update_line_interrupt(machine);
+        }
+        if (!next_copper_idle(&machine->copper_state))
+        {
+            const unsigned line = (row + lines - machine->raster_paper_row +
+                                   machine->raster_line_offset) % lines;
+            if (machine->copper_debt != 0)
+                --machine->copper_debt;
+            else
+            {
+                const NextCopperInstruction inst =
+                    next_copper_step(&machine->copper_state, (uint16_t)line, (uint16_t)clock);
+                if (inst.op == NEXT_COPPER_OP_MOVE)
+                {
+                    next_flush_raster_span(machine, row, clock);
+                    next_write_nextreg(machine, inst.reg, inst.value);
+                    machine->copper_debt = 1;
+                }
+            }
+            advance = 1;
+        }
+        if (advance > remaining) advance = remaining;
+        if (machine->ula_fetch_clock < beam + advance)
+            next_fetch_ula_until(machine, beam + advance);
+        if (clock + advance >= 1024)
+            machine->ula_contention_disabled = (machine->nextregs[0x08] & 0x40) != 0;
+        if (clock + advance == line_clocks)
+        {
+            next_flush_raster_span(machine, row, line_clocks);
+            machine->raster_span_start = 0;
+        }
+        beam += advance;
+        remaining -= advance;
+        if (beam == frame_clocks)
+        {
+            beam = 0;
+            if (machine->framebuffer_width == 640 && !machine->raster_wide_frame)
+            {
+                for (int i = 0; i < 320 * NEXT_DISPLAY_HEIGHT; ++i)
+                    machine->framebuffer[i] = machine->framebuffer[i * 2];
+                machine->framebuffer_width = 320;
+            }
+            machine->raster_wide_frame = false;
+            ++machine->frame_count;
+            machine->line_int_pending = false;
+            machine->int_counter = 0;
+            next_update_raster(machine);
+            next_update_line_interrupt(machine);
+            line_clocks = machine->raster_dots * 2;
+            frame_clocks = line_clocks * machine->raster_lines;
         }
     }
+    const unsigned new_clocks_per_tick = 8u / (unsigned)machine->cpu_speed_multiplier;
+    machine->frame_tstate = beam / new_clocks_per_tick;
+    machine->raster_subcycle = beam % new_clocks_per_tick;
 }
 
 void next_machine_render_frame(NextMachine *machine)
 {
-    next_machine_render_frame_internal(machine, false);
+    const int width = next_display_is_wide(machine) ? 640 : 320;
+    machine->framebuffer_width = width;
+    for (int y = 0; y < NEXT_DISPLAY_HEIGHT; ++y)
+        next_render_span(machine, y, width, 0, width, false);
 }
 
 bool next_machine_load_nex_data(
@@ -3251,7 +4233,7 @@ bool next_machine_load_snx_data(
         return false;
     }
     stack_pointer = next_read_u16(data + 23);
-    if (stack_pointer < 0x4000 || stack_pointer == 0xFFFF)
+    if (data_size == SNX_48K_SIZE && (stack_pointer < 0x4000 || stack_pointer == 0xFFFF))
     {
         next_set_error(error_buffer, error_buffer_size,
                        "Invalid SNX program-counter stack address.");
@@ -3263,6 +4245,12 @@ bool next_machine_load_snx_data(
     {
         const uint8_t *trailer = data + SNX_48K_SIZE;
         program_counter = next_read_u16(trailer);
+        if (trailer[3] != 0)
+        {
+            next_set_error(error_buffer, error_buffer_size,
+                           "TR-DOS-paged SNX snapshots require a Beta Disk ROM.");
+            return false;
+        }
         selected_bank = (uint8_t)(trailer[2] & 0x07);
         if (data_size != ((selected_bank == 2 || selected_bank == 5)
                               ? SNX_128K_SIZE + SNX_BANK_SIZE
@@ -3318,7 +4306,7 @@ bool next_machine_load_snx_data(
 
     machine->port_1ffd = 0x04;
     machine->port_dffd = 0;
-    machine->paging_locked = false;
+    machine->paging_locked = is_128k && (machine->port_7ffd & 0x20) != 0;
     machine->rom_bank = (uint8_t)(((machine->port_1ffd & 0x04) >> 1) |
                                   ((machine->port_7ffd & 0x10) >> 4));
     machine->loader_active = false;

@@ -2,9 +2,32 @@
 
 #include "next_machine.h"
 
+#include <string.h>
+
 enum {
-    NEXT_DMA_RESET_CYCLE_LEN = 3
+    NEXT_DMA_RESET_CYCLE_LEN = 3,
+    NEXT_DDMA_PHYSICAL = 1,
+    NEXT_DDMA_RECTANGLE = 2,
+    NEXT_DDMA_TRANSPARENT = 4,
+    NEXT_DDMA_FILL = 8,
+    NEXT_DDMA_LAYER2 = 16,
+    NEXT_DDMA_SHADOW = 32
 };
+
+enum {
+    NEXT_DDMA_WIDTH,
+    NEXT_DDMA_HEIGHT,
+    NEXT_DDMA_STRIDE_A,
+    NEXT_DDMA_STRIDE_B
+};
+
+static void next_dma_clear_extension(NextDma *dma) {
+    dma->ddma_flags = 0;
+    dma->ddma_high_a = dma->ddma_high_b = 0;
+    memset(dma->ddma_geometry, 0, sizeof(dma->ddma_geometry));
+    dma->ddma_transparent = dma->ddma_fill = 0;
+    dma->row_column = 0;
+}
 
 static uint8_t next_dma_cycle_len(uint8_t value) {
     switch (value & 0x03) {
@@ -27,12 +50,12 @@ static uint8_t next_dma_addr_mode(uint8_t value) {
     return NEXT_DMA_ADDR_DECREMENT;
 }
 
-static uint16_t next_dma_step_addr(uint16_t address, uint8_t mode) {
+static uint32_t next_dma_step_addr(uint32_t address, uint8_t mode) {
     switch (mode) {
     case NEXT_DMA_ADDR_INCREMENT:
-        return (uint16_t)(address + 1);
+        return address + 1;
     case NEXT_DMA_ADDR_DECREMENT:
-        return (uint16_t)(address - 1);
+        return address - 1;
     default:
         return address;
     }
@@ -98,62 +121,70 @@ void next_dma_reset(NextDma *dma) {
     dma->read_reg = 0;
     dma->end_of_block = false;
     dma->at_least_one = false;
+    dma->pending_charge = 0;
+    next_dma_clear_extension(dma);
 }
 
 void next_dma_set_z80_mode(NextDma *dma, bool on) {
     dma->z80_mode = on;
 }
 
-static uint8_t next_dma_endpoint_read(
-    NextMachine *machine,
-    bool is_io,
-    uint16_t address
-) {
-    if (is_io) {
-        return next_machine_read_port(machine, address);
-    }
-    return next_machine_read_memory(machine, address);
+static uint8_t next_dma_flags(const NextDma *dma) {
+    return dma->z80_mode ? 0 : dma->ddma_flags;
 }
 
-static void next_dma_endpoint_write(
-    NextMachine *machine,
-    bool is_io,
-    uint16_t address,
-    uint8_t value
-) {
-    if (is_io) {
-        next_machine_write_port(machine, address, value);
+static void next_dma_load_addresses(NextDma *dma) {
+    dma->cur_a = ((uint32_t)dma->ddma_high_a << 16) | dma->port_a_start;
+    dma->cur_b = ((uint32_t)dma->ddma_high_b << 16) | dma->port_b_start;
+    dma->row_a = dma->cur_a;
+    dma->row_b = dma->cur_b;
+    dma->row_column = 0;
+}
+
+static void next_dma_transfer_byte(NextMachine *machine, NextDma *dma) {
+    const uint8_t flags = next_dma_flags(dma);
+    const bool physical = (flags & NEXT_DDMA_PHYSICAL) != 0;
+    const bool fill = (flags & NEXT_DDMA_FILL) != 0;
+    const uint32_t source = dma->a_to_b ? dma->cur_a : dma->cur_b;
+    const uint32_t destination = dma->a_to_b ? dma->cur_b : dma->cur_a;
+    const bool source_io = dma->a_to_b ? dma->a_is_io : dma->b_is_io;
+    const bool destination_io = dma->a_to_b ? dma->b_is_io : dma->a_is_io;
+    uint8_t value = dma->ddma_fill;
+    if (!fill) {
+        if (source_io)
+            value = next_machine_read_port(machine, (uint16_t)source);
+        else if (physical)
+            value = next_machine_read_sram(machine, source);
+        else
+            value = next_machine_read_memory(machine, (uint16_t)source);
+    }
+
+    ++dma->counter;
+    --dma->remaining;
+    if (fill || (flags & NEXT_DDMA_TRANSPARENT) == 0 || value != dma->ddma_transparent) {
+        if (destination_io)
+            next_machine_write_port(machine, (uint16_t)destination, value);
+        else if (physical)
+            next_machine_write_sram(machine, destination, value);
+        else
+            next_machine_write_memory(machine, (uint16_t)destination, value);
+    }
+    if (!dma->in_transfer)
         return;
-    }
-    next_machine_write_memory(machine, address, value);
-}
 
-static uint8_t next_dma_port_read(NextDma *dma, NextMachine *machine, bool a) {
-    if (a) {
-        uint8_t v = next_dma_endpoint_read(machine, dma->a_is_io, dma->cur_a);
-        dma->cur_a = next_dma_step_addr(dma->cur_a, dma->a_mode);
-        return v;
+    if ((flags & NEXT_DDMA_RECTANGLE) != 0 &&
+        ++dma->row_column >= dma->ddma_geometry[NEXT_DDMA_WIDTH]) {
+        dma->row_column = 0;
+        dma->row_a += dma->ddma_geometry[NEXT_DDMA_STRIDE_A];
+        dma->row_b += dma->ddma_geometry[NEXT_DDMA_STRIDE_B];
+        dma->cur_a = dma->row_a;
+        dma->cur_b = dma->row_b;
+    } else {
+        if (!fill || !dma->a_to_b)
+            dma->cur_a = next_dma_step_addr(dma->cur_a, dma->a_mode);
+        if (!fill || dma->a_to_b)
+            dma->cur_b = next_dma_step_addr(dma->cur_b, dma->b_mode);
     }
-    {
-        uint8_t v = next_dma_endpoint_read(machine, dma->b_is_io, dma->cur_b);
-        dma->cur_b = next_dma_step_addr(dma->cur_b, dma->b_mode);
-        return v;
-    }
-}
-
-static void next_dma_port_write(
-    NextDma *dma,
-    NextMachine *machine,
-    bool a,
-    uint8_t value
-) {
-    if (a) {
-        next_dma_endpoint_write(machine, dma->a_is_io, dma->cur_a, value);
-        dma->cur_a = next_dma_step_addr(dma->cur_a, dma->a_mode);
-        return;
-    }
-    next_dma_endpoint_write(machine, dma->b_is_io, dma->cur_b, value);
-    dma->cur_b = next_dma_step_addr(dma->cur_b, dma->b_mode);
 }
 
 /* byteCycles: read cycle length + write cycle length, source/dest per
@@ -165,7 +196,8 @@ static uint64_t next_dma_byte_cycles_for(const NextDma *dma) {
         src_cyc = dma->b_cycle_len;
         dst_cyc = dma->a_cycle_len;
     }
-    return (uint64_t)src_cyc + (uint64_t)dst_cyc;
+    return (next_dma_flags(dma) & NEXT_DDMA_FILL) != 0 ? dst_cyc :
+           (uint64_t)src_cyc + (uint64_t)dst_cyc;
 }
 
 static uint64_t next_dma_prescaler_tstates(const NextMachine *machine, const NextDma *dma) {
@@ -189,99 +221,48 @@ static uint64_t next_dma_per_byte_cycles(const NextMachine *machine, const NextD
 static void next_dma_finish_block(NextDma *dma) {
     dma->end_of_block = true;
     if (dma->auto_restart) {
-        dma->cur_a = dma->port_a_start;
-        dma->cur_b = dma->port_b_start;
+        next_dma_load_addresses(dma);
         dma->counter = next_dma_counter_init(dma);
     } else {
         dma->at_least_one = false;
     }
 }
 
-static void next_dma_run_block(NextMachine *machine, NextDma *dma) {
-    bool src_is_a;
-    if (dma->bus_delay) {
-        dma->stalled = true;
-        return;
-    }
-    dma->stalled = false;
-    src_is_a = dma->a_to_b;
-    dma->in_transfer = true;
-    while (dma->remaining > 0) {
-        uint8_t b = next_dma_port_read(dma, machine, src_is_a);
-        dma->counter++;
-        dma->remaining--;
-        next_dma_port_write(dma, machine, !src_is_a, b);
-        if (!dma->in_transfer) {
-            return;
-        }
-        dma->at_least_one = true;
-        if (dma->bus_delay && dma->remaining > 0) {
-            dma->in_transfer = false;
-            dma->stalled = true;
-            return;
-        }
-    }
-    dma->in_transfer = false;
-    dma->pending_charge += dma->last_duration;
-    next_dma_finish_block(dma);
-}
-
 /* Bytes left in the block from the current counter position. */
-static int next_dma_block_bytes(const NextDma *dma) {
-    int moved = 0;
-    uint16_t c;
-    for (c = dma->counter;;) {
-        moved++;
-        c++;
-        if (c >= dma->block_len) {
-            break;
-        }
+static uint32_t next_dma_block_bytes(const NextDma *dma) {
+    if ((next_dma_flags(dma) & NEXT_DDMA_RECTANGLE) != 0) {
+        const uint16_t width = dma->ddma_geometry[NEXT_DDMA_WIDTH];
+        const uint16_t height = dma->ddma_geometry[NEXT_DDMA_HEIGHT];
+        if (width == 0 || height == 0)
+            return 1;
+        return (uint32_t)width * height;
     }
-    return moved;
+    return dma->counter < dma->block_len ? (uint32_t)dma->block_len - dma->counter :
+           dma->counter == 0xFFFF ? (uint32_t)dma->block_len + 1 : 1;
 }
 
 static void next_dma_trigger(NextMachine *machine, NextDma *dma) {
-    int moved;
-    if (dma->in_transfer || dma->active_burst || dma->stalled) {
+    if (dma->in_transfer || dma->active_burst) {
         return;
     }
-    moved = next_dma_block_bytes(dma);
-    dma->last_duration = (uint64_t)(unsigned)moved * next_dma_per_byte_cycles(machine, dma);
-
-    /* A prescaler paces each byte (typically DAC sample playback). Burst
-       mode returns the bus to the CPU between bytes; continuous mode keeps
-       it, so the CPU is held until the block completes. */
-    if (dma->prescaler != 0) {
-        dma->active_burst = true;
-        dma->hold_cpu = dma->mode == NEXT_DMA_MODE_CONTINUOUS;
-        dma->remaining = moved;
-        dma->next_due = machine->ticks;
-        return;
-    }
-
-    dma->remaining = moved;
-    next_dma_run_block(machine, dma);
+    /* A prescaled burst yields the bus between bytes. All transfers run
+       against the machine clock so video observes individual writes. */
+    dma->active_burst = true;
+    dma->hold_cpu = dma->mode == NEXT_DMA_MODE_CONTINUOUS || dma->prescaler == 0;
+    dma->remaining = next_dma_block_bytes(dma);
+    dma->next_due = machine->ticks + next_dma_per_byte_cycles(machine, dma);
 }
 
 void next_dma_step(NextMachine *machine, uint64_t now) {
     NextDma *dma = &machine->dma;
     uint64_t per;
-    bool src_is_a;
     if (!dma->active_burst) {
         return;
     }
-    if (dma->bus_delay) {
-        dma->next_due = now;
-        return;
-    }
     per = next_dma_per_byte_cycles(machine, dma);
-    src_is_a = dma->a_to_b;
     dma->in_transfer = true;
     while (dma->remaining > 0 && now >= dma->next_due) {
-        uint8_t b = next_dma_port_read(dma, machine, src_is_a);
-        dma->counter++;
-        dma->remaining--;
-        next_dma_port_write(dma, machine, !src_is_a, b);
+        next_dma_transfer_byte(machine, dma);
         if (!dma->in_transfer) {
             return;
         }
@@ -295,9 +276,7 @@ void next_dma_step(NextMachine *machine, uint64_t now) {
     dma->in_transfer = false;
     if (dma->remaining == 0) {
         next_dma_finish_block(dma);
-        if (dma->auto_restart && !dma->hold_cpu) {
-            /* Burst transfers with auto-restart loop, e.g. a looping
-               sample buffer. */
+        if (dma->auto_restart) {
             dma->remaining = next_dma_block_bytes(dma);
         } else {
             dma->active_burst = false;
@@ -312,7 +291,7 @@ uint64_t next_dma_take_charge(NextDma *dma) {
     return charge;
 }
 
-static void next_dma_apply_pending(NextDma *dma, uint8_t op, uint8_t value) {
+static void next_dma_apply_pending(NextMachine *machine, NextDma *dma, uint8_t op, uint8_t value) {
     switch (op) {
     case NEXT_DMA_OP_PORT_A_LOW:
         dma->port_a_start = (uint16_t)((dma->port_a_start & 0xFF00u) | value);
@@ -348,6 +327,46 @@ static void next_dma_apply_pending(NextDma *dma, uint8_t op, uint8_t value) {
         dma->read_mask = (uint8_t)(value & 0x7F);
         dma->read_reg = next_dma_first_read_reg(dma);
         break;
+    case NEXT_DMA_OP_DDMA_BYTE:
+        switch (dma->ddma_command) {
+        case 0xD7: dma->ddma_high_a = value; break;
+        case 0xDB: dma->ddma_high_b = value; break;
+        case 0xDF:
+            dma->ddma_flags = value & 0x3F;
+            if ((value & NEXT_DDMA_LAYER2) != 0) {
+                next_dma_push(dma, NEXT_DMA_OP_DDMA_X_LOW);
+                next_dma_push(dma, NEXT_DMA_OP_DDMA_X_HIGH);
+                next_dma_push(dma, NEXT_DMA_OP_DDMA_Y);
+            }
+            break;
+        case 0xF3: dma->ddma_transparent = value; break;
+        case 0xF7: dma->ddma_fill = value; break;
+        }
+        break;
+    case NEXT_DMA_OP_DDMA_LOW:
+        dma->ddma_geometry[(dma->ddma_command - 0xE3) >> 2] = value;
+        break;
+    case NEXT_DMA_OP_DDMA_HIGH:
+        dma->ddma_geometry[(dma->ddma_command - 0xE3) >> 2] |= (uint16_t)value << 8;
+        break;
+    case NEXT_DMA_OP_DDMA_X_LOW:
+        dma->ddma_x = value;
+        break;
+    case NEXT_DMA_OP_DDMA_X_HIGH:
+        dma->ddma_x |= (uint16_t)(value & 1) << 8;
+        break;
+    case NEXT_DMA_OP_DDMA_Y: {
+        const bool columns = (machine->nextregs[0x70] & 0x30) != 0;
+        const uint8_t bank = machine->nextregs[(dma->ddma_flags & NEXT_DDMA_SHADOW) != 0
+                                               ? 0x13 : 0x12] & 0x7F;
+        const uint32_t address = 0x40000u + (uint32_t)bank * 0x4000u +
+            (columns ? (uint32_t)dma->ddma_x * 256u + value
+                     : (uint32_t)value * 256u + (uint8_t)dma->ddma_x);
+        dma->port_b_start = (uint16_t)address;
+        dma->ddma_high_b = (uint8_t)(address >> 16);
+        dma->ddma_geometry[NEXT_DDMA_STRIDE_B] = 256;
+        break;
+    }
     default:
         break;
     }
@@ -356,11 +375,11 @@ static void next_dma_apply_pending(NextDma *dma, uint8_t op, uint8_t value) {
 static void next_dma_command(NextMachine *machine, NextDma *dma, uint8_t value) {
     switch (value) {
     case 0xC3:
+        next_dma_clear_extension(dma);
         dma->in_transfer = false;
         dma->active_burst = false;
         dma->hold_cpu = false;
         dma->remaining = 0;
-        dma->stalled = false;
         dma->end_of_block = false;
         dma->at_least_one = false;
         dma->a_cycle_len = NEXT_DMA_RESET_CYCLE_LEN;
@@ -368,9 +387,28 @@ static void next_dma_command(NextMachine *machine, NextDma *dma, uint8_t value) 
         dma->prescaler = 0;
         dma->auto_restart = false;
         break;
+    case 0xD7:
+    case 0xDB:
+    case 0xDF:
+    case 0xF3:
+    case 0xF7:
+        if (!dma->z80_mode) {
+            dma->ddma_command = value;
+            next_dma_push(dma, NEXT_DMA_OP_DDMA_BYTE);
+        }
+        break;
+    case 0xE3:
+    case 0xE7:
+    case 0xEB:
+    case 0xEF:
+        if (!dma->z80_mode) {
+            dma->ddma_command = value;
+            next_dma_push(dma, NEXT_DMA_OP_DDMA_LOW);
+            next_dma_push(dma, NEXT_DMA_OP_DDMA_HIGH);
+        }
+        break;
     case 0xCF:
-        dma->cur_a = dma->port_a_start;
-        dma->cur_b = dma->port_b_start;
+        next_dma_load_addresses(dma);
         dma->counter = next_dma_counter_init(dma);
         dma->end_of_block = false;
         break;
@@ -405,7 +443,6 @@ static void next_dma_command(NextMachine *machine, NextDma *dma, uint8_t value) 
         dma->active_burst = false;
         dma->hold_cpu = false;
         dma->remaining = 0;
-        dma->stalled = false;
         dma->in_transfer = false;
         dma->at_least_one = false;
         break;
@@ -497,7 +534,7 @@ void next_dma_write_command(NextMachine *machine, uint8_t value) {
             dma->pending[i - 1] = dma->pending[i];
         }
         dma->pending_count--;
-        next_dma_apply_pending(dma, op, value);
+        next_dma_apply_pending(machine, dma, op, value);
         return;
     }
     next_dma_decode_base(machine, dma, value);

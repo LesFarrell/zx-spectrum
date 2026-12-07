@@ -50,6 +50,7 @@ typedef struct Spectrum {
     zx_disk_read_sector_callback_t disk_read_sector;
     zx_disk_write_sector_callback_t disk_write_sector;
     zx_disk_sector_id_callback_t disk_sector_id;
+    Wd1772WriteTrack disk_write_track;
     void *disk_user_data;
     zx_microdrive_ready_callback_t microdrive_ready;
     zx_microdrive_write_protected_callback_t microdrive_write_protected;
@@ -98,6 +99,7 @@ typedef struct Spectrum {
     uint8_t opus_pia[4];
     bool opus_rom_loaded;
 
+    int framebuffer_width;
     uint32_t framebuffer[ZX_SCREEN_MAX_WIDTH * ZX_SCREEN_HEIGHT];
 } Spectrum;
 
@@ -194,6 +196,7 @@ void spectrum_configure_disk(
     zx_disk_read_sector_callback_t read_sector,
     zx_disk_write_sector_callback_t write_sector,
     zx_disk_sector_id_callback_t sector_id,
+    Wd1772WriteTrack write_track,
     void *user_data
 );
 
@@ -208,8 +211,9 @@ void spectrum_configure_interface1(
     void *user_data
 );
 
-/* Resets any active +3 controller command after media insertion/ejection. */
+/* Cancels active controller commands after media insertion/ejection. */
 void spectrum_notify_disk_changed(Spectrum *spec);
+void spectrum_exec_ticks(Spectrum *spec, uint32_t ticks);
 
 /* Resets the embedded machine back to power-on state and refreshes the cached
    Win32 framebuffer from the emulator's display buffer. */
@@ -268,6 +272,10 @@ bool spectrum_save_screen_scr_file(
 );
 
 /* Saves the current 48K, 128K, or +2 state as a portable SNA file. */
+bool spectrum_save_snapshot_szx_file(
+    Spectrum *spec, const char *path, char *error_buffer, size_t error_buffer_size
+);
+
 bool spectrum_save_snapshot_sna_file(
     Spectrum *spec,
     const char *path,

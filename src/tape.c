@@ -723,9 +723,15 @@ static bool tape_append_csw_rle(
         if (scaled_ticks == 0) {
             scaled_ticks = 1;
         }
-        if (scaled_ticks > UINT32_MAX || !tape_append_pulse(builder, (uint32_t)scaled_ticks)) {
+        uint32_t machine_ticks;
+        if (scaled_ticks > UINT32_MAX || !tape_consume_work(builder, 1) ||
+            !tape_tstates_to_ticks(builder->player->tick_hz, (uint32_t)scaled_ticks, &machine_ticks) ||
+            !tape_append_level(builder->player, machine_ticks, builder->current_level, false)) {
             return false;
         }
+        /* CSW begins at the current level and finishes at the last played level. */
+        if (offset < length)
+            builder->current_level = !builder->current_level;
         pulse_count++;
     }
     return pulse_count == expected_pulses;
@@ -2140,7 +2146,9 @@ TapeAutoloadTarget tape_autoload_target(const TapePlayer *player) {
     return player->autoload_target;
 }
 
-bool tape_try_fast_load(TapePlayer *player, void *machine_ptr) {
+bool tape_try_fast_load_cpu(TapePlayer *player, void *cpu_state, uint64_t ticks,
+    void *memory, TapeReadByte read_byte, TapeWriteByte write_byte) {
+    z80_t *cpu = cpu_state;
     TapeBlock *block;
     uint8_t expected_flag;
     bool is_load;
@@ -2148,9 +2156,8 @@ bool tape_try_fast_load(TapePlayer *player, void *machine_ptr) {
     uint16_t requested_length;
     uint16_t start_addr;
     uint16_t bytes_processed = 0;
-    zx_t *machine = (zx_t *)machine_ptr;
 
-    if (player == NULL || machine == NULL) {
+    if (player == NULL || cpu == NULL) {
         return false;
     }
     /* Blocks whose waveform has already played in real time (for example a
@@ -2165,10 +2172,10 @@ bool tape_try_fast_load(TapePlayer *player, void *machine_ptr) {
     }
 
     block = &player->blocks[player->next_block_index];
-    expected_flag = (uint8_t)(machine->cpu.af2 >> 8);
-    is_load = (machine->cpu.af2 & Z80_CF) != 0;
-    requested_length = machine->cpu.de;
-    start_addr = machine->cpu.ix;
+    expected_flag = (uint8_t)(cpu->af2 >> 8);
+    is_load = (cpu->af2 & Z80_CF) != 0;
+    requested_length = cpu->de;
+    start_addr = cpu->ix;
 
     if (block->length != ((size_t)requested_length + 2u) || block->length < 2) {
         return false;
@@ -2177,30 +2184,30 @@ bool tape_try_fast_load(TapePlayer *player, void *machine_ptr) {
     player->next_block_index++;
 
     parity = block->bytes[0];
-    machine->cpu.a = 0;
-    machine->cpu.l = parity;
+    cpu->a = 0;
+    cpu->l = parity;
 
     if (requested_length == 0) {
-        machine->cpu.af2 = 0x0001;
-        machine->cpu.b = 0xB0;
-        machine->cpu.f = tape_cp_flags(parity, 1);
+        cpu->af2 = 0x0001;
+        cpu->b = 0xB0;
+        cpu->f = tape_cp_flags(parity, 1);
         goto finished;
     }
 
-    machine->cpu.af2 = 0x0145;
+    cpu->af2 = 0x0145;
 
     if (parity != expected_flag) {
-        machine->cpu.f &= (uint8_t)~Z80_CF;
+        cpu->f &= (uint8_t)~Z80_CF;
         goto finished;
     }
 
-    machine->cpu.l = block->bytes[block->length - 1];
+    cpu->l = block->bytes[block->length - 1];
 
     if (is_load) {
         for (uint16_t i = 0; i < requested_length; ++i) {
             const uint8_t value = block->bytes[1u + i];
             parity ^= value;
-            mem_wr(&machine->mem, (uint16_t)(start_addr + i), value);
+            write_byte(memory, (uint16_t)(start_addr + i), value);
             bytes_processed++;
         }
     } else {
@@ -2208,18 +2215,18 @@ bool tape_try_fast_load(TapePlayer *player, void *machine_ptr) {
             const uint8_t value = block->bytes[1u + i];
             parity ^= value;
             bytes_processed++;
-            if (mem_rd(&machine->mem, (uint16_t)(start_addr + i)) != value) {
-                machine->cpu.l = value;
-                machine->cpu.f &= (uint8_t)~Z80_CF;
+            if (read_byte(memory, (uint16_t)(start_addr + i)) != value) {
+                cpu->l = value;
+                cpu->f &= (uint8_t)~Z80_CF;
                 goto finished;
             }
         }
     }
 
     parity ^= block->bytes[1u + requested_length];
-    machine->cpu.a = parity;
-    machine->cpu.f = tape_cp_flags(parity, 1);
-    machine->cpu.b = 0xB0;
+    cpu->a = parity;
+    cpu->f = tape_cp_flags(parity, 1);
+    cpu->b = 0xB0;
 
 finished:
     /* Skip the waveform already injected by the trap, retain its post-block
@@ -2228,15 +2235,29 @@ finished:
     if (player->play_index < player->segment_count) {
         player->playing = true;
         player->segment_end_tick =
-            machine->tick_count + player->segments[player->play_index].duration_ticks;
+            ticks + player->segments[player->play_index].duration_ticks;
     } else {
         player->playing = false;
         player->segment_end_tick = 0;
     }
-    machine->cpu.c = 1;
-    machine->cpu.h = parity;
-    machine->cpu.de = (uint16_t)(requested_length - bytes_processed);
-    machine->cpu.ix = (uint16_t)(start_addr + bytes_processed);
-    machine->cpu.pc = 0x05E2;
+    cpu->c = 1;
+    cpu->h = parity;
+    cpu->de = (uint16_t)(requested_length - bytes_processed);
+    cpu->ix = (uint16_t)(start_addr + bytes_processed);
+    cpu->pc = 0x05E2;
     return true;
+}
+
+static uint8_t tape_classic_read(void *memory, uint16_t address) {
+    return mem_rd(memory, address);
+}
+
+static void tape_classic_write(void *memory, uint16_t address, uint8_t value) {
+    mem_wr(memory, address, value);
+}
+
+bool tape_try_fast_load(TapePlayer *player, void *machine_ptr) {
+    zx_t *machine = machine_ptr;
+    return machine != NULL && tape_try_fast_load_cpu(player, &machine->cpu,
+        machine->tick_count, &machine->mem, tape_classic_read, tape_classic_write);
 }

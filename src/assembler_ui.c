@@ -139,6 +139,7 @@ static HMENU app_create_assembler_menu(void) {
     AppendMenuA(edit_menu, MF_STRING, APP_MENU_ASM_EDIT_UPPERCASE, "Uppercase Source\tCtrl+Shift+U");
     AppendMenuA(build_menu, MF_STRING, APP_MENU_ASM_BUILD_ASSEMBLE, "&Assemble\tCtrl+B");
     AppendMenuA(build_menu, MF_STRING, APP_MENU_ASM_BUILD_ASSEMBLE_RUN, "Assemble and &Run\tCtrl+F5");
+    AppendMenuA(build_menu, MF_STRING, APP_MENU_ASM_BUILD_ASSEMBLE_DEBUG, "Assemble and &Debug\tCtrl+Shift+F5");
     AppendMenuA(help_menu, MF_STRING, APP_MENU_ASM_HELP_SHOW, "Assembler &Help\tF1");
     AppendMenuA(menu_bar, MF_POPUP, (UINT_PTR)file_menu, "&File");
     AppendMenuA(menu_bar, MF_POPUP, (UINT_PTR)edit_menu, "&Edit");
@@ -855,7 +856,8 @@ static LRESULT CALLBACK app_assembler_source_wndproc(HWND hwnd, UINT msg, WPARAM
         }
         if ((UINT)wparam == VK_F5 && ctrl_down) {
             app->debug.assembler_suppress_next_char = true;
-            SendMessageA(command_target, WM_COMMAND, APP_MENU_ASM_BUILD_ASSEMBLE_RUN, 0);
+            SendMessageA(command_target, WM_COMMAND,
+                shift_down ? APP_MENU_ASM_BUILD_ASSEMBLE_DEBUG : APP_MENU_ASM_BUILD_ASSEMBLE_RUN, 0);
             return 0;
         }
         if ((UINT)wparam == VK_F5) {
@@ -1029,7 +1031,7 @@ static INT_PTR CALLBACK app_assembler_dlgproc(HWND hwnd, UINT msg, WPARAM wparam
                 break;
             }
             if (LOWORD(wparam) == APP_CTRL_ASM_HELP || LOWORD(wparam) == APP_MENU_ASM_HELP_SHOW) {
-                app_show_assembler_help(app->debug.assembler_hwnd != NULL ? app->debug.assembler_hwnd : hwnd);
+                app_open_help(app->debug.assembler_hwnd != NULL ? app->debug.assembler_hwnd : hwnd, "assembler.html");
                 return TRUE;
             }
             if (LOWORD(wparam) == APP_MENU_ASM_EDIT_FONT) {
@@ -1090,19 +1092,14 @@ static INT_PTR CALLBACK app_assembler_dlgproc(HWND hwnd, UINT msg, WPARAM wparam
                 app_assembler_set_status(app, status);
                 return TRUE;
             }
-            if (LOWORD(wparam) == APP_CTRL_ASM_APPLY || LOWORD(wparam) == APP_MENU_ASM_BUILD_ASSEMBLE) {
+            if (LOWORD(wparam) == APP_CTRL_ASM_APPLY ||
+                LOWORD(wparam) == APP_MENU_ASM_BUILD_ASSEMBLE ||
+                LOWORD(wparam) == APP_MENU_ASM_BUILD_ASSEMBLE_RUN ||
+                LOWORD(wparam) == APP_MENU_ASM_BUILD_ASSEMBLE_DEBUG) {
                 app_assembler_apply_source(
                     app->debug.assembler_hwnd != NULL ? app->debug.assembler_hwnd : hwnd,
                     app,
-                    false
-                );
-                return TRUE;
-            }
-            if (LOWORD(wparam) == APP_MENU_ASM_BUILD_ASSEMBLE_RUN) {
-                app_assembler_apply_source(
-                    app->debug.assembler_hwnd != NULL ? app->debug.assembler_hwnd : hwnd,
-                    app,
-                    true
+                    LOWORD(wparam)
                 );
                 return TRUE;
             }
@@ -1268,88 +1265,6 @@ static void app_open_assembler_window(AppState *app) {
 
 /* Summarizes the assembler controls, shortcuts, and common workflows in one
    modal dialog so the tool can be used without reading the source. */
-
-static void app_show_assembler_help(HWND hwnd) {
-    MessageBoxA(
-        hwnd,
-        "Built-in Spectrum assembler\r\n"
-        "\r\n"
-        "Labels:\r\n"
-        "  start:\r\n"
-        "  loop: JR NZ,loop\r\n"
-        "\r\n"
-        "Constants:\r\n"
-        "  SCREEN EQU 4000h\r\n"
-        "  ATTRS  EQU 5800h\r\n"
-        "\r\n"
-        "Directives:\r\n"
-        "  ORG address\r\n"
-        "  DB value[, value...]\r\n"
-        "  DW value[, value...]\r\n"
-        "  DS count[, fill]\r\n"
-        "  DEFS count[, fill]\r\n"
-        "  INCBIN \"file.bin\"\r\n"
-        "  INCLUDE \"file.asm\"\r\n"
-        "\r\n"
-        "Editor:\r\n"
-        "  Ctrl+N New\r\n"
-        "  Ctrl+O Load\r\n"
-        "  Ctrl+R or F5 Reload current file\r\n"
-        "  Ctrl+S Save\r\n"
-        "  Ctrl+Shift+S Save As\r\n"
-        "  Ctrl+Shift+T Export TAP\r\n"
-        "  Ctrl+Shift+F Choose Font\r\n"
-        "  Ctrl+Shift+L Format Source\r\n"
-        "  Ctrl+Shift+U Uppercase Source\r\n"
-        "  Ctrl+A Select All\r\n"
-        "  Ctrl+B Assemble\r\n"
-        "  Ctrl+F5 Assemble and run from ORG\r\n"
-        "  F1 Assembler Help\r\n"
-        "  Ctrl+Z/X/C/V standard edit shortcuts\r\n"
-        "\r\n"
-        "Compile errors:\r\n"
-        "  - The caret jumps to the failing line.\r\n"
-        "  - A red dot marks the failing line in the gutter.\r\n"
-        "  - Error markers clear on edit, load, and compile.\r\n"
-        "\r\n"
-        "Address selection:\r\n"
-        "  - If the source contains ORG, that address is used.\r\n"
-        "  - Otherwise assembly starts at the current PC.\r\n"
-        "\r\n"
-        "Common instructions supported:\r\n"
-        "  LD, JP, JR, DJNZ, CALL, RET, INC, DEC\r\n"
-        "  ADD, SUB, AND, OR, XOR, CP\r\n"
-        "  PUSH, POP, IN, OUT, EX, DI, EI, RST\r\n"
-        "\r\n"
-        "ZX Spectrum Next (Z80N) extensions:\r\n"
-        "  SWAPNIB, MIRROR A, TEST n, MUL D,E\r\n"
-        "  BSLA/BSRA/BSRL/BSRF/BRLC DE,B\r\n"
-        "  ADD HL/DE/BC,A   ADD HL/DE/BC,nn   PUSH nn\r\n"
-        "  NEXTREG reg,n   NEXTREG reg,A   OUTINB   JP (C)\r\n"
-        "  PIXELDN, PIXELAD, SETAE\r\n"
-        "  LDIX, LDWS, LDDX, LDIRX, LDPIRX, LDDRX\r\n"
-        "  These run only on the Next. With the Next active, Assemble\r\n"
-        "  writes into its memory and Ctrl+F5 runs from ORG there.\r\n"
-        "\r\n"
-        "Notes:\r\n"
-        "  - Numbers may be decimal, $hex, 0xhex, hex with H suffix, or %binary.\r\n"
-        "  - Constants use NAME EQU value and can reference earlier labels or constants.\r\n"
-        "  - Quoted text works in DB, for example DB \"HELLO\",13.\r\n"
-        "  - DS is an alias for DEFS.\r\n"
-        "  - DEFS emits count fill bytes into RAM; omitted fill defaults to 0.\r\n"
-        "  - INCBIN copies one raw binary file into RAM at the current address.\r\n"
-        "  - INCLUDE expands in place, so it can appear mid-file.\r\n"
-        "  - INCLUDE paths are resolved relative to the current source file.\r\n"
-        "  - Export TAP writes one standard Spectrum CODE block.\r\n"
-        "  - Export TAP requires one contiguous output range without ORG jumps.\r\n"
-        "  - The current file is watched for external edits and reload prompts automatically.\r\n"
-        "  - Labels and constants share one symbol namespace.\r\n"
-        "  - Macros are not supported.\r\n"
-        "  - Writes are limited to RAM at 4000h-FFFFh.\r\n",
-        "Assembler Help",
-        MB_OK | MB_ICONINFORMATION
-    );
-}
 
 /* Writes one message into the assembler's bottom status bar when it exists. */
 static void app_assembler_set_status(AppState *app, const char *text) {
@@ -1851,7 +1766,7 @@ static bool app_assembler_new_source(HWND hwnd, AppState *app, char *status_buff
 
 /* Assembles the current source buffer into Spectrum RAM using the source ORG
    when present and otherwise the live program counter as the entry address. */
-static void app_assembler_apply_source(HWND hwnd, AppState *app, bool run_after_assembly) {
+static void app_assembler_apply_source(HWND hwnd, AppState *app, UINT command) {
     char status[512];
     uint16_t effective_address;
     uint16_t org_address;
@@ -1884,19 +1799,19 @@ static void app_assembler_apply_source(HWND hwnd, AppState *app, bool run_after_
         effective_address = app_assembler_current_pc(app);
     }
     if (app_assemble_source(app, effective_address, &prepared_source, true, NULL, status, sizeof(status))) {
-        if (run_after_assembly) {
+        if (command == APP_MENU_ASM_BUILD_ASSEMBLE_RUN ||
+            command == APP_MENU_ASM_BUILD_ASSEMBLE_DEBUG) {
+            const bool enter_debugger = command == APP_MENU_ASM_BUILD_ASSEMBLE_DEBUG;
             size_t used = strlen(status);
-            if (app->machine_kind == APP_MACHINE_NEXT) {
-                app->next.cpu_pins = z80_prefetch(&app->next.cpu, effective_address);
-                app->debug.paused = false;
-            } else {
-                app_debug_set_view_address(app, effective_address, true);
-                app_debug_run_from_address(app, effective_address);
+            app_debug_set_view_address(app, effective_address, true);
+            app_debug_start_at_address(app, effective_address, enter_debugger);
+            if (enter_debugger) {
+                app_open_debugger_window(app);
             }
             snprintf(
                 status + used,
                 sizeof(status) - used,
-                " Running from %04Xh.",
+                enter_debugger ? " Paused at %04Xh." : " Running from %04Xh.",
                 effective_address
             );
         }

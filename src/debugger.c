@@ -1,14 +1,124 @@
 /* Split from main.c: debugger implementation. Included by main.c. */
 
-enum {
-    APP_DEBUG_DISASSEMBLY_LINE_COUNT = 64
+static const struct {
+    uint8_t mask;
+    const char *name;
+} app_debug_flags[] = {
+    {Z80_SF, "Sign"},
+    {Z80_ZF, "Zero"},
+    {Z80_YF, "Undocumented flag (bit 5)"},
+    {Z80_HF, "Half Carry"},
+    {Z80_XF, "Undocumented flag (bit 3)"},
+    {Z80_VF, "Parity / Overflow"},
+    {Z80_NF, "Subtract"},
+    {Z80_CF, "Carry"}
 };
+
+static void app_debugger_add_tooltip(HWND tooltip, HWND panel, int id, const char *description) {
+    TOOLINFOA tool = {0};
+    tool.cbSize = sizeof(tool);
+    tool.uFlags = TTF_SUBCLASS | TTF_IDISHWND;
+    tool.hwnd = panel;
+    tool.uId = (UINT_PTR)GetDlgItem(panel, id);
+    tool.lpszText = (LPSTR)description;
+    SendMessageA(tooltip, TTM_ADDTOOLA, 0, (LPARAM)&tool);
+
+    /* The panel receives mouse movement over disabled and mouse-transparent controls. */
+    tool.uFlags = TTF_SUBCLASS;
+    tool.uId = (UINT_PTR)id;
+    SendMessageA(tooltip, TTM_ADDTOOLA, 0, (LPARAM)&tool);
+}
+
+static HWND app_debugger_create_tooltips(HWND hwnd) {
+    static const struct {
+        int id;
+        const char *description;
+    } controls[] = {
+        {APP_CTRL_DEBUG_PAUSE, "Pause or resume emulation (F5)."},
+        {APP_CTRL_DEBUG_STEP, "Execute one CPU instruction, stepping into calls (F11)."},
+        {APP_CTRL_DEBUG_STEP_OVER, "Execute the next instruction, running through calls (F10)."},
+        {APP_CTRL_DEBUG_STEP_OUT, "Run until the current subroutine returns (Shift+F11)."},
+        {APP_CTRL_DEBUG_REFRESH, "Update the debugger views with the current emulator state."},
+        {APP_CTRL_DEBUG_ADDRESS, "Enter a hexadecimal address for navigation, execution or breakpoints."},
+        {APP_CTRL_DEBUG_GO, "Show the entered address in the debugger views (Ctrl+G)."},
+        {APP_CTRL_DEBUG_RUN_TO, "Resume execution and stop at the entered address (Ctrl+T)."},
+        {APP_CTRL_DEBUG_RUN_AT, "Set the program counter to the entered address and run (Ctrl+R)."},
+        {APP_CTRL_DEBUG_SYNC, "Keep the disassembly and memory views aligned with the program counter."},
+        {APP_CTRL_DEBUG_BREAKPOINT_TOGGLE, "Add or remove an execution breakpoint at the entered address (F9)."},
+        {APP_CTRL_DEBUG_WATCHPOINT_TOGGLE, "Add or remove a memory-write watchpoint at the entered address (Ctrl+W)."},
+        {APP_CTRL_DEBUG_REMOVE_SELECTED, "Delete the selected breakpoint or watchpoint."},
+        {APP_CTRL_DEBUG_VIEW_PC, "Show the address in the program counter (Ctrl+P)."},
+        {APP_CTRL_DEBUG_VIEW_SP, "Show the address in the stack pointer (Ctrl+S)."},
+        {APP_CTRL_DEBUG_PAGE_UP, "Move the view back by 256 bytes (Page Up)."},
+        {APP_CTRL_DEBUG_PAGE_DOWN, "Move the view forward by 256 bytes (Page Down)."},
+        {APP_CTRL_DEBUG_PREV_BP, "Go to the previous execution breakpoint (Ctrl+Page Up)."},
+        {APP_CTRL_DEBUG_NEXT_BP, "Go to the next execution breakpoint (Ctrl+Page Down)."},
+        {APP_CTRL_DEBUG_COMMAND, "Enter a debugger command to manage breakpoints or change registers or memory."},
+        {APP_CTRL_DEBUG_COMMAND_RUN, "Execute the command in the command field."},
+        {APP_CTRL_DEBUG_DISASSEMBLY_GROUP, "View decoded CPU instructions and their addresses."},
+        {APP_CTRL_DEBUG_TEXT, "View decoded CPU instructions and their addresses."},
+        {APP_CTRL_DEBUG_REGISTERS_GROUP, "Inspect CPU registers and flags."},
+        {APP_CTRL_DEBUG_FLAGS, "A checked box indicates a set bit in the CPU's F register."},
+        {APP_CTRL_DEBUG_REGISTERS, "View the current values of the CPU registers."},
+        {APP_CTRL_DEBUG_POINTS_GROUP, "Inspect and manage breakpoints and watchpoints."},
+        {APP_CTRL_DEBUG_POINTS_LIST, "Select a breakpoint or watchpoint to inspect or remove it."},
+        {APP_CTRL_DEBUG_MEMORY_GROUP, "Inspect memory at the current view address."},
+        {APP_CTRL_DEBUG_MEMORY, "View memory bytes in hexadecimal and as characters."},
+        {APP_CTRL_DEBUG_STACK_GROUP, "Inspect memory around the stack pointer."},
+        {APP_CTRL_DEBUG_STACK, "View stack contents at and around the stack pointer."}
+    };
+    HWND tooltip = CreateWindowExA(WS_EX_TOPMOST, TOOLTIPS_CLASSA, NULL,
+        WS_POPUP | TTS_NOPREFIX, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+        GetAncestor(hwnd, GA_ROOT), NULL, GetModuleHandleA(NULL), NULL);
+    if (tooltip == NULL) {
+        return NULL;
+    }
+
+    SendMessageA(tooltip, TTM_SETMAXTIPWIDTH, 0, 360);
+    for (size_t i = 0; i < _countof(controls); ++i) {
+        app_debugger_add_tooltip(tooltip, hwnd, controls[i].id, controls[i].description);
+    }
+    for (size_t i = 0; i < _countof(app_debug_flags); ++i) {
+        app_debugger_add_tooltip(tooltip, hwnd, APP_CTRL_DEBUG_FLAG_FIRST + (int)i, app_debug_flags[i].name);
+    }
+    return tooltip;
+}
+
+static void app_debugger_update_tooltip_rects(HWND tooltip, HWND panel) {
+    if (tooltip == NULL) {
+        return;
+    }
+
+    TOOLINFOA tool = {0};
+    tool.cbSize = sizeof(tool);
+    tool.hwnd = panel;
+    for (HWND control = GetWindow(panel, GW_CHILD); control != NULL; control = GetWindow(control, GW_HWNDNEXT)) {
+        tool.uId = (UINT_PTR)GetDlgCtrlID(control);
+        GetWindowRect(control, &tool.rect);
+        MapWindowPoints(HWND_DESKTOP, panel, (POINT *)&tool.rect, 2);
+        /* The group boxes surround other controls. Give their headings the hover area. */
+        switch (tool.uId) {
+            case APP_CTRL_DEBUG_DISASSEMBLY_GROUP:
+            case APP_CTRL_DEBUG_REGISTERS_GROUP:
+            case APP_CTRL_DEBUG_POINTS_GROUP:
+            case APP_CTRL_DEBUG_MEMORY_GROUP:
+            case APP_CTRL_DEBUG_STACK_GROUP:
+                tool.rect.bottom = tool.rect.top + 18;
+                break;
+        }
+        SendMessageA(tooltip, TTM_NEWTOOLRECTA, 0, (LPARAM)&tool);
+    }
+}
 
 static HMENU app_create_debugger_menu(void) {
     HMENU menu_bar = CreateMenu();
+    HMENU run_menu = CreatePopupMenu();
     HMENU help_menu = CreatePopupMenu();
 
-    if (menu_bar == NULL || help_menu == NULL) {
+    if (menu_bar == NULL || run_menu == NULL || help_menu == NULL) {
+        if (run_menu != NULL) {
+            DestroyMenu(run_menu);
+        }
         if (help_menu != NULL) {
             DestroyMenu(help_menu);
         }
@@ -18,6 +128,12 @@ static HMENU app_create_debugger_menu(void) {
         return NULL;
     }
 
+    AppendMenuA(run_menu, MF_STRING, APP_CTRL_DEBUG_PAUSE, "&Run / Pause\tF5");
+    AppendMenuA(run_menu, MF_STRING, APP_CTRL_DEBUG_STEP, "Step &Into\tF11");
+    AppendMenuA(run_menu, MF_STRING, APP_CTRL_DEBUG_STEP_OVER, "Step &Over\tF10");
+    AppendMenuA(run_menu, MF_STRING, APP_CTRL_DEBUG_STEP_OUT, "Step O&ut\tShift+F11");
+    AppendMenuA(run_menu, MF_STRING, APP_CTRL_DEBUG_RUN_CURSOR, "Run to &Cursor\tCtrl+F10");
+    AppendMenuA(menu_bar, MF_POPUP, (UINT_PTR)run_menu, "&Run");
     AppendMenuA(help_menu, MF_STRING, APP_MENU_DEBUG_HELP_SHOW, "Debugger &Help\tF1");
     AppendMenuA(menu_bar, MF_POPUP, (UINT_PTR)help_menu, "&Help");
     return menu_bar;
@@ -134,6 +250,7 @@ static void app_debug_configure_disassembly(HWND editor) {
     SendMessageA(editor, SCI_SETMARGINTYPEN, 1, SC_MARGIN_SYMBOL);
     SendMessageA(editor, SCI_SETMARGINMASKN, 1, (1u << 0) | (1u << 1));
     SendMessageA(editor, SCI_SETMARGINWIDTHN, 1, 18);
+    SendMessageA(editor, SCI_SETMARGINSENSITIVEN, 1, TRUE);
     SendMessageA(editor, SCI_SETMARGINWIDTHN, 2, 0);
     SendMessageA(editor, SCI_MARKERDEFINE, 0, SC_MARK_SHORTARROW);
     SendMessageA(editor, SCI_MARKERSETFORE, 0, RGB(32, 96, 180));
@@ -157,6 +274,10 @@ static void app_debug_set_disassembly(
 
     if (editor == NULL) {
         return;
+    }
+    app->debug.debugger_line_count = address_count;
+    if (address_count != 0) {
+        memcpy(app->debug.debugger_line_addresses, addresses, address_count * sizeof(addresses[0]));
     }
     SendMessageA(editor, SCI_SETREADONLY, FALSE, 0);
     SendMessageA(editor, SCI_SETTEXT, 0, (LPARAM)(text != NULL ? text : ""));
@@ -211,22 +332,6 @@ static void app_debug_set_memory(
     }
 }
 
-
-static void app_debug_format_flags(uint8_t flags, char *out, size_t out_size) {
-    snprintf(
-        out,
-        out_size,
-        "%c%c%c%c%c%c%c%c",
-        (flags & Z80_SF) ? 'S' : '-',
-        (flags & Z80_ZF) ? 'Z' : '-',
-        (flags & Z80_YF) ? '5' : '-',
-        (flags & Z80_HF) ? 'H' : '-',
-        (flags & Z80_XF) ? '3' : '-',
-        (flags & Z80_VF) ? 'P' : '-',
-        (flags & Z80_NF) ? 'N' : '-',
-        (flags & Z80_CF) ? 'C' : '-'
-    );
-}
 
 /* Returns the complete encoded length, including ignored/repeated DD/FD
    prefixes.  Prefix trains are legal on a Z80 and must not desynchronise the
@@ -810,6 +915,26 @@ static void app_debug_update_controls(AppState *app) {
     if (app->debug.debugger_hwnd == NULL) {
         return;
     }
+    bool has_breakpoint = false;
+    for (size_t i = 0; i < app->debug.point_count; ++i) {
+        if (app->debug.points[i].enabled && app->debug.points[i].kind == APP_DEBUG_POINT_EXEC) {
+            has_breakpoint = true;
+            break;
+        }
+    }
+    HWND panel = GetParent(app->debug.debugger_text);
+    EnableWindow(GetDlgItem(panel, APP_CTRL_DEBUG_PREV_BP), ready && has_breakpoint);
+    EnableWindow(GetDlgItem(panel, APP_CTRL_DEBUG_NEXT_BP), ready && has_breakpoint);
+    HMENU menu = GetMenu(app->debug.debugger_hwnd);
+    if (menu != NULL) {
+        EnableMenuItem(menu, APP_CTRL_DEBUG_PAUSE, MF_BYCOMMAND | (ready ? MF_ENABLED : MF_GRAYED));
+        const UINT step_items[] = {APP_CTRL_DEBUG_STEP, APP_CTRL_DEBUG_STEP_OVER, APP_CTRL_DEBUG_STEP_OUT};
+        for (size_t i = 0; i < _countof(step_items); ++i) {
+            EnableMenuItem(menu, step_items[i], MF_BYCOMMAND | (paused_ready ? MF_ENABLED : MF_GRAYED));
+        }
+        EnableMenuItem(menu, APP_CTRL_DEBUG_RUN_CURSOR,
+            MF_BYCOMMAND | (ready && app->debug.debugger_line_count != 0 ? MF_ENABLED : MF_GRAYED));
+    }
     if (app->debug.debugger_points_list != NULL) {
         has_selected_point = SendMessageA(app->debug.debugger_points_list, LB_GETCURSEL, 0, 0) != LB_ERR;
     }
@@ -1239,7 +1364,8 @@ static bool app_debug_toggle_simple_point(AppState *app, AppDebugPointKind kind,
 
     for (size_t i = 0; i < app->debug.point_count; ++i) {
         const AppDebugPoint *existing = &app->debug.points[i];
-        if (existing->kind == kind && existing->start == address && existing->end == address) {
+        if (existing->kind == kind && existing->start == address && existing->end == address &&
+            existing->condition[0] == '\0' && existing->hit_target == 0 && existing->value < 0) {
             app_debug_remove_point(app, i);
             return true;
         }
@@ -1415,6 +1541,33 @@ static void app_debug_set_view_address(AppState *app, uint16_t address, bool syn
     app_debug_sync_view_controls(app);
 }
 
+static void app_debug_view_breakpoint(AppState *app, bool forward) {
+    const uint16_t origin = app->debug.debugger_view_address;
+    unsigned nearest = 0x10000;
+    uint16_t target = origin;
+    for (size_t i = 0; i < app->debug.point_count; ++i) {
+        const AppDebugPoint *point = &app->debug.points[i];
+        if (!point->enabled || point->kind != APP_DEBUG_POINT_EXEC) {
+            continue;
+        }
+        const uint16_t distance = (uint16_t)(forward ? point->start - origin : origin - point->start);
+        if (distance != 0 && distance < nearest) {
+            nearest = distance;
+            target = point->start;
+        }
+    }
+    app_debug_set_view_address(app, target, false);
+    app_debug_refresh_window(app);
+}
+
+static bool app_debug_disassembly_address(const AppState *app, LRESULT line, uint16_t *address) {
+    if (line < 0 || (size_t)line >= app->debug.debugger_line_count) {
+        return false;
+    }
+    *address = app->debug.debugger_line_addresses[line];
+    return true;
+}
+
 /* Parses the debugger address field using the assembler's number syntax so the
    value can drive either navigation or breakpoint editing. */
 static bool app_debug_parse_address_input(AppState *app, uint16_t *out_address, char *error_buffer, size_t error_buffer_size) {
@@ -1511,7 +1664,6 @@ static void app_debug_refresh_window(AppState *app) {
     char stack_buffer[16384];
     char *buffer = stack_buffer;
     const size_t buffer_size = sizeof(stack_buffer);
-    char flags[16];
     char ascii[17];
     size_t used = 0;
     uint16_t addr;
@@ -1531,7 +1683,14 @@ static void app_debug_refresh_window(AppState *app) {
         app->debug.debugger_stack_text == NULL) {
         return;
     }
-    if (!app_debug_ready(app)) {
+    const bool ready = app_debug_ready(app);
+    const uint8_t flags = ready ? app_debug_cpu_const(app)->f : 0;
+    HWND panel = GetParent(app->debug.debugger_text);
+    for (size_t i = 0; i < _countof(app_debug_flags); ++i) {
+        SendDlgItemMessageA(panel, APP_CTRL_DEBUG_FLAG_FIRST + (int)i, BM_SETCHECK,
+            (flags & app_debug_flags[i].mask) != 0 ? BST_CHECKED : BST_UNCHECKED, 0);
+    }
+    if (!ready) {
         app_append_textf(
             buffer,
             buffer_size,
@@ -1554,8 +1713,6 @@ static void app_debug_refresh_window(AppState *app) {
         app->debug.debugger_view_address = app_debug_current_pc(app);
         app_debug_sync_view_controls(app);
     }
-    app_debug_format_flags(cpu->f, flags, sizeof(flags));
-
     app_append_textf(buffer, buffer_size, &used, "%-7s  Model:%s\r\n",
         app->debug.paused ? "PAUSED" : "RUNNING",
         app_debug_is_next(app) ? "ZX Spectrum Next" : app_model_name(app->spec.model));
@@ -1565,8 +1722,8 @@ static void app_debug_refresh_window(AppState *app) {
         cpu->af, cpu->bc, cpu->de, cpu->hl);
     app_append_textf(buffer, buffer_size, &used, "AF':%04X BC':%04X DE':%04X HL':%04X\r\n",
         cpu->af2, cpu->bc2, cpu->de2, cpu->hl2);
-    app_append_textf(buffer, buffer_size, &used, "I:%02X R:%02X  IM:%u  IFF:%u/%u\r\nFlags:%s\r\n",
-        cpu->i, cpu->r, (unsigned)cpu->im, cpu->iff1 ? 1u : 0u, cpu->iff2 ? 1u : 0u, flags);
+    app_append_textf(buffer, buffer_size, &used, "I:%02X R:%02X  IM:%u  IFF:%u/%u\r\n",
+        cpu->i, cpu->r, (unsigned)cpu->im, cpu->iff1 ? 1u : 0u, cpu->iff2 ? 1u : 0u);
     if (app_debug_is_next(app)) {
         const NextMachine *next = &app->next;
         static const char *speeds[] = {"3.5", "7", "14", "28"};
@@ -1774,7 +1931,7 @@ static void app_debug_exec_armed_slice(AppState *app) {
     if (app_debug_is_next(app)) {
         next_machine_exec_frame(&app->next);
     } else {
-        zx_exec_ticks(&app->spec.machine, app_machine_frame_tstates(&app->spec));
+        spectrum_exec_ticks(&app->spec, app_machine_frame_tstates(&app->spec));
     }
     app_debug_arm(app, false);
 }
@@ -1831,7 +1988,7 @@ static void app_debug_step_over_instruction(AppState *app) {
     }
 
     pc = app_debug_current_pc(app);
-    app_debug_decode_instruction(app, pc, NULL, 0, &len);
+    len = app_debug_instruction_length(app, pc);
     if (!app_debug_is_step_over_candidate(app, pc)) {
         app_debug_step_instruction(app);
         return;
@@ -1890,7 +2047,9 @@ static void app_debug_run_to_address(AppState *app, uint16_t address) {
         return;
     }
 
-    if (address == app_debug_current_pc(app)) {
+    app->debug.step_out_active = false;
+    if (address == app_debug_current_pc(app) &&
+        (app->debug.paused || app_debug_at_instruction_boundary(app))) {
         app->debug.paused = true;
         app_debug_clear_stop_state(app);
         app->debug.debugger_run_to_active = false;
@@ -1928,7 +2087,10 @@ static void app_debug_run_frame(AppState *app, bool render_frame) {
 
     if (debugger_active && app->debug.debugger_skip_breakpoint_once &&
         app->debug.debugger_skip_breakpoint_address == app_debug_current_pc(app)) {
-        /* Leaving the breakpoint we stopped on; the hook clears the flag. */
+        /* At a completed fetch, the pre-frame check is the only check to skip. */
+        if (app_debug_at_instruction_boundary(app)) {
+            app->debug.debugger_skip_breakpoint_once = false;
+        }
     } else if (debugger_active && app_debug_at_instruction_boundary(app)) {
         const uint16_t pc = app_debug_current_pc(app);
         const int index = app->debug.point_count > 0
@@ -1957,7 +2119,7 @@ static void app_debug_run_frame(AppState *app, bool render_frame) {
     } else if (app_debug_is_next(app)) {
         next_machine_exec_frame(&app->next);
     } else {
-        zx_exec_ticks(&app->spec.machine, app_machine_frame_tstates(&app->spec));
+        spectrum_exec_ticks(&app->spec, app_machine_frame_tstates(&app->spec));
     }
     if (render_frame && !app_debug_is_next(app)) {
         spectrum_render_frame(&app->spec);
@@ -1976,7 +2138,7 @@ static void app_debug_run_frame(AppState *app, bool render_frame) {
 
 /* Jumps execution to an explicit address from the debugger and resumes the
    machine without relying on a BASIC-side entry command. */
-static void app_debug_run_from_address(AppState *app, uint16_t address) {
+static void app_debug_start_at_address(AppState *app, uint16_t address, bool paused) {
     if (!app_debug_ready(app)) {
         return;
     }
@@ -1986,7 +2148,10 @@ static void app_debug_run_from_address(AppState *app, uint16_t address) {
     } else {
         app->spec.machine.pins = z80_prefetch(&app->spec.machine.cpu, address);
     }
-    app_debug_resume(app);
+    app_debug_clear_stop_state(app);
+    app->debug.paused = paused;
+    app->debug.stepping = false;
+    app->debug.step_out_active = false;
     app->debug.debugger_run_to_active = false;
     app->debug.debugger_skip_breakpoint_once = true;
     app->debug.debugger_skip_breakpoint_address = address;
@@ -2439,21 +2604,35 @@ static void app_debugger_layout_controls(AppState *app, HWND hwnd) {
     MoveWindow(app->debug.debugger_run_to_button, 490, top_row_y, 64, 24, TRUE);
     MoveWindow(app->debug.debugger_run_at_button, 562, top_row_y, 64, 24, TRUE);
     MoveWindow(app->debug.debugger_sync_checkbox, 634, top_row_y + 2, 84, 20, TRUE);
-    MoveWindow(app->debug.debugger_breakpoint_toggle_button, 8, second_row_y, 96, 24, TRUE);
-    MoveWindow(app->debug.debugger_watchpoint_toggle_button, 112, second_row_y, 96, 24, TRUE);
-    MoveWindow(app->debug.debugger_remove_selected_button, 216, second_row_y, 108, 24, TRUE);
-    MoveWindow(app->debug.debugger_view_pc_button, 332, second_row_y, 44, 24, TRUE);
-    MoveWindow(app->debug.debugger_view_sp_button, 384, second_row_y, 44, 24, TRUE);
-    MoveWindow(app->debug.debugger_page_up_button, 436, second_row_y, 64, 24, TRUE);
-    MoveWindow(app->debug.debugger_page_down_button, 508, second_row_y, 64, 24, TRUE);
-    MoveWindow(app->debug.debugger_step_out_button, 580, second_row_y, 72, 24, TRUE);
+    MoveWindow(app->debug.debugger_breakpoint_toggle_button, 8, second_row_y, 80, 24, TRUE);
+    MoveWindow(app->debug.debugger_watchpoint_toggle_button, 94, second_row_y, 80, 24, TRUE);
+    MoveWindow(app->debug.debugger_remove_selected_button, 180, second_row_y, 88, 24, TRUE);
+    MoveWindow(GetDlgItem(hwnd, APP_CTRL_DEBUG_PREV_BP), 274, second_row_y, 66, 24, TRUE);
+    MoveWindow(GetDlgItem(hwnd, APP_CTRL_DEBUG_NEXT_BP), 346, second_row_y, 66, 24, TRUE);
+    MoveWindow(app->debug.debugger_view_pc_button, 418, second_row_y, 36, 24, TRUE);
+    MoveWindow(app->debug.debugger_view_sp_button, 460, second_row_y, 36, 24, TRUE);
+    MoveWindow(app->debug.debugger_page_up_button, 502, second_row_y, 60, 24, TRUE);
+    MoveWindow(app->debug.debugger_page_down_button, 568, second_row_y, 60, 24, TRUE);
+    MoveWindow(app->debug.debugger_step_out_button, 634, second_row_y, 84, 24, TRUE);
     MoveWindow(app->debug.debugger_command_edit, 8, command_row_y, width - 16 - 64 - 8, 24, TRUE);
     MoveWindow(app->debug.debugger_command_button, width - 8 - 64, command_row_y, 64, 24, TRUE);
     MoveWindow(disassembly_group, 8, content_y, disassembly_width, top_height, TRUE);
     MoveWindow(app->debug.debugger_text, 16, content_y + 20, disassembly_width - 16, top_height - 28, TRUE);
     MoveWindow(registers_group, right_x, content_y, content_width - disassembly_width - gap, registers_height, TRUE);
-    MoveWindow(app->debug.debugger_registers_text, right_x + 8, content_y + 20,
-        content_width - disassembly_width - gap - 16, registers_height - 28, TRUE);
+    MoveWindow(GetDlgItem(hwnd, APP_CTRL_DEBUG_FLAGS), right_x + 8, content_y + 22, 32, 18, TRUE);
+    const int parity_index = 5;
+    const int parity_extra = 10;
+    const int flag_width =
+        (content_width - disassembly_width - gap - 52 - parity_extra) / (int)_countof(app_debug_flags);
+    int flag_x = right_x + 44;
+    for (size_t i = 0; i < _countof(app_debug_flags); ++i) {
+        const int checkbox_width = flag_width + (i == parity_index ? parity_extra : 0);
+        MoveWindow(GetDlgItem(hwnd, APP_CTRL_DEBUG_FLAG_FIRST + (int)i),
+            flag_x, content_y + 19, checkbox_width, 20, TRUE);
+        flag_x += checkbox_width;
+    }
+    MoveWindow(app->debug.debugger_registers_text, right_x + 8, content_y + 42,
+        content_width - disassembly_width - gap - 16, registers_height - 50, TRUE);
     MoveWindow(points_group, right_x, content_y + registers_height + gap,
         content_width - disassembly_width - gap, top_height - registers_height - gap, TRUE);
     MoveWindow(app->debug.debugger_points_list, right_x + 8, content_y + registers_height + gap + 20,
@@ -2471,6 +2650,7 @@ static void app_debugger_layout_controls(AppState *app, HWND hwnd) {
         MoveWindow(app->debug.debugger_stack_text, stack_x + 8, content_y + top_height + gap + 20,
             content_width - memory_width - gap - 16, bottom_height - 28, TRUE);
     }
+    app_debugger_update_tooltip_rects(app->debug.debugger_tooltip, hwnd);
 }
 
 
@@ -2625,7 +2805,7 @@ static LRESULT CALLBACK app_debugger_wndproc(HWND hwnd, UINT msg, WPARAM wparam,
         case WM_GETMINMAXINFO: {
             MINMAXINFO *limits = (MINMAXINFO *)lparam;
             limits->ptMinTrackSize.x = 760;
-            limits->ptMinTrackSize.y = 420;
+            limits->ptMinTrackSize.y = 500;
             return 0;
         }
         case WM_ENTERSIZEMOVE:
@@ -2673,6 +2853,9 @@ static INT_PTR CALLBACK app_debugger_dlgproc(HWND hwnd, UINT msg, WPARAM wparam,
                 {FVIRTKEY, VK_F5, APP_CTRL_DEBUG_PAUSE},
                 {FVIRTKEY, VK_F9, APP_CTRL_DEBUG_BREAKPOINT_TOGGLE},
                 {FVIRTKEY, VK_F10, APP_CTRL_DEBUG_STEP_OVER},
+                {FCONTROL | FVIRTKEY, VK_F10, APP_CTRL_DEBUG_RUN_CURSOR},
+                {FCONTROL | FVIRTKEY, VK_PRIOR, APP_CTRL_DEBUG_PREV_BP},
+                {FCONTROL | FVIRTKEY, VK_NEXT, APP_CTRL_DEBUG_NEXT_BP},
                 {FVIRTKEY, VK_F11, APP_CTRL_DEBUG_STEP},
                 {FSHIFT | FVIRTKEY, VK_F11, APP_CTRL_DEBUG_STEP_OUT},
                 {FCONTROL | FVIRTKEY, 'G', APP_CTRL_DEBUG_GO},
@@ -2743,6 +2926,8 @@ static INT_PTR CALLBACK app_debugger_dlgproc(HWND hwnd, UINT msg, WPARAM wparam,
             );
             app_apply_flat_control_style(hwnd);
             app_debugger_layout_controls(app, hwnd);
+            app->debug.debugger_tooltip = app_debugger_create_tooltips(hwnd);
+            app_debugger_update_tooltip_rects(app->debug.debugger_tooltip, hwnd);
             app_debug_sync_view_controls(app);
             app_debug_refresh_window(app);
             return FALSE;
@@ -2825,13 +3010,31 @@ static INT_PTR CALLBACK app_debugger_dlgproc(HWND hwnd, UINT msg, WPARAM wparam,
                 return TRUE;
             }
             break;
+        case WM_NOTIFY:
+            if (app != NULL && app_debug_ready(app)) {
+                const struct SCNotification *notification = (const struct SCNotification *)lparam;
+                if (notification->nmhdr.hwndFrom == app->debug.debugger_text &&
+                    notification->nmhdr.code == SCN_MARGINCLICK && notification->margin == 1) {
+                    const LRESULT line = SendMessageA(app->debug.debugger_text,
+                        SCI_LINEFROMPOSITION, (WPARAM)notification->position, 0);
+                    uint16_t address;
+                    if (app_debug_disassembly_address(app, line, &address) &&
+                        app_debug_toggle_simple_point(app, APP_DEBUG_POINT_EXEC, address)) {
+                        app_debug_save_points(app);
+                        app_debug_refresh_window(app);
+                        SendMessageA(app->debug.debugger_text, SCI_GOTOLINE, (WPARAM)line, 0);
+                    }
+                    return TRUE;
+                }
+            }
+            break;
         case WM_COMMAND:
             if (app == NULL) {
                 break;
             }
             switch (LOWORD(wparam)) {
                 case APP_MENU_DEBUG_HELP_SHOW:
-                    app_show_debugger_help(hwnd);
+                    app_open_help(hwnd, "debugger.html");
                     return TRUE;
                 case APP_CTRL_DEBUG_PAUSE:
                     if (!app_debug_ready(app)) {
@@ -2845,13 +3048,13 @@ static INT_PTR CALLBACK app_debugger_dlgproc(HWND hwnd, UINT msg, WPARAM wparam,
                     app_debug_refresh_window(app);
                     return TRUE;
                 case APP_CTRL_DEBUG_STEP:
-                    if (!app_debug_ready(app)) {
+                    if (!app_debug_ready(app) || !app->debug.paused) {
                         return TRUE;
                     }
                     app_debug_step_instruction(app);
                     return TRUE;
                 case APP_CTRL_DEBUG_STEP_OVER:
-                    if (!app_debug_ready(app)) {
+                    if (!app_debug_ready(app) || !app->debug.paused) {
                         return TRUE;
                     }
                     app_debug_step_over_instruction(app);
@@ -2899,6 +3102,24 @@ static INT_PTR CALLBACK app_debugger_dlgproc(HWND hwnd, UINT msg, WPARAM wparam,
                     }
                     app_debug_navigate_view(app, 256);
                     return TRUE;
+                case APP_CTRL_DEBUG_PREV_BP:
+                case APP_CTRL_DEBUG_NEXT_BP:
+                    if (app_debug_ready(app)) {
+                        app_debug_view_breakpoint(app, LOWORD(wparam) == APP_CTRL_DEBUG_NEXT_BP);
+                    }
+                    return TRUE;
+                case APP_CTRL_DEBUG_RUN_CURSOR: {
+                    uint16_t address;
+                    if (app_debug_ready(app)) {
+                        HWND editor = app->debug.debugger_text;
+                        const LRESULT pos = SendMessageA(editor, SCI_GETCURRENTPOS, 0, 0);
+                        const LRESULT line = SendMessageA(editor, SCI_LINEFROMPOSITION, (WPARAM)pos, 0);
+                        if (app_debug_disassembly_address(app, line, &address)) {
+                            app_debug_run_to_address(app, address);
+                        }
+                    }
+                    return TRUE;
+                }
                 case APP_CTRL_DEBUG_RUN_TO: {
                     char error[128];
                     uint16_t address;
@@ -2991,7 +3212,7 @@ static INT_PTR CALLBACK app_debugger_dlgproc(HWND hwnd, UINT msg, WPARAM wparam,
                         MessageBoxA(hwnd, error, "Debugger", MB_OK | MB_ICONERROR);
                         return TRUE;
                     }
-                    app_debug_run_from_address(app, address);
+                    app_debug_start_at_address(app, address, false);
                     return TRUE;
                 }
                 case APP_CTRL_DEBUG_SYNC:
@@ -3042,6 +3263,10 @@ static INT_PTR CALLBACK app_debugger_dlgproc(HWND hwnd, UINT msg, WPARAM wparam,
             return TRUE;
         case WM_DESTROY:
             if (app != NULL) {
+                if (app->debug.debugger_tooltip != NULL) {
+                    DestroyWindow(app->debug.debugger_tooltip);
+                    app->debug.debugger_tooltip = NULL;
+                }
                 /* Children are destroyed after this; give them back their own procs first. */
                 if (app->debug.debugger_address_edit != NULL && app->debug.debugger_address_edit_wndproc != NULL) {
                     SetWindowLongPtrA(app->debug.debugger_address_edit, GWLP_WNDPROC,
@@ -3152,76 +3377,5 @@ static void app_open_debugger_window(AppState *app) {
     if (app->debug.debugger_hwnd != NULL) {
         app_apply_window_icons(app->debug.debugger_hwnd);
     }
-}
-
-
-static void app_show_debugger_help(HWND hwnd) {
-    MessageBoxA(
-        hwnd,
-        "Spectrum Debugger\r\n"
-        "\r\n"
-        "Execution:\r\n"
-        "  F5 Run/Pause\r\n"
-        "  F11 Step one instruction\r\n"
-        "  F10 Step over CALLs, RSTs, DJNZ and block repeats\r\n"
-        "  Shift+F11 Step out of the current subroutine\r\n"
-        "  Refresh redraws the current register and memory view.\r\n"
-        "\r\n"
-        "Numbers:\r\n"
-        "  Addresses and values are hex by default (8000, FE).\r\n"
-        "  $hex, 0xhex, H suffix and %binary also work; #123 is decimal.\r\n"
-        "  Hit counts and list numbers are decimal.\r\n"
-        "\r\n"
-        "Address field:\r\n"
-        "  - Enter an address then click Go or press Enter to move the view.\r\n"
-        "  - Ctrl+Enter runs until the typed address.\r\n"
-        "  - Shift+Enter starts execution from the typed address.\r\n"
-        "\r\n"
-        "Navigation:\r\n"
-        "  Ctrl+P jumps the view to PC.\r\n"
-        "  Ctrl+S jumps the view to SP.\r\n"
-        "  PgUp/PgDn pages the disassembly and memory view by 256 bytes.\r\n"
-        "  Ctrl+Home and Ctrl+End jump directly to PC and SP from the address box.\r\n"
-        "\r\n"
-        "Breakpoints:\r\n"
-        "  F9 toggles an execution breakpoint at the typed address.\r\n"
-        "  Ctrl+W toggles a write watchpoint at the typed address.\r\n"
-        "  Double-click a list entry to enable or disable it.\r\n"
-        "  Delete or Remove Sel removes the selected entry.\r\n"
-        "  Breakpoints are saved and restored with the emulator settings.\r\n"
-        "\r\n"
-        "Commands (type in the command box, press Enter or Do):\r\n"
-        "  bp ADDR             break on execution (bx is the same)\r\n"
-        "  br/bw RANGE         break on memory read/write\r\n"
-        "  bi/bo PORT          break on port in/out (00-FF matches the low byte)\r\n"
-        "  RANGE is START or START-END, e.g. bw 4000-57FF\r\n"
-        "  Options: =VAL (read/write/port data), if COND, hits N, off\r\n"
-        "  e.g. bp 8000 if A=3 && HL>4000 hits 2\r\n"
-        "  del N|all, en N|all, dis N|all, reset N|all (hit counts)\r\n"
-        "  poke ADDR B1 B2 ...  writes memory\r\n"
-        "  REG=expr             sets a register, e.g. HL=PEEK(5C00)+1 or PC=8000\r\n"
-        "\r\n"
-        "Conditions:\r\n"
-        "  Registers A..L, AF..SP, IX, IY, IXH.., I, R, AF', etc.\r\n"
-        "  Flags ZF CF SF HF PF NF; ADDR and VALUE for the accessed address/data.\r\n"
-        "  PEEK(a), DPEEK(a), NR(reg) (Spectrum Next registers).\r\n"
-        "  Operators: + - * / % & | ^ ~ << >> == = != < <= > >= && || !\r\n"
-        "\r\n"
-        "Spectrum Next:\r\n"
-        "  The debugger works on the Next, disassembles Z80N instructions\r\n"
-        "  and NR() reads Next registers in conditions.\r\n"
-        "\r\n"
-        "View markers:\r\n"
-        "  A blue highlighted line and arrow mark the current PC.\r\n"
-        "  A red circle marks an active breakpoint.\r\n"
-        "  Recent breakpoint, run-to, and watch hits are shown in Registers.\r\n"
-        "\r\n"
-        "Tips:\r\n"
-        "  - Sync PC keeps the debugger view following the live program counter.\r\n"
-        "  - Run To stops when execution reaches the typed address.\r\n"
-        "  - Run @ changes PC first, then resumes execution.\r\n",
-        "Debugger Help",
-        MB_OK | MB_ICONINFORMATION
-    );
 }
 

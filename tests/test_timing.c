@@ -77,6 +77,28 @@ static void test_audio_waveforms(void)
     zx_discard(&machine);
 }
 
+static void test_specdrum_dac(void)
+{
+    uint8_t rom[0x4000] = {0x3E, 0xC0, 0xD3, 0xDF, 0x76};
+    AudioCapture capture = {0};
+    zx_t machine;
+    zx_desc_t desc = {0};
+    desc.audio.callback.func = capture_audio;
+    desc.audio.callback.user_data = &capture;
+    desc.audio.num_samples = 1;
+    desc.expansion.specdrum = true;
+    desc.roms.zx48k = (chips_range_t){rom, sizeof(rom)};
+    zx_init(&machine, &desc);
+    zx_exec_ticks(&machine, 400);
+    CHECK(machine.specdrum_value == 0x40 && fabsf(capture.last - 0.1f) < 0.001f);
+    zx_reset(&machine);
+    machine.rom[0][1] = 0x80;
+    capture = (AudioCapture){0};
+    zx_exec_ticks(&machine, 400);
+    CHECK(machine.specdrum_value == 0 && capture.samples > 0 && capture.last == 0.0f);
+    zx_discard(&machine);
+}
+
 static void test_contention_timing(void)
 {
     static const zx_type_t types[] = {
@@ -141,8 +163,8 @@ int main(void)
         CHECK(machine.frame_tstate == 0);
         CHECK(machine.scanline_y == 0);
         CHECK(machine.scanline_counter == line_periods[i]);
-        CHECK(machine.beeper.period ==
-            (int)((frequencies[i] * 16u) / 44100u));
+        CHECK(machine.beeper.period == (int)frequencies[i]);
+        CHECK(machine.beeper.sample_step == 44100);
 
         zx_exec_ticks(&machine, 10);
         CHECK(machine.ay.tick ==
@@ -156,6 +178,10 @@ int main(void)
         CHECK(machine.scanline_y == 0);
         CHECK(machine.scanline_counter == line_periods[i]);
         CHECK((machine.pins & Z80_INT) != 0);
+        zx_exec_ticks(&machine, 31);
+        CHECK((machine.pins & Z80_INT) != 0);
+        zx_exec_ticks(&machine, 1);
+        CHECK((machine.pins & Z80_INT) == 0);
 
         zx_reset(&machine);
         CHECK(machine.frame_tstate == 0);
@@ -165,6 +191,7 @@ int main(void)
     }
     test_contention_timing();
     test_audio_waveforms();
+    test_specdrum_dac();
 
     if (failures != 0) {
         fprintf(stderr, "%d timing checks failed.\n", failures);

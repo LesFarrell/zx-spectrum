@@ -32,7 +32,13 @@ typedef enum NextDmaPendingOp {
     NEXT_DMA_OP_A_TIMING,
     NEXT_DMA_OP_B_TIMING,
     NEXT_DMA_OP_PRESCALER,
-    NEXT_DMA_OP_READ_MASK
+    NEXT_DMA_OP_READ_MASK,
+    NEXT_DMA_OP_DDMA_BYTE,
+    NEXT_DMA_OP_DDMA_LOW,
+    NEXT_DMA_OP_DDMA_HIGH,
+    NEXT_DMA_OP_DDMA_X_LOW,
+    NEXT_DMA_OP_DDMA_X_HIGH,
+    NEXT_DMA_OP_DDMA_Y
 } NextDmaPendingOp;
 
 /* The zxnDMA controller: the WR-register command stream on ports
@@ -43,8 +49,12 @@ typedef struct NextDma {
     uint16_t port_a_start;
     uint16_t port_b_start;
     uint16_t block_len;
-    uint16_t cur_a;
-    uint16_t cur_b;
+    uint32_t cur_a, cur_b;
+    uint32_t row_a, row_b;
+    uint16_t ddma_geometry[4];
+    uint16_t ddma_x, row_column;
+    uint8_t ddma_command, ddma_flags, ddma_high_a, ddma_high_b;
+    uint8_t ddma_transparent, ddma_fill;
     uint16_t counter;
     bool a_to_b;
     uint8_t a_mode;
@@ -59,18 +69,15 @@ typedef struct NextDma {
     bool auto_restart;
     bool end_of_block;
     bool at_least_one;
-    uint64_t last_duration;
     uint64_t pending_charge;
     uint8_t read_mask;
     int read_reg;
     bool active_burst;
     bool hold_cpu;
     bool in_transfer;
-    int remaining;
+    uint32_t remaining;
     uint64_t next_due;
     bool wedged;
-    bool stalled;
-    bool bus_delay;
     uint8_t pending[NEXT_DMA_PENDING_CAPACITY];
     unsigned pending_count;
 } NextDma;

@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "wd1772.h"
 
 typedef struct DskSector {
     uint8_t c;
@@ -25,6 +26,14 @@ typedef struct DskTrack {
     DskSector *sectors;
 } DskTrack;
 
+typedef enum DskInterface {
+    DSK_INTERFACE_PLUS3,
+    DSK_INTERFACE_MGT,
+    DSK_INTERFACE_BETA,
+    DSK_INTERFACE_DIDAKTIK,
+    DSK_INTERFACE_OPUS
+} DskInterface;
+
 typedef struct DskImage {
     uint8_t *data;
     size_t data_size;
@@ -32,6 +41,7 @@ typedef struct DskImage {
     size_t track_slot_count;
     uint8_t cylinder_count;
     uint8_t side_count;
+    DskInterface controller;
     bool extended;
     bool inserted;
     bool dirty;
@@ -53,6 +63,11 @@ bool dsk_load_data(
     size_t error_buffer_size
 );
 
+bool dsk_load_named_data(
+    DskImage *image, const uint8_t *data, size_t data_size, const char *name,
+    char *error_buffer, size_t error_buffer_size
+);
+
 bool dsk_load_file(
     DskImage *image,
     const char *path,
@@ -65,6 +80,12 @@ bool dsk_save_file(
     char *error_buffer,
     size_t error_buffer_size
 );
+
+bool dsk_create_blank(DskImage *image, char *error_buffer, size_t error_buffer_size);
+bool dsk_format_track(DskImage *image, uint8_t cylinder, uint8_t head,
+                      const uint8_t *ids, uint8_t count, uint8_t fill);
+bool dsk_write_track(DskImage *image, uint8_t cylinder, uint8_t head,
+                     const Wd1772TrackSector *sectors, unsigned count);
 
 bool dsk_drive_ready(void *user_data, uint8_t drive);
 

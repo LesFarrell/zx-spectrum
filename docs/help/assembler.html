@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="windows-1252"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Assembler</title><link rel="stylesheet" href="help.css"></head>
+<body>
+<nav aria-label="Manual"><a href="start.html">Help contents</a> | <a href="start.html#search">Search the manual</a></nav>
+<h1>Assembler</h1>
+<p>Open <strong>Tools &gt; Assembler</strong> or press <kbd>Ctrl+Shift+A</kbd>. The assembler writes Z80 code into the active machine's RAM, from <code>$4000</code> through <code>$FFFF</code>. On the Spectrum Next, set the memory pages you want to write to before assembling.</p>
+<nav class="page-topics" aria-label="On this page"><strong>On this page</strong><ul><li><a href="#run">Assemble and debug your first program</a></li><li><a href="#editor-shortcuts">Editor shortcuts</a></li><li><a href="#export-to-tape">Export to tape</a></li><li><a href="#assembly-errors">Assembly errors</a></li><li><a href="#source-syntax">Source syntax</a></li><li><a href="#supported-instructions">Supported instructions</a></li></ul></nav>
+<h2 id="run">Assemble and debug your first program</h2>
+<ol>
+<li>Press <kbd>Ctrl+N</kbd> and enter the sample program below.</li>
+<li>Press <kbd>Ctrl+Shift+F5</kbd> to assemble and open the debugger paused at <code>8000h</code>.</li>
+<li>Press <kbd>F11</kbd> once to execute <code>XOR A</code> and look for <strong>Z</strong> and <strong>P/V</strong> in Registers. Press it again to execute <code>SCF</code> and check that <strong>C</strong> is set.</li>
+</ol>
+<pre><code>ORG $8000
+XOR A
+SCF
+loop:
+    JR loop</code></pre>
+<p><kbd>Ctrl+F5</kbd> assembles and starts execution immediately. The assembly start and entry address come from the first <code>ORG</code>, or from the current program counter if the source has no <code>ORG</code>. See <a href="debugger.html#stepping">Debugger stepping commands</a>.</p>
+<h2 id="editor-shortcuts">Editor shortcuts</h2>
+<table>
+<tr><th scope="col">Key</th><th scope="col">Action</th></tr>
+<tr><td>Ctrl+N / Ctrl+O</td><td>New source / open source</td></tr>
+<tr><td>F5 / Ctrl+R</td><td>Reload the source from disk</td></tr>
+<tr><td>Ctrl+S / Ctrl+Shift+S</td><td>Save / Save As</td></tr>
+<tr><td>Ctrl+B</td><td>Assemble into the active machine</td></tr>
+<tr><td>Ctrl+F5 / Ctrl+Shift+F5</td><td>Assemble and Run / Assemble and Debug</td></tr>
+<tr><td>Ctrl+Shift+T</td><td>Export assembled code as a TAP file</td></tr>
+<tr><td>F1</td><td>Open Assembler Help in the default browser from the source editor</td></tr>
+<tr><td>Ctrl+A</td><td>Select all source text</td></tr>
+<tr><td>Ctrl+Z / Ctrl+X / Ctrl+C / Ctrl+V</td><td>Undo / Cut / Copy / Paste</td></tr>
+<tr><td>Ctrl+F / Ctrl+H</td><td>Find / Find and Replace</td></tr>
+<tr><td>Ctrl+Shift+F / Ctrl+Shift+L / Ctrl+Shift+U</td><td>Choose editor font / format source / convert to uppercase</td></tr>
+</table>
+<p>Reload prompts before discarding unsaved edits. The editor also asks whether to reload if the source file changes on disk.</p>
+<h2 id="export-to-tape">Export to tape</h2>
+<p>Press <kbd>Ctrl+Shift+T</kbd> to save the assembled bytes as one TAP CODE block. The bytes must cover a single address range with no gaps. Export leaves the machine's RAM untouched.</p>
+<h2 id="assembly-errors">Assembly errors</h2>
+<p>When an error points to a line in the current editor, the caret moves there and a red dot marks the line in the gutter. The status bar can report an included file and its line number. Assembly checks the source before committing RAM writes. Editing, loading or assembling again clears the old error marker.</p>
+<h2 id="source-syntax">Source syntax</h2>
+<p>Write one instruction or directive per line. Start comments with <code>;</code>.</p>
+<ul><li><strong>Labels</strong> End a label with <code>:</code>. It can stand alone or precede an instruction, as in <code>loop: JR NZ,loop</code>.</li><li><strong>Constants</strong> Write <code>SCREEN EQU 4000h</code> to give an address or value a name. Constants can refer to earlier labels and constants. Use distinct names for both.</li><li><strong>Numbers</strong> Bare numbers are decimal. Write hex as <code>$8000</code>, <code>0x8000</code>, or <code>8000h</code> and binary as <code>%1010</code> or <code>1010b</code>. Quoted characters such as <code>'A'</code> can also be used as values.</li></ul>
+<table>
+<tr><th scope="col">Directive</th><th scope="col">Use</th></tr>
+<tr><td><code>ORG address</code></td><td>Set the assembly address.</td></tr>
+<tr><td><code>name EQU value</code></td><td>Define a constant.</td></tr>
+<tr><td><code>DB value, "text"</code> / <code>DW value</code></td><td>Emit bytes or little-endian words. For example, <code>DB "HELLO",13</code> emits text followed by a carriage return.</td></tr>
+<tr><td><code>DEFS count[, fill]</code> / <code>DS count[, fill]</code></td><td>Emit repeated bytes, zero by default.</td></tr>
+<tr><td><code>INCLUDE "source.asm"</code></td><td>Assemble another source file in place, including mid-file. Relative paths start from the current source file.</td></tr>
+<tr><td><code>INCBIN "file.bin"</code></td><td>Copy a raw binary file into the output at the current assembly address. Relative paths resolve from the source file containing the directive.</td></tr>
+</table>
+<p>The assembler has no macro support.</p>
+<h2 id="supported-instructions">Supported instructions</h2>
+<p>Common Z80 instructions include <code>LD</code>, <code>JP</code>, <code>JR</code>, <code>DJNZ</code>, <code>CALL</code>, <code>RET</code>, <code>INC</code>, <code>DEC</code>, <code>ADD</code>, <code>SUB</code>, <code>AND</code>, <code>OR</code>, <code>XOR</code>, <code>CP</code>, <code>PUSH</code>, <code>POP</code>, <code>IN</code>, <code>OUT</code>, <code>EX</code>, <code>DI</code>, <code>EI</code>, and <code>RST</code>. For an opcode the assembler does not recognise, use <code>DB</code> to emit its bytes.</p>
+<h3>Spectrum Next (Z80N)</h3>
+<p>These instructions run only on the Spectrum Next. With the Next active, <strong>Assemble</strong> writes into its memory and <kbd>Ctrl+F5</kbd> starts execution at the entry address.</p>
+<ul>
+<li><code>SWAPNIB</code>, <code>MIRROR A</code>, <code>TEST n</code>, <code>MUL D,E</code></li>
+<li><code>BSLA DE,B</code>, <code>BSRA DE,B</code>, <code>BSRL DE,B</code>, <code>BSRF DE,B</code>, <code>BRLC DE,B</code></li>
+<li><code>ADD HL,A</code>, <code>ADD DE,A</code>, <code>ADD BC,A</code>, <code>ADD HL,nn</code>, <code>ADD DE,nn</code>, <code>ADD BC,nn</code>, <code>PUSH nn</code></li>
+<li><code>NEXTREG reg,n</code>, <code>NEXTREG reg,A</code>, <code>OUTINB</code>, <code>JP (C)</code></li>
+<li><code>PIXELDN</code>, <code>PIXELAD</code>, <code>SETAE</code></li>
+<li><code>LDIX</code>, <code>LDWS</code>, <code>LDDX</code>, <code>LDIRX</code>, <code>LDPIRX</code>, <code>LDDRX</code></li>
+</ul>
+<p><a href="start.html">Getting started</a> | <a href="debugger.html">Debugger</a></p>
+</body></html>
