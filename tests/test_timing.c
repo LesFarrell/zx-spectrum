@@ -777,8 +777,11 @@ static void test_z80_quickload_hardening(void)
         saved.plus3_fdc.last_drive = 0xFF;
         saved.ulaplus_line_event_count = 200;
         saved.scanline_counter = -50;
-        saved.amx_event_head = (uint16_t)70000u;
-        saved.amx_event_count = (uint16_t)70000u;
+        {
+            const uint32_t big_index = 70000u;
+            saved.amx_event_head = (uint16_t)big_index;
+            saved.amx_event_count = (uint16_t)big_index;
+        }
         CHECK(zx_load_snapshot(&machine, version, &saved));
         CHECK(machine.cpu.z80n_nextreg_write == test_dummy_nextreg);
         CHECK(machine.display_ram_bank <= 7);

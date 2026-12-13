@@ -220,6 +220,43 @@ static void test_assembler(void)
         CHECK(status[0] != '\0');
         app_assembler_free_binary_output(&output);
     }
+    /* Overlong operands, labels and macro invocations are errors, not
+       silently truncated into different (valid-looking) programs. */
+    {
+        AssemblerBinaryOutput output;
+        char status[256] = {0};
+        char source[3200];
+        size_t cursor;
+        strcpy(source, "ORG $8000\nDB ");
+        cursor = strlen(source);
+        memset(source + cursor, '0', 200);
+        source[cursor + 200] = '1';
+        source[cursor + 201] = '\n';
+        source[cursor + 202] = '\0';
+        CHECK(!assemble_text(source, 0x8000, &output, status, sizeof(status)));
+        CHECK(status[0] != '\0');
+        app_assembler_free_binary_output(&output);
+
+        memset(&output, 0, sizeof(output));
+        memset(status, 0, sizeof(status));
+        strcpy(source, "ORG $8000\n");
+        cursor = strlen(source);
+        memset(source + cursor, 'a', 70);
+        strcpy(source + cursor + 70, ": NOP\n");
+        CHECK(!assemble_text(source, 0x8000, &output, status, sizeof(status)));
+        CHECK(status[0] != '\0');
+        app_assembler_free_binary_output(&output);
+
+        memset(&output, 0, sizeof(output));
+        memset(status, 0, sizeof(status));
+        strcpy(source, "MACRO m\n INC A\nENDM\nORG $8000\n m ");
+        cursor = strlen(source);
+        memset(source + cursor, '1', 2100);
+        strcpy(source + cursor + 2100, "\n");
+        CHECK(!assemble_prepared_text(source, 0x8000, &output, status, sizeof(status)));
+        CHECK(status[0] != '\0');
+        app_assembler_free_binary_output(&output);
+    }
     /* TAP writing: two-block CODE file whose header checksum validates. */
     {
         static const uint8_t code[] = {0x3E, 0x42, 0x76};
@@ -272,6 +309,8 @@ static void test_debugger_numbers(void)
     CHECK(!app_debug_parse_number("#", &value));
     CHECK(!app_debug_parse_number("xyz", &value));
     CHECK(!app_debug_parse_number("12xz", &value));
+    CHECK(!app_debug_parse_number("#9999999999999999999999", &value));
+    CHECK(!app_debug_parse_number("7FFFFFFFFFFFFFFF", &value));
 }
 
 static bool eval_long(const char *text, uint16_t pc, long *result)
@@ -316,6 +355,14 @@ static void test_debugger_expressions(void)
     CHECK(!eval_long("NOSUCHREG", 0x8000, &result));
     CHECK(!eval_long("1/0", 0x8000, &result));
     CHECK(!eval_long("A==42 junk", 0x8000, &result));
+    /* Signed-overflow inputs fail cleanly instead of invoking UB. */
+    CHECK(eval_long("7FFFFFFF==7FFFFFFF", 0x8000, &result) && result == 1);
+    CHECK(!eval_long("7FFFFFFF+1", 0x8000, &result));
+    CHECK(!eval_long("100000*100000", 0x8000, &result));
+    CHECK(!eval_long("40000000<<1", 0x8000, &result));
+    CHECK(!eval_long("(0-7FFFFFFF-1)/(0-1)", 0x8000, &result));
+    CHECK(!eval_long("(0-7FFFFFFF-1)%(0-1)", 0x8000, &result));
+    CHECK(!eval_long("-(0-7FFFFFFF-1)", 0x8000, &result));
 }
 
 static void test_debugger_points(void)

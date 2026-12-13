@@ -17,6 +17,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <malloc.h>
+#include <limits.h>
+#include <errno.h>
 
 #include "spectrum.h"
 #include "next_machine.h"
@@ -651,6 +653,9 @@ struct AppState
     bool tape_auto_stop_armed;
     bool tape_load_in_progress;
     bool snapshot_load_in_progress;
+    /* Set in WM_DESTROY: load workers get -1 from tape selection instead
+       of a popup raised re-entrantly during window teardown. */
+    bool load_shutting_down;
     KeyboardJoystickPreset keyboard_joystick_preset;
     zx_joystick_type_t joystick_type;
     bool kempston_mouse_enabled;
@@ -675,6 +680,7 @@ struct AppState
     bool crt_scanlines;
     bool running;
     bool modal_loop_timer_active;
+    HWND modal_loop_timer_hwnd;
     uint32_t *crt_framebuffer;
 };
 
@@ -3190,13 +3196,18 @@ static bool app_post_snapshot_load_complete(AppSnapshotLoadJob *job)
    the main window is still alive or the handlers cannot be dispatched. */
 static void app_drain_load_completions(AppState *app)
 {
-    MSG drain_msg;
-    while (PeekMessageA(&drain_msg, NULL, 0, 0, PM_REMOVE))
+    /* Filtered peeks remove only the completion messages themselves;
+       unrelated queued input is left alone instead of being dropped. */
+    static const UINT completion_messages[] = {
+        APP_MSG_TAPE_LOAD_COMPLETE,
+        APP_MSG_SNAPSHOT_LOAD_COMPLETE
+    };
+    for (size_t i = 0; i < sizeof(completion_messages) / sizeof(completion_messages[0]); ++i)
     {
-        if (drain_msg.message == APP_MSG_TAPE_LOAD_COMPLETE ||
-            drain_msg.message == APP_MSG_SNAPSHOT_LOAD_COMPLETE)
+        MSG drain_msg;
+        while (PeekMessageA(&drain_msg, NULL,
+                            completion_messages[i], completion_messages[i], PM_REMOVE))
         {
-            TranslateMessage(&drain_msg);
             DispatchMessageA(&drain_msg);
         }
     }
@@ -6228,16 +6239,26 @@ static void app_set_modal_loop_timer(AppState *app, HWND hwnd, bool enabled)
     }
     if (enabled)
     {
+        if (app->modal_loop_timer_active && app->modal_loop_timer_hwnd != hwnd)
+        {
+            KillTimer(app->modal_loop_timer_hwnd, APP_TIMER_MODAL_LOOP);
+            app->modal_loop_timer_active = false;
+        }
         if (!app->modal_loop_timer_active)
         {
             SetTimer(hwnd, APP_TIMER_MODAL_LOOP, 20, NULL);
             app->modal_loop_timer_active = true;
+            app->modal_loop_timer_hwnd = hwnd;
         }
     }
     else if (app->modal_loop_timer_active)
     {
-        KillTimer(hwnd, APP_TIMER_MODAL_LOOP);
+        /* Kill the timer on its owning window, not whichever HWND the
+           caller happened to pass for this disable. */
+        KillTimer(app->modal_loop_timer_hwnd != NULL ? app->modal_loop_timer_hwnd : hwnd,
+                  APP_TIMER_MODAL_LOOP);
         app->modal_loop_timer_active = false;
+        app->modal_loop_timer_hwnd = NULL;
     }
 }
 
@@ -6542,8 +6563,12 @@ static LRESULT CALLBACK app_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
                     }
                     break;
                 case 'P':
-                    app_open_poke_window(app);
-                    return 0;
+                    if (app->machine_kind == APP_MACHINE_CLASSIC)
+                    {
+                        app_open_poke_window(app);
+                        return 0;
+                    }
+                    break;
                 default:
                     break;
                 }
@@ -6722,6 +6747,12 @@ static LRESULT CALLBACK app_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
         }
         break;
     case APP_MSG_TZX_SELECT_REQUEST:
+        if (app != NULL && app->load_shutting_down)
+        {
+            /* Answer -1 without a popup while the window is being
+               destroyed; the worker then cancels the load. */
+            return 0;
+        }
         if (app != NULL)
         {
             AppTzxSelectRequest *request = (AppTzxSelectRequest *)lparam;
@@ -7810,6 +7841,7 @@ static LRESULT CALLBACK app_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
         DragAcceptFiles(hwnd, FALSE);
         if (app != NULL)
         {
+            app->load_shutting_down = true;
             app_video_backbuffer_discard(app);
             app_set_modal_loop_timer(app, hwnd, false);
             /* Drain completion messages while the window is still alive so

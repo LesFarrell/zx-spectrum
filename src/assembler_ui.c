@@ -855,7 +855,8 @@ static LRESULT CALLBACK app_assembler_source_wndproc(HWND hwnd, UINT msg, WPARAM
             return 0;
         }
         if ((UINT)wparam == VK_F5 && ctrl_down) {
-            app->debug.assembler_suppress_next_char = true;
+            /* F5 generates no WM_CHAR, so do not arm the suppress flag:
+               it would swallow the next genuine control character. */
             SendMessageA(command_target, WM_COMMAND,
                 shift_down ? APP_MENU_ASM_BUILD_ASSEMBLE_DEBUG : APP_MENU_ASM_BUILD_ASSEMBLE_RUN, 0);
             return 0;

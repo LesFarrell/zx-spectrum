@@ -197,6 +197,11 @@ static INT_PTR CALLBACK app_poke_dlgproc(HWND hwnd, UINT msg, WPARAM wparam, LPA
 
 
 static void app_open_poke_window(AppState *app) {
+    /* Classic-only tool: never open (or raise) it for the Next, where
+       the poke would land in the dormant classic machine. */
+    if (app == NULL || app->machine_kind != APP_MACHINE_CLASSIC) {
+        return;
+    }
     if (app->debug.poke_hwnd != NULL) {
         ShowWindow(app->debug.poke_hwnd, SW_SHOWNORMAL);
         SetForegroundWindow(app->debug.poke_hwnd);
@@ -281,7 +286,7 @@ static void app_poke_refresh_window(AppState *app) {
         return;
     }
 
-    ready = app->spec.machine_ready ? TRUE : FALSE;
+    ready = (app->machine_kind == APP_MACHINE_CLASSIC && app->spec.machine_ready) ? TRUE : FALSE;
     if (app->debug.poke_address_edit != NULL) {
         EnableWindow(app->debug.poke_address_edit, ready);
         if (ready && GetWindowTextLengthA(app->debug.poke_address_edit) == 0) {
@@ -297,7 +302,9 @@ static void app_poke_refresh_window(AppState *app) {
     }
     app_poke_set_status(app, ready
         ? "Enter a RAM address and one or more comma-separated byte values."
-        : "Poke is unavailable until a machine is ready.");
+        : (app->machine_kind != APP_MACHINE_CLASSIC
+            ? "Poke is unavailable on the Spectrum Next."
+            : "Poke is unavailable until a machine is ready."));
 }
 
 /* Parses the poke fields and writes one or more bytes into Spectrum RAM. */
@@ -315,8 +322,10 @@ static void app_poke_apply_values(HWND hwnd, AppState *app) {
     uint16_t address;
     char status[512];
 
-    if (app == NULL || !app->spec.machine_ready) {
-        app_poke_set_status(app, "Poke is unavailable until a machine is ready.");
+    if (app == NULL || app->machine_kind != APP_MACHINE_CLASSIC || !app->spec.machine_ready) {
+        app_poke_set_status(app, app != NULL && app->machine_kind != APP_MACHINE_CLASSIC
+            ? "Poke is unavailable on the Spectrum Next."
+            : "Poke is unavailable until a machine is ready.");
         return;
     }
     if (app->debug.poke_address_edit == NULL || app->debug.poke_values_edit == NULL) {

@@ -5230,6 +5230,8 @@ void next_wifi_set_enabled(NextWifi *wifi, bool enabled)
 
 void next_wifi_inspect(NextWifi *wifi, NextUartInfo *info)
 {
+    if (wifi == NULL || info == NULL)
+        return;
     EnterCriticalSection(&wifi->lock);
     memcpy(info->config.divisor, wifi->uart_prescaler, sizeof(info->config.divisor));
     memcpy(info->config.frame, wifi->uart_frame, sizeof(info->config.frame));
@@ -5249,6 +5251,8 @@ void next_wifi_inspect(NextWifi *wifi, NextUartInfo *info)
 
 void next_wifi_restore_config(NextWifi *wifi, const NextUartState *config)
 {
+    if (wifi == NULL || config == NULL)
+        return;
     next_wifi_reset(wifi);
     next_wifi_pi_disconnect(&wifi->pi);
     EnterCriticalSection(&wifi->lock);

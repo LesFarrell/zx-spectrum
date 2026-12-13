@@ -1006,6 +1006,7 @@ static bool app_debug_parse_number(const char *text, int *value) {
     if (length == 0) {
         return false;
     }
+    errno = 0;
     if (text[0] == '#') {
         if (text[1] == '\0') {
             return false;
@@ -1017,7 +1018,8 @@ static bool app_debug_parse_number(const char *text, int *value) {
     } else {
         parsed = strtol(text, &end, 16);
     }
-    if (end == NULL || *end != '\0') {
+    if (errno == ERANGE || end == NULL || *end != '\0' ||
+        parsed > INT_MAX || parsed < INT_MIN) {
         return false;
     }
     *value = (int)parsed;
@@ -1039,6 +1041,17 @@ static void app_debug_eval_fail(AppDebugEval *eval, const char *message) {
         eval->failed = true;
         snprintf(eval->error, sizeof(eval->error), "%s", message);
     }
+}
+
+/* Stores an int64_t intermediate into a long result, failing cleanly on
+   overflow instead of invoking signed-overflow UB. */
+static void app_debug_eval_store(AppDebugEval *eval, int64_t result, long *target) {
+    if (result < (int64_t)LONG_MIN || result > (int64_t)LONG_MAX) {
+        app_debug_eval_fail(eval, "Arithmetic overflow in condition.");
+        *target = 0;
+        return;
+    }
+    *target = (long)result;
 }
 
 static void app_debug_eval_skip_space(AppDebugEval *eval) {
@@ -1171,7 +1184,12 @@ static long app_debug_eval_unary(AppDebugEval *eval) {
         return ~app_debug_eval_unary(eval);
     }
     if (app_debug_eval_accept(eval, "-")) {
-        return -app_debug_eval_unary(eval);
+        const long operand = app_debug_eval_unary(eval);
+        if (operand == LONG_MIN) {
+            app_debug_eval_fail(eval, "Arithmetic overflow in condition.");
+            return 0;
+        }
+        return -operand;
     }
     return app_debug_eval_primary(eval);
 }
@@ -1221,13 +1239,22 @@ static long app_debug_eval_binary(AppDebugEval *eval, int level) {
             else if (strcmp(matched, ">=") == 0) left = left >= right;
             else if (strcmp(matched, "<") == 0) left = left < right;
             else if (strcmp(matched, ">") == 0) left = left > right;
-            else if (strcmp(matched, "<<") == 0) left = (right >= 0 && right < 31) ? left << right : 0;
+            else if (strcmp(matched, "<<") == 0) {
+                if (right >= 0 && right < 31) {
+                    app_debug_eval_store(eval, (int64_t)left << right, &left);
+                } else {
+                    left = 0;
+                }
+            }
             else if (strcmp(matched, ">>") == 0) left = (right >= 0 && right < 31) ? left >> right : 0;
-            else if (strcmp(matched, "+") == 0) left = left + right;
-            else if (strcmp(matched, "-") == 0) left = left - right;
-            else if (strcmp(matched, "*") == 0) left = left * right;
+            else if (strcmp(matched, "+") == 0) app_debug_eval_store(eval, (int64_t)left + right, &left);
+            else if (strcmp(matched, "-") == 0) app_debug_eval_store(eval, (int64_t)left - right, &left);
+            else if (strcmp(matched, "*") == 0) app_debug_eval_store(eval, (int64_t)left * right, &left);
             else if (right == 0) {
                 app_debug_eval_fail(eval, "Division by zero in condition.");
+                left = 0;
+            } else if (left == LONG_MIN && right == -1) {
+                app_debug_eval_fail(eval, "Arithmetic overflow in condition.");
                 left = 0;
             } else if (strcmp(matched, "/") == 0) left = left / right;
             else left = left % right;
@@ -2392,7 +2419,11 @@ static bool app_debug_parse_point(const char *text, AppDebugPoint *point, char *
     }
     if (if_part != NULL) {
         *if_part = '\0';
-        snprintf(point->condition, sizeof(point->condition), "%s", if_part + 4);
+        if (snprintf(point->condition, sizeof(point->condition), "%s", if_part + 4) >=
+            (int)sizeof(point->condition)) {
+            snprintf(error_buffer, error_buffer_size, "Breakpoint condition is too long.");
+            return false;
+        }
         while (point->condition[0] == ' ') {
             memmove(point->condition, point->condition + 1, strlen(point->condition));
         }

@@ -153,9 +153,13 @@ static int app_read_operand_strict(
 
     {
         size_t length = (size_t)(cursor - start);
-        size_t copy_length = (length < operand_size - 1) ? length : (operand_size - 1);
-        memcpy(operand, start, copy_length);
-        operand[copy_length] = '\0';
+        if (length >= operand_size)
+        {
+            snprintf(error_buffer, error_buffer_size, "Operand is too long.");
+            return -1;
+        }
+        memcpy(operand, start, length);
+        operand[length] = '\0';
     }
     {
         char *trimmed = app_trim_inplace(operand);
@@ -244,7 +248,10 @@ static bool app_parse_number_limit(const char *text, int *value, long long maxim
     int base = 10;
     size_t length;
 
-    snprintf(token, sizeof(token), "%s", text);
+    if (snprintf(token, sizeof(token), "%s", text) >= (int)sizeof(token))
+    {
+        return false;
+    }
     {
         char *trimmed = app_trim_inplace(token);
         if (trimmed != token)
@@ -631,9 +638,15 @@ static bool app_parse_leading_label(char **text, char *label, size_t label_size)
 
     if (label_size > 0)
     {
-        size_t copy_length = (length < label_size - 1) ? length : (label_size - 1);
-        memcpy(label, cursor, copy_length);
-        label[copy_length] = '\0';
+        if (length >= label_size)
+        {
+            /* Too long to store: refuse the label instead of silently
+               defining it under a truncated name. Callers treat this
+               as "no label here" and the line then fails parsing. */
+            return false;
+        }
+        memcpy(label, cursor, length);
+        label[length] = '\0';
     }
 
     *text = name_end + 1;
@@ -809,7 +822,10 @@ static bool app_parse_value(
     int constant_index;
     int label_index;
 
-    snprintf(token, sizeof(token), "%s", text);
+    if (snprintf(token, sizeof(token), "%s", text) >= (int)sizeof(token))
+    {
+        return false;
+    }
     {
         char *trimmed = app_trim_inplace(token);
         if (trimmed != token)
@@ -4420,10 +4436,15 @@ static char *app_assembler_macro_substitute(
             {
                 if (length + 2 > capacity)
                 {
+                    char *grown;
                     capacity *= 2;
-                    result = (char *)realloc(result, capacity);
-                    if (result == NULL)
+                    grown = (char *)realloc(result, capacity);
+                    if (grown == NULL)
+                    {
+                        free(result);
                         return NULL;
+                    }
+                    result = grown;
                 }
                 result[length++] = line[i++];
             }
@@ -4469,9 +4490,15 @@ static char *app_assembler_macro_substitute(
                     {
                         capacity *= 2;
                     }
-                    result = (char *)realloc(result, capacity);
-                    if (result == NULL)
-                        return NULL;
+                    {
+                        char *grown = (char *)realloc(result, capacity);
+                        if (grown == NULL)
+                        {
+                            free(result);
+                            return NULL;
+                        }
+                        result = grown;
+                    }
                 }
                 memcpy(result + length, value, value_length);
                 length += value_length;
@@ -4481,10 +4508,15 @@ static char *app_assembler_macro_substitute(
         }
         if (length + 2 > capacity)
         {
+            char *grown;
             capacity *= 2;
-            result = (char *)realloc(result, capacity);
-            if (result == NULL)
+            grown = (char *)realloc(result, capacity);
+            if (grown == NULL)
+            {
+                free(result);
                 return NULL;
+            }
+            result = grown;
         }
         result[length++] = ch;
         ++i;
@@ -4547,7 +4579,14 @@ static bool app_assembler_expand_macro_line(
     }
     {
         char arguments_text[2048];
-        snprintf(arguments_text, sizeof(arguments_text), "%s", info.operands);
+        if (snprintf(arguments_text, sizeof(arguments_text), "%s", info.operands) >=
+            (int)sizeof(arguments_text))
+        {
+            free(info.copy);
+            return app_assembler_macro_fail(location, 0,
+                                            "Macro invocation is too long.",
+                                            error_buffer, error_buffer_size);
+        }
         const size_t argument_count = app_assembler_macro_split_args(
             arguments_text, arguments, sizeof(arguments) / sizeof(arguments[0]));
         if (argument_count == (size_t)-1 ||
@@ -4640,13 +4679,16 @@ static bool app_assembler_expand_macros(AssemblerPreparedSource *prepared,
             }
             memcpy(line_copy, cursor, length);
             line_copy[length] = '\0';
-            lines = (char **)realloc(lines, (line_count + 1) * sizeof(lines[0]));
-            if (lines == NULL)
             {
-                free(line_copy);
-                snprintf(error_buffer, error_buffer_size, "Out of memory.");
-                success = false;
-                goto fail;
+                char **grown = (char **)realloc(lines, (line_count + 1) * sizeof(lines[0]));
+                if (grown == NULL)
+                {
+                    free(line_copy);
+                    snprintf(error_buffer, error_buffer_size, "Out of memory.");
+                    success = false;
+                    goto fail;
+                }
+                lines = grown;
             }
             lines[line_count++] = line_copy;
             if (end == NULL)
