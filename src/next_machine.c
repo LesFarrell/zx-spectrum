@@ -1435,6 +1435,10 @@ void next_machine_reset(NextMachine *machine)
         machine->ay[chip].sample_period = NEXT_BASE_CLOCK_HZ / 2;
     beeper_reset(&machine->beeper);
     next_reset_ay(machine);
+    machine->frame_int_disabled = false;
+    if (machine->mic_level && machine->tape_output != NULL)
+        machine->tape_output(machine->tape_user_data, false, machine->tape_ticks);
+    machine->mic_level = false;
     machine->audio_cpu_divider = 0;
     machine->ay_clock_divider = 0;
     machine->audio_sample_pos = 0;
@@ -3802,6 +3806,8 @@ void next_machine_key_up(NextMachine *machine, int key_code)
 
 void next_machine_set_joystick_mask(NextMachine *machine, unsigned port, uint16_t mask)
 {
+    if (machine == NULL || port >= 2)
+        return;
     machine->joystick_mask[port] = mask;
 }
 
@@ -3809,6 +3815,10 @@ void next_machine_move_mouse(NextMachine *machine, int dx, int dy)
 {
     static const int scale[] = {1, 2, 3, 4};
     const int sensitivity = scale[machine->nextregs[0x0A] & 3];
+    if (dx > 1000000) dx = 1000000;
+    if (dx < -1000000) dx = -1000000;
+    if (dy > 1000000) dy = 1000000;
+    if (dy < -1000000) dy = -1000000;
     machine->mouse_x_remainder += dx * sensitivity;
     machine->mouse_y_remainder += dy * sensitivity;
     machine->mouse_x = (uint8_t)(machine->mouse_x + machine->mouse_x_remainder / 2);

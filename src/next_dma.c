@@ -410,21 +410,36 @@ static void next_dma_apply_pending(NextMachine *machine, NextDma *dma, uint8_t o
         }
         break;
     case NEXT_DMA_OP_DDMA_LOW:
-        dma->ddma_geometry[(dma->ddma_command - 0xE3) >> 2] =
-            (uint16_t)((dma->ddma_geometry[(dma->ddma_command - 0xE3) >> 2] & 0xFF00u) | value);
+        if (dma->ddma_command >= 0xE3 && dma->ddma_command <= 0xEF &&
+            ((dma->ddma_command - 0xE3) & 3) == 0) {
+            const unsigned idx = (dma->ddma_command - 0xE3) >> 2;
+            dma->ddma_geometry[idx] =
+                (uint16_t)((dma->ddma_geometry[idx] & 0xFF00u) | value);
+        }
         break;
     case NEXT_DMA_OP_DDMA_HIGH:
-        dma->ddma_geometry[(dma->ddma_command - 0xE3) >> 2] =
-            (uint16_t)((dma->ddma_geometry[(dma->ddma_command - 0xE3) >> 2] & 0xFFu) |
-                       ((uint16_t)value << 8));
+        if (dma->ddma_command >= 0xE3 && dma->ddma_command <= 0xEF &&
+            ((dma->ddma_command - 0xE3) & 3) == 0) {
+            const unsigned idx = (dma->ddma_command - 0xE3) >> 2;
+            dma->ddma_geometry[idx] =
+                (uint16_t)((dma->ddma_geometry[idx] & 0xFFu) |
+                           ((uint16_t)value << 8));
+        }
         break;
     case NEXT_DMA_OP_DDMA_X_LOW:
-        dma->ddma_x = (uint16_t)((dma->ddma_x & 0xFF00u) | value);
+        if (dma->ddma_command == 0xDF) {
+            dma->ddma_x = (uint16_t)((dma->ddma_x & 0xFF00u) | value);
+        }
         break;
     case NEXT_DMA_OP_DDMA_X_HIGH:
-        dma->ddma_x = (uint16_t)((dma->ddma_x & 0xFFu) | ((uint16_t)(value & 1) << 8));
+        if (dma->ddma_command == 0xDF) {
+            dma->ddma_x = (uint16_t)((dma->ddma_x & 0xFFu) | ((uint16_t)(value & 1) << 8));
+        }
         break;
     case NEXT_DMA_OP_DDMA_Y: {
+        if (dma->ddma_command != 0xDF) {
+            break;
+        }
         const bool columns = (machine->nextregs[0x70] & 0x30) != 0;
         const uint8_t bank = machine->nextregs[(dma->ddma_flags & NEXT_DDMA_SHADOW) != 0
                                                ? 0x13 : 0x12] & 0x7F;

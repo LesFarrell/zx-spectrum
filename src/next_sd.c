@@ -399,6 +399,10 @@ void next_sd_write_chip_select(NextSdCard *card, uint8_t value)
         card->write_pending = false;
         card->write_multi = false;
         card->write_length = 0;
+        /* A streaming multi-block read does not survive deselect. */
+        card->multi_read = false;
+        card->multi_read_lba = 0;
+        card->app_command = false;
     }
     card->selected = selected;
 }
@@ -458,6 +462,8 @@ void next_sd_write_data(NextSdCard *card, uint8_t value)
     }
     if (card->command_length == 0 && (value & 0xC0) != 0x40)
         return;
+    if (card->command_length >= sizeof(card->command))
+        card->command_length = 0;
     card->command[card->command_length++] = value;
     if (card->command_length == sizeof(card->command))
     {

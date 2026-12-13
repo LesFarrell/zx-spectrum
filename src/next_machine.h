@@ -254,6 +254,19 @@ bool next_state_thumbnail(const NextState *state, uint32_t pixels[50 * 40]);
 bool next_state_capture(const NextMachine *machine, NextState *state);
 bool next_state_restore(NextMachine *machine, const NextState *state);
 bool next_state_has_sd(const NextState *state);
+#ifndef NDEBUG
+/* Test support: corrupt a captured field so restore validation can be
+   exercised. Compiled out of release builds. */
+typedef enum NextStateTestField {
+    NEXT_STATE_TEST_RASTER_DOTS,
+    NEXT_STATE_TEST_ROM_BANK,
+    NEXT_STATE_TEST_DMA_PENDING_COUNT,
+    NEXT_STATE_TEST_SD_COMMAND_LENGTH,
+    NEXT_STATE_TEST_COPPER_PC,
+    NEXT_STATE_TEST_PI_I2S_COUNT
+} NextStateTestField;
+void next_state_test_set_field(NextState *state, int field, uint32_t value);
+#endif
 bool next_machine_init(
     NextMachine *machine,
     char *error_buffer,

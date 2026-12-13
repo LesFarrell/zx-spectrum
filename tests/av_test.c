@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
+#include <limits.h>
 
 #include "spectrum.h"
 #include "next_machine.h"
@@ -1061,6 +1062,8 @@ static void test_next_av(void)
     next_machine_discard(&next);
 }
 
+static void next_sd_command(NextMachine *next, uint8_t command);
+
 static void pi_i2s_send_bit(NextMachine *next, bool bck, bool ws, bool sd)
 {
     const uint32_t levels = (bck ? (1u << 18) : 0) | (ws ? (1u << 19) : 0) |
@@ -1190,6 +1193,94 @@ static void test_next_pi_i2s(void)
     CHECK(next_machine_read_nextreg(&next, 0xA2) == 0x02);
     CHECK(next.pi_i2s_raw_l == 512 && next.pi_i2s_raw_r == 512);
     CHECK(!next.pi_fe_ear);
+    next_machine_discard(&next);
+}
+
+/* Hard-reset latch clearing, SD deselect behaviour, and crafted-state
+   rejection in next_state_restore. */
+static void test_next_reset_and_restore_guards(void)
+{
+    static NextMachine next;
+    char error[256];
+    if (!next_machine_init(&next, error, sizeof(error)))
+    {
+        CHECK(false);
+        return;
+    }
+
+    /* F1: frame-int disable and MIC latch do not survive hard reset. */
+    next_machine_write_nextreg(&next, 0x22, 0x04);
+    CHECK(next.frame_int_disabled);
+    next_machine_write_port(&next, 0xFE, 0x08); /* MIC on */
+    CHECK(next.mic_level);
+    next_machine_write_nextreg(&next, 0x02, 0x02); /* hard reset */
+    CHECK(!next.frame_int_disabled);
+    CHECK(!next.mic_level);
+
+    /* F2: a multi-block read does not survive deselect. */
+    {
+        static const char *path = "build/tests/next-sd-multi.img";
+        uint8_t sector[512];
+        FILE *image = fopen(path, "wb");
+        CHECK(image != NULL);
+        if (image != NULL)
+        {
+            memset(sector, 0xA5, sizeof(sector));
+            CHECK(fwrite(sector, 1, sizeof(sector), image) == sizeof(sector));
+            CHECK(fwrite(sector, 1, sizeof(sector), image) == sizeof(sector));
+            CHECK(fwrite(sector, 1, sizeof(sector), image) == sizeof(sector));
+            CHECK(fclose(image) == 0);
+            CHECK(next_sd_open_image(&next.sd_card, path, false, error, sizeof(error)));
+            next_machine_write_port(&next, 0xE7, 0xFE);
+            next_sd_command(&next, 18);
+            for (unsigned i = 0; i < 4; ++i)
+                (void)next_machine_read_port(&next, 0xEB);
+            CHECK(next_machine_read_port(&next, 0xEB) == 0xFE);
+            CHECK(next.sd_card.multi_read);
+            next_machine_write_port(&next, 0xE7, 0xFF); /* deselect */
+            next_machine_write_port(&next, 0xE7, 0xFE); /* reselect */
+            CHECK(!next.sd_card.multi_read);
+            CHECK(next_machine_read_port(&next, 0xEB) == 0xFF);
+            next_sd_close(&next.sd_card);
+        }
+    }
+
+    /* F3-F9: crafted checkpoint fields are rejected; a clean capture
+       still restores. */
+    {
+        NextState *state = (NextState *)malloc(next_state_size());
+        CHECK(state != NULL);
+        if (state != NULL)
+        {
+            next_machine_reset(&next);
+            CHECK(next_state_capture(&next, state));
+            CHECK(next_state_restore(&next, state));
+
+            next_state_test_set_field(state, NEXT_STATE_TEST_RASTER_DOTS, 0x80000000u);
+            CHECK(!next_state_restore(&next, state));
+            CHECK(next_state_capture(&next, state));
+            next_state_test_set_field(state, NEXT_STATE_TEST_ROM_BANK, 255);
+            CHECK(!next_state_restore(&next, state));
+            CHECK(next_state_capture(&next, state));
+            next_state_test_set_field(state, NEXT_STATE_TEST_DMA_PENDING_COUNT, 1000);
+            CHECK(!next_state_restore(&next, state));
+            CHECK(next_state_capture(&next, state));
+            next_state_test_set_field(state, NEXT_STATE_TEST_SD_COMMAND_LENGTH, 6);
+            CHECK(!next_state_restore(&next, state));
+            CHECK(next_state_capture(&next, state));
+            next_state_test_set_field(state, NEXT_STATE_TEST_COPPER_PC, 5000);
+            CHECK(!next_state_restore(&next, state));
+            CHECK(next_state_capture(&next, state));
+            next_state_test_set_field(state, NEXT_STATE_TEST_PI_I2S_COUNT, 200);
+            CHECK(!next_state_restore(&next, state));
+            CHECK(next_state_capture(&next, state));
+            CHECK(next_state_restore(&next, state));
+            free(state);
+        }
+    }
+    CHECK(!next_state_has_sd(NULL));
+    next_machine_set_joystick_mask(&next, 7, 0xFFFF); /* ignored, no crash */
+    next_machine_move_mouse(&next, INT_MAX, INT_MIN);
     next_machine_discard(&next);
 }
 
@@ -2188,6 +2279,7 @@ int main(void)
     test_next_serial_hardware();
     test_next_av();
     test_next_pi_i2s();
+    test_next_reset_and_restore_guards();
     test_next_peripheral_ports();
     test_next_nmi_button();
     test_next_divmmc_automap_exit();
