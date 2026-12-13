@@ -1362,7 +1362,7 @@ static HMENU app_create_menu(void)
     AppendMenuA(machine_menu, MF_STRING, APP_MENU_MACHINE_PLUS2A, "+2&A\tCtrl+5");
     AppendMenuA(machine_menu, MF_STRING, APP_MENU_MACHINE_PLUS3, "+&3\tCtrl+3");
     AppendMenuA(machine_menu, MF_STRING, APP_MENU_MACHINE_NEXT, "ZX Spectrum &Next\tCtrl+6");
-    AppendMenuA(machine_menu, MF_STRING, APP_MENU_MACHINE_PENTAGON, "&Pentagon 128K\tCtrl+7");
+    AppendMenuA(machine_menu, MF_STRING, APP_MENU_MACHINE_PENTAGON, "Pe&ntagon 128K\tCtrl+7");
     AppendMenuA(machine_menu, MF_SEPARATOR, 0, NULL);
     AppendMenuA(machine_menu, MF_STRING, APP_MENU_MACHINE_PAUSE, "&Pause\tF2");
     AppendMenuA(machine_menu, MF_STRING, APP_MENU_FILE_RESET, "&Reset\tCtrl+R");
@@ -1374,6 +1374,7 @@ static HMENU app_create_menu(void)
     AppendMenuA(machine_menu, MF_SEPARATOR, 0, NULL);
     AppendMenuA(machine_menu, MF_STRING, APP_MENU_MACHINE_MULTIFACE, "Enable &Multiface");
     AppendMenuA(machine_menu, MF_STRING, APP_MENU_MACHINE_MULTIFACE_NMI, "Multiface &NMI\tAlt+F5");
+    AppendMenuA(machine_menu, MF_SEPARATOR, 0, NULL);
     AppendMenuA(machine_menu, MF_STRING, APP_MENU_MACHINE_NEXT_NMI, "Next NMI (M1 Button)");
     AppendMenuA(machine_menu, MF_STRING, APP_MENU_MACHINE_NEXT_DRIVE, "Next Drive (divMMC NMI)");
     AppendMenuA(machine_menu, MF_STRING, APP_MENU_MACHINE_NEXT_PI_UART, "Next Pi Accelerator UART");
@@ -1754,6 +1755,8 @@ static void app_update_runtime_menu(HWND hwnd, const AppState *app)
     CheckMenuRadioItem(menu, APP_MENU_SLOT, APP_MENU_SLOT + 9, APP_MENU_SLOT + app->quick_slot, MF_BYCOMMAND);
     ModifyMenuA(menu, APP_MENU_MACHINE_REWIND, MF_BYCOMMAND | MF_STRING, APP_MENU_MACHINE_REWIND,
                 app->machine_kind == APP_MACHINE_NEXT ? "&Rewind 2 Seconds\tCtrl+Backspace" : "&Rewind 2 Seconds\tBackspace");
+    ModifyMenuA(menu, APP_MENU_FILE_SAVE_SNAPSHOT, MF_BYCOMMAND | MF_STRING, APP_MENU_FILE_SAVE_SNAPSHOT,
+                app->machine_kind == APP_MACHINE_NEXT ? "&Save Next State...\tCtrl+S" : "&Save Snapshot...\tCtrl+S");
     EnableMenuItem(
         menu,
         APP_MENU_MACHINE_REWIND,
