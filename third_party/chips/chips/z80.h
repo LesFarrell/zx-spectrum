@@ -1183,7 +1183,9 @@ static inline uint64_t _z80_fetch(z80_t* cpu, uint64_t pins) {
                 case 0: cpu->step = Z80_INT_IM0_STEP; break;
                 case 1: cpu->step = Z80_INT_IM1_STEP; break;
                 case 2: cpu->step = Z80_INT_IM2_STEP; break;
-                default: _Z80_UNREACHABLE;
+                /* IM 3 does not exist; never reach UB on a corrupt
+                   mode value - fall back to IM 1. */
+                default: cpu->im = 1; cpu->step = Z80_INT_IM1_STEP; break;
             }
             cpu->int_bits = 0;
             if (pins & Z80_HALT) {

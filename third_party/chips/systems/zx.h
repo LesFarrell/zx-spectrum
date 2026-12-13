@@ -3945,8 +3945,9 @@ bool zx_quickload(zx_t* sys, chips_range_t data) {
         }
     }
     /* IM 3 does not exist; reject before any pages are decoded into RAM
-       (the interrupt accept path has no IM3 case). */
-    if (ext_hdr != NULL && hdr->flags1 != 0xFF && (hdr->flags1 & 3) == 3) {
+       (the interrupt accept path has no IM3 case). Applies to v1 files
+       too, which have no extended header. */
+    if (hdr->flags1 != 0xFF && (hdr->flags1 & 3) == 3) {
         return false;
     }
     /* A snapshot load starts from the plain machine map: drop any
@@ -4027,6 +4028,23 @@ bool zx_quickload(zx_t* sys, chips_range_t data) {
                 _zx_update_memory_map_plus3(sys);
                 sys->memory_paging_disabled = (ext_hdr->out_7ffd & (1<<5)) != 0;
             }
+        }
+        if (ext_hdr_len >= 28) {
+            /* Resume the frame at the saved phase (tlow/thigh fields);
+               clamp into this model's frame. */
+            const uint32_t total = (uint32_t)sys->frame_scan_lines *
+                                   (uint32_t)sys->scanline_period;
+            uint32_t tstate = (uint32_t)ext_hdr->tlow_l |
+                              ((uint32_t)ext_hdr->tlow_h << 8) |
+                              ((uint32_t)ext_hdr->thigh << 16);
+            if (total != 0 && tstate >= total) {
+                tstate %= total;
+            }
+            sys->frame_tstate = tstate;
+            sys->scanline_y = (int)(tstate / (uint32_t)sys->scanline_period);
+            sys->scanline_counter = sys->scanline_period -
+                (int)(tstate % (uint32_t)sys->scanline_period);
+            sys->int_counter = 0;
         }
     }
     else {
@@ -4126,6 +4144,10 @@ uint32_t zx_save_snapshot(zx_t* sys, zx_t* dst) {
     dst->opus_user_data = 0;
     dst->printer_write = 0;
     dst->printer_user_data = 0;
+    /* Host NEXTREG callbacks must not be persisted either. */
+    dst->cpu.z80n_nextreg_write = 0;
+    dst->cpu.z80n_user_data = 0;
+    dst->cpu.z80n_enabled = false;
     /* External ROM/RAM devices (PlusD, Disciple, Beta, Didaktik, Opus)
        point into frontend-owned buffers outside this struct, so their
        memory pages cannot be serialised as offsets. Drop them from the
@@ -4202,6 +4224,9 @@ bool zx_load_snapshot(zx_t* sys, uint32_t version, zx_t* src) {
     im.opus_user_data = sys->opus_user_data;
     im.printer_write = sys->printer_write;
     im.printer_user_data = sys->printer_user_data;
+    im.cpu.z80n_nextreg_write = sys->cpu.z80n_nextreg_write;
+    im.cpu.z80n_user_data = sys->cpu.z80n_user_data;
+    im.cpu.z80n_enabled = sys->cpu.z80n_enabled;
     /* External device configuration stays with the live machine; only
        its paged state (cleared on save) comes from the snapshot. */
     im.plusd_enabled = sys->plusd_enabled;
@@ -4222,6 +4247,53 @@ bool zx_load_snapshot(zx_t* sys, uint32_t version, zx_t* src) {
     chips_audio_callback_snapshot_onload(&im.audio.callback, &sys->audio.callback);
     ay38910_snapshot_onload(&im.ay, &sys->ay);
     mem_snapshot_onload(&im.mem, sys);
+    /* Clamp index/count fields before they can be used as array indices
+       or loop bounds: a corrupt same-version state must not be able to
+       drive execution out of bounds. */
+    if (im.display_ram_bank > 7) {
+        im.display_ram_bank = im.type == ZX_TYPE_48K ? 0 : 5;
+    }
+    if (im.audio.num_samples < 1 || im.audio.num_samples > ZX_MAX_AUDIO_SAMPLES) {
+        im.audio.num_samples = ZX_DEFAULT_AUDIO_SAMPLES;
+    }
+    if (im.audio.sample_pos < 0 || im.audio.sample_pos >= im.audio.num_samples) {
+        im.audio.sample_pos = 0;
+    }
+    if (im.cpu.im > 2) {
+        im.cpu.im = 1;
+    }
+    if (im.cpu.hlx_idx > 2) {
+        im.cpu.hlx_idx = 0;
+    }
+    if (im.cpu.step > 1674) {
+        im.pins = z80_prefetch(&im.cpu, im.cpu.pc);
+    }
+    if (im.plus3_fdc.transfer_size > sizeof(im.plus3_fdc.transfer)) {
+        im.plus3_fdc.transfer_size = sizeof(im.plus3_fdc.transfer);
+    }
+    if (im.plus3_fdc.transfer_pos > im.plus3_fdc.transfer_size) {
+        im.plus3_fdc.transfer_pos = im.plus3_fdc.transfer_size;
+    }
+    if (im.plus3_fdc.result_count > sizeof(im.plus3_fdc.results) /
+                                    sizeof(im.plus3_fdc.results[0])) {
+        im.plus3_fdc.result_count = (uint8_t)(sizeof(im.plus3_fdc.results) /
+                                              sizeof(im.plus3_fdc.results[0]));
+    }
+    if (im.plus3_fdc.result_index > im.plus3_fdc.result_count) {
+        im.plus3_fdc.result_index = 0;
+    }
+    im.plus3_fdc.last_drive &= 3;
+    if (im.ulaplus_line_event_count > ZX_ULAPLUS_MAX_SCANLINE_EVENTS) {
+        im.ulaplus_line_event_count = ZX_ULAPLUS_MAX_SCANLINE_EVENTS;
+    }
+    if (im.scanline_counter < 1 || im.scanline_counter > im.scanline_period) {
+        im.scanline_counter = im.scanline_period;
+    }
+    im.amx_event_head %= ZX_AMX_MOUSE_QUEUE_SIZE;
+    im.amx_event_tail %= ZX_AMX_MOUSE_QUEUE_SIZE;
+    if (im.amx_event_count > ZX_AMX_MOUSE_QUEUE_SIZE) {
+        im.amx_event_count = ZX_AMX_MOUSE_QUEUE_SIZE;
+    }
     *sys = im;
     return true;
 }

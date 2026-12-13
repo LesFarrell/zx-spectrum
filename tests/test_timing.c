@@ -700,6 +700,106 @@ static void test_sp0256_tail_and_impulse(void)
     }
 }
 
+static void test_dummy_nextreg(void *user_data, uint8_t reg, uint8_t value)
+{
+    (void)user_data;
+    (void)reg;
+    (void)value;
+}
+
+/* .z80 quickload hardening: IM3 rejected in v1 files, frame phase from
+   the extended header restored, snapshot callback sanitisation and
+   runtime-state clamps. */
+static void test_z80_quickload_hardening(void)
+{
+    static zx_t machine;
+    static zx_t saved;
+    static uint8_t rom[0x4000] = {0};
+    static uint8_t file[30 + 57 + 0xC000];
+    zx_desc_t desc = {0};
+
+    desc.type = ZX_TYPE_48K;
+    desc.roms.zx48k = (chips_range_t){ rom, sizeof(rom) };
+
+    /* Version 1 (no extended header) with IM=3 in flags1 must reject. */
+    memset(file, 0, sizeof(file));
+    file[6] = 0x00;
+    file[7] = 0x40; /* PC = 4000h */
+    file[29] = 0x03; /* flags1: IM=3 */
+    zx_init(&machine, &desc);
+    CHECK(!zx_quickload(&machine, (chips_range_t){ file, 30 + 0xC000 }));
+    zx_discard(&machine);
+
+    /* Version 1 with IM=1 loads. */
+    file[29] = 0x01;
+    zx_init(&machine, &desc);
+    CHECK(zx_quickload(&machine, (chips_range_t){ file, 30 + 0xC000 }));
+    CHECK(machine.cpu.im == 1);
+    zx_discard(&machine);
+
+    /* Version 2+: frame T-state from the extended header is restored. */
+    memset(file, 0, sizeof(file));
+    file[29] = 0xFF; /* flags1: IM1 default */
+    file[30] = 55;   /* ext len low */
+    file[32] = 0x00; /* ext PC = 8000h */
+    file[33] = 0x80;
+    file[34] = 0;    /* hw_mode 0 = 48K for len>=54 */
+    file[55] = 0x20; /* tlow_l */
+    file[56] = 0x4E; /* tlow_h -> tstate 20000 */
+    zx_init(&machine, &desc);
+    CHECK(zx_quickload(&machine, (chips_range_t){ file, 30 + 57 }));
+    CHECK(machine.frame_tstate == 20000);
+    CHECK(machine.scanline_y == 20000 / 224);
+    CHECK(machine.scanline_counter == 224 - (int)(20000 % 224));
+    zx_discard(&machine);
+
+    /* Snapshot save strips host NEXTREG callbacks; load keeps the
+       live machine's callback and clamps corrupt index fields. */
+    zx_init(&machine, &desc);
+    z80_set_z80n_enabled(&machine.cpu, true);
+    z80_set_z80n_nextreg_callback(&machine.cpu, test_dummy_nextreg, &machine);
+    {
+        const uint32_t version = zx_save_snapshot(&machine, &saved);
+        CHECK(saved.cpu.z80n_nextreg_write == NULL);
+        CHECK(saved.cpu.z80n_user_data == NULL);
+        CHECK(!saved.cpu.z80n_enabled);
+
+        saved.display_ram_bank = 0x1234;
+        saved.audio.sample_pos = 5000;
+        saved.audio.num_samples = 99999;
+        saved.cpu.im = 3;
+        saved.cpu.hlx_idx = 9;
+        saved.cpu.step = 9999;
+        saved.plus3_fdc.transfer_size = 0xFFFFFF;
+        saved.plus3_fdc.transfer_pos = 0xFFFFFF;
+        saved.plus3_fdc.result_count = 200;
+        saved.plus3_fdc.result_index = 200;
+        saved.plus3_fdc.last_drive = 0xFF;
+        saved.ulaplus_line_event_count = 200;
+        saved.scanline_counter = -50;
+        saved.amx_event_head = (uint16_t)70000u;
+        saved.amx_event_count = (uint16_t)70000u;
+        CHECK(zx_load_snapshot(&machine, version, &saved));
+        CHECK(machine.cpu.z80n_nextreg_write == test_dummy_nextreg);
+        CHECK(machine.display_ram_bank <= 7);
+        CHECK(machine.audio.num_samples >= 1 &&
+              machine.audio.num_samples <= ZX_MAX_AUDIO_SAMPLES);
+        CHECK(machine.audio.sample_pos == 0);
+        CHECK(machine.cpu.im == 1);
+        CHECK(machine.cpu.hlx_idx == 0);
+        CHECK(machine.cpu.step <= 1674);
+        CHECK(machine.plus3_fdc.transfer_pos <= machine.plus3_fdc.transfer_size);
+        CHECK(machine.plus3_fdc.result_count <= 7);
+        CHECK(machine.plus3_fdc.last_drive <= 3);
+        CHECK(machine.ulaplus_line_event_count <= ZX_ULAPLUS_MAX_SCANLINE_EVENTS);
+        CHECK(machine.scanline_counter >= 1 &&
+              machine.scanline_counter <= machine.scanline_period);
+        CHECK(machine.amx_event_count <= ZX_AMX_MOUSE_QUEUE_SIZE);
+        zx_exec_ticks(&machine, 100000);
+    }
+    zx_discard(&machine);
+}
+
 int main(void)
 {
     static const zx_type_t types[] = {
@@ -798,6 +898,7 @@ int main(void)
     test_uspeech_mirror();
     test_uspeech_unpage_overlays();
     test_sp0256_tail_and_impulse();
+    test_z80_quickload_hardening();
 
     if (failures != 0) {
         fprintf(stderr, "%d timing checks failed.\n", failures);

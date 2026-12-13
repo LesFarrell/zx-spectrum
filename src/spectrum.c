@@ -891,6 +891,10 @@ void spectrum_notify_disk_changed(Spectrum *spec)
 
 void spectrum_exec_ticks(Spectrum *spec, uint32_t ticks)
 {
+    if (spec == NULL || !spec->machine_ready)
+    {
+        return;
+    }
     zx_exec_ticks(&spec->machine, ticks);
     const uint32_t now = spec->machine.tick_count;
     const uint32_t clock_hz = (uint32_t)spec->machine.freq_hz;
@@ -1996,10 +2000,21 @@ bool spectrum_load_runtime_state(
     zx_t *state,
     uint32_t version)
 {
-    if (spec == NULL || state == NULL || !spec->machine_ready || spec->model != model ||
-        !zx_load_snapshot(&spec->machine, version, state))
     {
-        return false;
+        zx_type_t expected_type;
+        switch (model)
+        {
+        case SPECTRUM_MODEL_PLUS2A: expected_type = ZX_TYPE_PLUS2A; break;
+        case SPECTRUM_MODEL_PLUS3: expected_type = ZX_TYPE_PLUS3; break;
+        case SPECTRUM_MODEL_48K: expected_type = ZX_TYPE_48K; break;
+        default: expected_type = ZX_TYPE_128; break;
+        }
+        if (spec == NULL || state == NULL || !spec->machine_ready ||
+            spec->model != model || state->type != expected_type ||
+            !zx_load_snapshot(&spec->machine, version, state))
+        {
+            return false;
+        }
     }
     /* The WD expansion controllers are external to the saved zx_t clock. */
     spectrum_cancel_wd_transfers(spec);
@@ -2085,7 +2100,8 @@ bool spectrum_load_snapshot_sna_data(
         }
     }
 
-    if (!spectrum_snapshot_model_compatible(snapshot_model, spec->model))
+    if (!spec->machine_ready ||
+        !spectrum_snapshot_model_compatible(snapshot_model, spec->model))
     {
         if (!spectrum_rebuild_for_model(spec, snapshot_model, error_buffer, error_buffer_size))
         {
@@ -2797,7 +2813,8 @@ bool spectrum_load_snapshot_szx_data(
         spectrum_discard_szx_state(&state);
         return false;
     }
-    if (!spectrum_snapshot_model_compatible(state.model, spec->model) &&
+    if ((!spec->machine_ready ||
+         !spectrum_snapshot_model_compatible(state.model, spec->model)) &&
         !spectrum_rebuild_for_model(spec, state.model, error_buffer, error_buffer_size))
     {
         spectrum_discard_szx_state(&state);
@@ -2954,7 +2971,8 @@ bool spectrum_load_snapshot_z80_data(
     }
     *previous_spec = *spec;
 
-    if (!spectrum_snapshot_model_compatible(snapshot_model, spec->model))
+    if (!spec->machine_ready ||
+        !spectrum_snapshot_model_compatible(snapshot_model, spec->model))
     {
         if (!spectrum_rebuild_for_model(spec, snapshot_model, error_buffer, error_buffer_size))
         {

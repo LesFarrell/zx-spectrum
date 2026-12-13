@@ -561,6 +561,38 @@ static void test_szx_late_timing(void)
     }
 }
 
+/* Uninitialised-wrapper guards: executing or loading snapshots before
+   any ROM load must fail cleanly, never divide by zero or dereference
+   a zeroed memory map. */
+static void test_uninitialised_guards(void)
+{
+    static Spectrum spec;
+    static uint8_t sna[27 + 49152];
+    char error[256] = {0};
+
+    spectrum_init(&spec, SPECTRUM_MODEL_48K);
+    spectrum_exec_ticks(&spec, 100000);
+    spectrum_exec_ticks(&spec, 0);
+    CHECK(!spec.machine_ready);
+
+    memset(sna, 0, sizeof(sna));
+    sna[23] = 0x00;
+    sna[24] = 0x80; /* SP = 8000h */
+    sna[25] = 1;    /* IM 1 */
+    CHECK(!spectrum_load_snapshot_sna_data(&spec, sna, sizeof(sna), error, sizeof(error)));
+    CHECK(error[0] != '\0');
+
+    /* Minimal v1 .z80 (IM1) against a never-initialised wrapper. */
+    {
+        static uint8_t z80[30 + 0xC000];
+        memset(z80, 0, sizeof(z80));
+        z80[7] = 0x40;  /* PC = 4000h */
+        z80[29] = 0x01; /* IM1 */
+        CHECK(!spectrum_load_snapshot_z80_data(&spec, z80, sizeof(z80), error, sizeof(error)));
+    }
+    CHECK(!spec.machine_ready);
+}
+
 typedef struct NextTiming {
     unsigned irq_ticks;
     unsigned ticks;
@@ -2150,6 +2182,7 @@ int main(void)
     test_classic_audio_reconfigure();
     test_szx_uspeech_block();
     test_szx_late_timing();
+    test_uninitialised_guards();
     test_classic_video();
     test_classic_live_fetch();
     test_next_serial_hardware();
