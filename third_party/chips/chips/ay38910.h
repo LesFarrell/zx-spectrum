@@ -736,25 +736,27 @@ uint64_t ay38910_iorq(ay38910_t* ay, uint64_t pins) {
                     bit6 = 0: port A in input mode
                     bit7 = 0: port B in input mode
             */
-            if (ay->addr == AY38910_REG_IO_PORT_A) {
-                /* External data is returned even in output mode (MAME). */
-                if (ay->in_cb) {
-                    ay->port_a = ay->in_cb(AY38910_PORT_A, ay->user_data);
+            /* I/O port readback (AY-3-8912 datasheet, Fuse ay.c, Next
+               FPGA ym2149.vhd): in input mode the pin value is returned
+               (on-chip pull-ups read 0xFF with no callback); in output
+               mode the latch is returned ANDed with the pin value. The
+               latch itself is never overwritten by a read. */
+            uint8_t data;
+            if (ay->addr == AY38910_REG_IO_PORT_A || ay->addr == AY38910_REG_IO_PORT_B) {
+                const int port_id = ay->addr == AY38910_REG_IO_PORT_A ?
+                                    AY38910_PORT_A : AY38910_PORT_B;
+                const uint8_t direction_bit = ay->addr == AY38910_REG_IO_PORT_A ?
+                                              (uint8_t)(1<<6) : (uint8_t)(1<<7);
+                const uint8_t external = ay->in_cb ?
+                    ay->in_cb(port_id, ay->user_data) : 0xFF;
+                data = (ay->enable & direction_bit) ?
+                    (uint8_t)(ay->reg[ay->addr] & external) : external;
+                if (ay->type != AY38910_TYPE_YM2149) {
+                    data &= _ay38910_reg_mask[ay->addr];
                 }
-                else if ((ay->enable & (1<<6)) == 0) {
-                    ay->port_a = 0xFF;
-                }
+            } else {
+                data = _ay38910_read_reg(ay, ay->addr);
             }
-            else if (ay->addr == AY38910_REG_IO_PORT_B) {
-                if (ay->in_cb) {
-                    ay->port_b = ay->in_cb(AY38910_PORT_B, ay->user_data);
-                }
-                else if ((ay->enable & (1<<7)) == 0) {
-                    ay->port_b = 0xFF;
-                }
-            }
-            // read register content into data pins
-            const uint8_t data = _ay38910_read_reg(ay, ay->addr);
             AY38910_SET_DATA(pins, data);
         }
         else {

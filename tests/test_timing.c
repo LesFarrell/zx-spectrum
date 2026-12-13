@@ -425,8 +425,9 @@ static void test_sound_chips(void)
         pins = ay38910_iorq(&ay, AY38910_BC1);
         CHECK(AY38910_GET_DATA(pins) == 0x0F);
 
-        /* IO port A: external input is returned even in output mode,
-           and set_register notifies port-write callbacks. */
+        /* IO port A readback (Fuse ay.c / ym2149.vhd): input mode returns
+           the pin value; output mode returns latch AND pin value, and
+           reads never overwrite the latch. */
         test_ay_port_out_calls = 0;
         test_ay_port_out_last = 0;
         ay38910_init(&ay, &(ay38910_desc_t){ .type = AY38910_TYPE_8912,
@@ -440,7 +441,13 @@ static void test_sound_chips(void)
         CHECK(test_ay_port_out_calls == 1 && test_ay_port_out_last == 0x11);
         ay38910_set_addr_latch(&ay, 14);
         pins = ay38910_iorq(&ay, AY38910_BC1);
+        CHECK(AY38910_GET_DATA(pins) == (0x11 & 0x5A));
+        ay38910_set_register(&ay, 7, 0x00); /* port A input */
+        pins = ay38910_iorq(&ay, AY38910_BC1);
         CHECK(AY38910_GET_DATA(pins) == 0x5A);
+        ay38910_set_register(&ay, 7, 0x40); /* output again: latch intact */
+        pins = ay38910_iorq(&ay, AY38910_BC1);
+        CHECK(AY38910_GET_DATA(pins) == (0x11 & 0x5A));
     }
 }
 
@@ -591,6 +598,42 @@ static void test_ay_bffd_read(void)
         }
         zx_discard(&machine);
     }
+}
+
+/* Classic 128K AY port A strapping (Fuse ay.c): input mode reads 0xBF
+   (RS232 DTR held low), output mode reads latch & 0xBF. Reads via
+   $FFFD, which returns the selected register on the 128. */
+static void test_classic_ay_port_a(void)
+{
+    static const uint8_t program[] = {
+        0x3E, 0x0E, 0x01, 0xFD, 0xFF, 0xED, 0x79, /* select reg 14 */
+        0xED, 0x78, 0x32, 0x00, 0x90,             /* IN FFFDh -> 9000h: BF */
+        0x06, 0xBF, 0x3E, 0x00, 0xED, 0x79,       /* write reg14 = 00 */
+        0x01, 0xFD, 0xFF, 0xED, 0x78, 0x32, 0x01, 0x90, /* -> 9001h: BF */
+        0x3E, 0x07, 0x01, 0xFD, 0xFF, 0xED, 0x79, /* select reg 7 */
+        0x06, 0xBF, 0x3E, 0x40, 0xED, 0x79,       /* reg7 = 40h: port A out */
+        0x3E, 0x0E, 0x01, 0xFD, 0xFF, 0xED, 0x79, /* select reg 14 */
+        0x06, 0xBF, 0x3E, 0xFF, 0xED, 0x79,       /* write reg14 = FFh */
+        0x01, 0xFD, 0xFF, 0xED, 0x78, 0x32, 0x02, 0x90, /* -> 9002h: BF */
+        0x06, 0xBF, 0x3E, 0x0F, 0xED, 0x79,       /* write reg14 = 0Fh */
+        0x01, 0xFD, 0xFF, 0xED, 0x78, 0x32, 0x03, 0x90, /* -> 9003h: 0Fh */
+        0x76
+    };
+    uint8_t rom[0x4000] = {0};
+    zx_t machine;
+    zx_desc_t desc = {0};
+    desc.type = ZX_TYPE_128;
+    desc.roms.zx128_0 = (chips_range_t){rom, sizeof(rom)};
+    desc.roms.zx128_1 = (chips_range_t){rom, sizeof(rom)};
+    zx_init(&machine, &desc);
+    memcpy(machine.ram[2], program, sizeof(program));
+    machine.pins = z80_prefetch(&machine.cpu, 0x8000);
+    zx_exec_ticks(&machine, 60000);
+    CHECK(machine.ram[2][0x1000] == 0xBF);
+    CHECK(machine.ram[2][0x1001] == 0xBF);
+    CHECK(machine.ram[2][0x1002] == 0xBF);
+    CHECK(machine.ram[2][0x1003] == 0x0F);
+    zx_discard(&machine);
 }
 
 /* uSpeech address space while paged: ROM mirrored at 0800h, Spectrum
@@ -898,6 +941,7 @@ int main(void)
     test_classic_beeper_dc();
     test_fuller_ay();
     test_ay_bffd_read();
+    test_classic_ay_port_a();
     test_uspeech_mirror();
     test_uspeech_unpage_overlays();
     test_sp0256_tail_and_impulse();

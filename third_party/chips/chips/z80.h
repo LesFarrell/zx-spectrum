@@ -768,8 +768,12 @@ static inline void _z80_cpl(z80_t* cpu) {
 /* SCF/CCF Y/X flags (the "Q factor", Patrik Rak 2012): if the preceding
    instruction modified the flags, Y/X copy from A; otherwise they are
    the OR of the old flag bits and A's. A DD/FD prefix on the SCF/CCF
-   itself resets Q, giving the preserve behaviour. */
+   itself resets Q, giving the preserve behaviour. The Next's T80N core
+   has no Q factor: t80n.vhd forms Y/X from ACC directly, always. */
 static inline uint8_t _z80_scf_ccf_yx(const z80_t* cpu) {
+    if (cpu->z80n_enabled) {
+        return (uint8_t)(cpu->a & (Z80_YF|Z80_XF));
+    }
     if (cpu->prev_flag_modified && cpu->hlx_idx == 0) {
         return (uint8_t)(cpu->a & (Z80_YF|Z80_XF));
     }

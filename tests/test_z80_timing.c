@@ -170,8 +170,9 @@ static void test_z80n_timings(void)
     }
 }
 
-/* SCF/CCF Q-factor: Y/X copy from A only when the preceding instruction
-   modified the flags; otherwise they are preserved-or-A. */
+/* SCF/CCF Y/X: on NMOS Z80 the Q factor applies (copy from A after a
+   flag writer, preserve-or-A otherwise, DD prefix resets Q). The
+   Next's T80N has no Q: t80n.vhd always forms Y/X from A alone. */
 static void test_scf_ccf_q_factor(void)
 {
     static const uint8_t preserved[] = { 0x3E, 0x28, 0xB7, 0x3E, 0x00, 0x37, 0x76 };
@@ -183,33 +184,37 @@ static void test_scf_ccf_q_factor(void)
        the preserve path (F|A), not copy-from-A (value 0x05). */
     static const uint8_t outinb_scf[] = { 0x3E, 0x28, 0xB7, 0x3E, 0x00, 0xED, 0x90, 0x37, 0x76 };
     static const uint8_t addhl_nn_scf[] = { 0x3E, 0x28, 0xB7, 0x3E, 0x00, 0xED, 0x34, 0x00, 0x00, 0x37, 0x76 };
-    static const struct { const uint8_t *program; size_t size; uint8_t expected; } cases[] = {
-        { preserved, sizeof(preserved), 0x2D },
-        { modified, sizeof(modified), 0x2D },
-        { ccf_preserved, sizeof(ccf_preserved), 0x45 },
-        { ccf_or_a, sizeof(ccf_or_a), 0x6D },
-        { dd_scf, sizeof(dd_scf), 0x2D },
-        { outinb_scf, sizeof(outinb_scf), 0x2D },
-        { addhl_nn_scf, sizeof(addhl_nn_scf), 0x2D },
+    static const struct { const uint8_t *program; size_t size; uint8_t expected; uint8_t expected_next; } cases[] = {
+        { preserved, sizeof(preserved), 0x2D, 0x05 },
+        { modified, sizeof(modified), 0x2D, 0x2D },
+        { ccf_preserved, sizeof(ccf_preserved), 0x45, 0x45 },
+        { ccf_or_a, sizeof(ccf_or_a), 0x6D, 0x6D },
+        { dd_scf, sizeof(dd_scf), 0x2D, 0x05 },
+        { outinb_scf, sizeof(outinb_scf), 0x2D, 0x05 },
+        { addhl_nn_scf, sizeof(addhl_nn_scf), 0x2D, 0x05 },
     };
 
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i)
     {
-        uint8_t memory[65536] = {0};
-        z80_t cpu;
-        uint64_t pins = z80_init(&cpu);
-        z80_set_z80n_enabled(&cpu, true);
-        memcpy(memory, cases[i].program, cases[i].size);
-        pins = z80_prefetch(&cpu, 0);
-        for (unsigned tick = 0; tick < 300; ++tick) {
-            if ((pins & Z80_MREQ) != 0 && (pins & Z80_RD) != 0)
-                Z80_SET_DATA(pins, memory[Z80_GET_ADDR(pins)]);
-            pins = z80_tick(&cpu, pins);
+        for (int next_mode = 0; next_mode <= 1; ++next_mode)
+        {
+            const uint8_t expected = next_mode ? cases[i].expected_next : cases[i].expected;
+            uint8_t memory[65536] = {0};
+            z80_t cpu;
+            uint64_t pins = z80_init(&cpu);
+            z80_set_z80n_enabled(&cpu, next_mode != 0);
+            memcpy(memory, cases[i].program, cases[i].size);
+            pins = z80_prefetch(&cpu, 0);
+            for (unsigned tick = 0; tick < 300; ++tick) {
+                if ((pins & Z80_MREQ) != 0 && (pins & Z80_RD) != 0)
+                    Z80_SET_DATA(pins, memory[Z80_GET_ADDR(pins)]);
+                pins = z80_tick(&cpu, pins);
+            }
+            if (cpu.f != expected)
+                fprintf(stderr, "SCF case %zu (%s): got F=%02X expected %02X\n",
+                        i, next_mode ? "next" : "classic", cpu.f, expected);
+            CHECK(cpu.f == expected);
         }
-        if (cpu.f != cases[i].expected)
-            fprintf(stderr, "Q-factor case %zu: got F=%02X expected %02X\n",
-                    i, cpu.f, cases[i].expected);
-        CHECK(cpu.f == cases[i].expected);
     }
 }
 

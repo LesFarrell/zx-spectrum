@@ -10,6 +10,31 @@
 #define SCHANNEL_USE_BLACKLISTS
 #include <schannel.h>
 
+/* ALPN support (offered via SECBUFFER_APPLICATION_PROTOCOLS on the
+   initial InitializeSecurityContext call and read back with
+   SECPKG_ATTR_APPLICATION_PROTOCOL, as in curl's Schannel backend).
+   Older SDKs lack these definitions. */
+#ifndef SECBUFFER_APPLICATION_PROTOCOLS
+#define SECBUFFER_APPLICATION_PROTOCOLS 18
+#define SECPKG_ATTR_APPLICATION_PROTOCOL 35
+typedef enum {
+    SecApplicationProtocolNegotiationExt_None,
+    SecApplicationProtocolNegotiationExt_NPN,
+    SecApplicationProtocolNegotiationExt_ALPN
+} SEC_APPLICATION_PROTOCOL_NEGOTIATION_EXT;
+typedef enum {
+    SecApplicationProtocolNegotiationStatus_None,
+    SecApplicationProtocolNegotiationStatus_Success,
+    SecApplicationProtocolNegotiationStatus_SelectedClientOnly
+} SEC_APPLICATION_PROTOCOL_NEGOTIATION_STATUS;
+typedef struct {
+    SEC_APPLICATION_PROTOCOL_NEGOTIATION_STATUS ProtoNegoStatus;
+    SEC_APPLICATION_PROTOCOL_NEGOTIATION_EXT ProtoNegoExt;
+    unsigned char ProtocolIdSize;
+    unsigned char ProtocolId[0xff];
+} SecPkgContext_ApplicationProtocol;
+#endif
+
 #include "next_wifi.h"
 
 #include <ctype.h>
@@ -664,6 +689,46 @@ static bool next_wifi_tls_handshake(NextWifi *wifi, NextWifiConnection *connecti
     NextWifiTls *tls = connection->tls;
     const uint64_t deadline = GetTickCount64() + 10000;
     bool receive = false;
+    /* ALPN protocols configured with AT+CIPSSLCALPN for this link, in
+       Schannel's SECBUFFER_APPLICATION_PROTOCOLS wire format. */
+    unsigned alpn_id = 0;
+    unsigned alpn_count = 0;
+    uint8_t alpn_buffer[4 + 4 + 2 + 5 * (1 + 63)];
+    ULONG alpn_buffer_size = 0;
+    if (connection >= wifi->connections &&
+        connection < wifi->connections + NEXT_WIFI_MAX_CONNECTIONS)
+    {
+        alpn_id = (unsigned)(connection - wifi->connections);
+        alpn_count = wifi->ssl_alpn_count[alpn_id];
+    }
+    if (alpn_count > 0)
+    {
+        size_t cursor = 10;
+        for (unsigned j = 0; j < alpn_count; ++j)
+        {
+            const size_t length = strlen(wifi->ssl_alpn[alpn_id][j]);
+            if (length == 0 || length > 255 ||
+                cursor + 1 + length > sizeof(alpn_buffer))
+                continue;
+            alpn_buffer[cursor++] = (uint8_t)length;
+            memcpy(alpn_buffer + cursor, wifi->ssl_alpn[alpn_id][j], length);
+            cursor += length;
+        }
+        if (cursor > 10)
+        {
+            const uint32_t extension_length = (uint32_t)(cursor - 4);
+            const uint32_t alpn_type = SecApplicationProtocolNegotiationExt_ALPN;
+            const uint16_t list_length = (uint16_t)(cursor - 10);
+            memcpy(alpn_buffer, &extension_length, sizeof(extension_length));
+            memcpy(alpn_buffer + 4, &alpn_type, sizeof(alpn_type));
+            memcpy(alpn_buffer + 8, &list_length, sizeof(list_length));
+            alpn_buffer_size = (ULONG)cursor;
+        }
+        else
+        {
+            alpn_count = 0;
+        }
+    }
 
     while (!next_wifi_stopping(wifi) && GetTickCount64() < deadline)
     {
@@ -697,10 +762,14 @@ static bool next_wifi_tls_handshake(NextWifi *wifi, NextWifiConnection *connecti
         if (next_wifi_test_custom_trust())
             requested |= ISC_REQ_MANUAL_CRED_VALIDATION;
 #endif
+        SecBuffer alpn_secbuffer = {alpn_buffer_size, SECBUFFER_APPLICATION_PROTOCOLS, alpn_buffer};
+        SecBufferDesc alpn_input = {SECBUFFER_VERSION, 1, &alpn_secbuffer};
         const SECURITY_STATUS status = InitializeSecurityContextA(
             &tls->credentials, initial ? NULL : &tls->context, (char *)host,
             requested,
-            0, SECURITY_NATIVE_DREP, initial ? NULL : &input, 0, &tls->context,
+            0, SECURITY_NATIVE_DREP,
+            initial ? (alpn_buffer_size != 0 ? &alpn_input : NULL) : &input,
+            0, &tls->context,
             &output, &attributes, NULL);
         bool sent = true;
         if (outgoing.pvBuffer != NULL)
@@ -721,6 +790,33 @@ static bool next_wifi_tls_handshake(NextWifi *wifi, NextWifiConnection *connecti
                                       incoming[1].cbBuffer : 0);
         if (status == SEC_E_OK)
         {
+            if (alpn_count > 0)
+            {
+                /* A server that negotiated a protocol outside the
+                   configured list fails the connection (Qt behaviour);
+                   a server that sent no ALPN extension is accepted. */
+                SecPkgContext_ApplicationProtocol negotiated;
+                memset(&negotiated, 0, sizeof(negotiated));
+                if (QueryContextAttributesA(&tls->context, SECPKG_ATTR_APPLICATION_PROTOCOL,
+                                            &negotiated) == SEC_E_OK &&
+                    negotiated.ProtoNegoStatus == SecApplicationProtocolNegotiationStatus_Success &&
+                    negotiated.ProtoNegoExt == SecApplicationProtocolNegotiationExt_ALPN)
+                {
+                    bool match = false;
+                    for (unsigned j = 0; j < alpn_count; ++j)
+                    {
+                        const size_t length = strlen(wifi->ssl_alpn[alpn_id][j]);
+                        if (length == negotiated.ProtocolIdSize &&
+                            memcmp(wifi->ssl_alpn[alpn_id][j], negotiated.ProtocolId, length) == 0)
+                        {
+                            match = true;
+                            break;
+                        }
+                    }
+                    if (!match)
+                        return false;
+                }
+            }
 #ifdef NEXT_WIFI_TLS_TEST
             if (next_wifi_test_custom_trust() && !next_wifi_test_verify_peer(&tls->context, host))
                 return false;

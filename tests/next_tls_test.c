@@ -120,6 +120,14 @@ int main(int argc, char **argv)
                                "AT+CIPSSLSNI=\"localhost\"\r\n");
     if (!wait_for_text(wifi, "OK\r\n"))
         goto done;
+    if (trusted)
+    {
+        /* Offer ALPN protocols: the loopback server selects none, which
+           must still complete the handshake (offer must not break it). */
+        write_text(wifi, "AT+CIPSSLCALPN=2,\"h2\",\"http/1.1\"\r\n");
+        if (!wait_for_text(wifi, "OK\r\n"))
+            goto done;
+    }
     snprintf(command, sizeof(command), "AT+CIPSTART=\"SSL\",\"127.0.0.1\",%s\r\n", argv[2]);
     write_text(wifi, command);
     if (stalled)

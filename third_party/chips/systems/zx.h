@@ -828,6 +828,16 @@ static void _zx_amx_control(zx_t* sys, bool x_axis, uint8_t data) {
     }
 }
 
+/* AY I/O port pin strapping on the Sinclair 128K-family boards: port A
+   bit 6 (RS232 DTR) is held low so serial output is always allowed, all
+   other inputs idle high (Fuse ay.c port_input 0xBF). The 48K has no
+   such socket (pull-ups only), and the Next FPGA ties its AY port
+   inputs high, so this callback is classic-128-only. */
+static uint8_t _zx_ay_io_in(int port_id, void* user_data) {
+    (void)user_data;
+    return port_id == AY38910_PORT_A ? 0xBF : 0xFF;
+}
+
 void zx_init(zx_t* sys, const zx_desc_t* desc) {
     CHIPS_ASSERT(sys && desc);
     if (desc->debug.callback.func) { CHIPS_ASSERT(desc->debug.stopped); }
@@ -1017,7 +1027,8 @@ void zx_init(zx_t* sys, const zx_desc_t* desc) {
         .tick_hz = (sys->type == ZX_TYPE_48K && sys->fuller_audio_enabled)
             ? 1638190 : (int)sys->freq_hz / 2,
         .sound_hz = audio_hz,
-        .magnitude = _ZX_DEFAULT(desc->audio.ay_volume, 0.5f)
+        .magnitude = _ZX_DEFAULT(desc->audio.ay_volume, 0.5f),
+        .in_cb = (sys->type != ZX_TYPE_48K && !sys->pentagon) ? _zx_ay_io_in : NULL
     });
     _zx_init_memory_map(sys);
     _zx_interface1_reset(sys);
