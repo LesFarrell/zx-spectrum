@@ -133,6 +133,10 @@ static HMENU app_create_debugger_menu(void) {
     AppendMenuA(run_menu, MF_STRING, APP_CTRL_DEBUG_STEP_OVER, "Step &Over\tF10");
     AppendMenuA(run_menu, MF_STRING, APP_CTRL_DEBUG_STEP_OUT, "Step O&ut\tShift+F11");
     AppendMenuA(run_menu, MF_STRING, APP_CTRL_DEBUG_RUN_CURSOR, "Run to &Cursor\tCtrl+F10");
+    AppendMenuA(run_menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuA(run_menu, MF_STRING, APP_CTRL_DEBUG_OPT_STEP_OVER_LOOPS, "Step Over &Loops (DJNZ/Block)");
+    AppendMenuA(run_menu, MF_STRING, APP_CTRL_DEBUG_OPT_STEP_OUT_RETURN, "Step Out to Return &Address");
+    AppendMenuA(run_menu, MF_STRING, APP_CTRL_DEBUG_OPT_INVALID_CONDITION, "&Break on Invalid Condition");
     AppendMenuA(menu_bar, MF_POPUP, (UINT_PTR)run_menu, "&Run");
     AppendMenuA(help_menu, MF_STRING, APP_MENU_DEBUG_HELP_SHOW, "Debugger &Help\tF1");
     AppendMenuA(menu_bar, MF_POPUP, (UINT_PTR)help_menu, "&Help");
@@ -934,6 +938,12 @@ static void app_debug_update_controls(AppState *app) {
         }
         EnableMenuItem(menu, APP_CTRL_DEBUG_RUN_CURSOR,
             MF_BYCOMMAND | (ready && app->debug.debugger_line_count != 0 ? MF_ENABLED : MF_GRAYED));
+        CheckMenuItem(menu, APP_CTRL_DEBUG_OPT_STEP_OVER_LOOPS,
+            MF_BYCOMMAND | (app->debug.step_over_loops ? MF_CHECKED : MF_UNCHECKED));
+        CheckMenuItem(menu, APP_CTRL_DEBUG_OPT_STEP_OUT_RETURN,
+            MF_BYCOMMAND | (app->debug.step_out_to_return ? MF_CHECKED : MF_UNCHECKED));
+        CheckMenuItem(menu, APP_CTRL_DEBUG_OPT_INVALID_CONDITION,
+            MF_BYCOMMAND | (app->debug.break_on_invalid_condition ? MF_CHECKED : MF_UNCHECKED));
     }
     if (app->debug.debugger_points_list != NULL) {
         has_selected_point = SendMessageA(app->debug.debugger_points_list, LB_GETCURSEL, 0, 0) != LB_ERR;
@@ -1394,8 +1404,15 @@ static bool app_debug_point_triggers(
     }
     if (point->condition[0] != '\0') {
         long result = 0;
-        /* A condition that no longer parses breaks so the user can fix it. */
-        if (app_debug_evaluate(app, point->condition, pc, address, value, &result, NULL, 0) && result == 0) {
+        const bool parsed = app_debug_evaluate(app, point->condition, pc, address, value, &result, NULL, 0);
+        if (!parsed) {
+            /* By default an unparseable condition breaks so the user can
+               fix it; the Run-menu option turns that off. */
+            if (!app->debug.break_on_invalid_condition) {
+                return false;
+            }
+        }
+        else if (result == 0) {
             return false;
         }
     }
@@ -1616,7 +1633,11 @@ static bool app_debug_is_step_over_candidate(const AppState *app, uint16_t addre
     }
     if (op == 0xED) {
         /* Block repeats (LDIR, OTIR, LDIRX...) loop on themselves; stepping
-           over them runs the whole block. */
+           over them runs the whole block unless the user turned loop
+           step-over off (CALL/RST-only, like other debuggers). */
+        if (!app->debug.step_over_loops) {
+            return false;
+        }
         const uint8_t ed = app_debug_mem_rd(app, (uint16_t)(address + 1));
         return (ed >= 0xB0 && ed <= 0xBB && (ed & 0x04) == 0) ||
                (app_debug_is_next(app) && (ed == 0xB4 || ed == 0xB7 || ed == 0xBC));
@@ -1634,8 +1655,8 @@ static bool app_debug_is_step_over_candidate(const AppState *app, uint16_t addre
         case 0xFC:
             return true;
         case 0x10:
-            /* DJNZ loops back on itself. */
-            return true;
+            /* DJNZ loops back on itself (whole loop when enabled). */
+            return app->debug.step_over_loops;
         case 0xCF:
         case 0xEF:
             /* RST 08h (error) and RST 28h (calculator) consume inline bytes
@@ -1816,6 +1837,7 @@ static void app_debug_stop_with(AppState *app, const char *format, ...) {
     app->debug.point_hit = true;
     app->debug.debugger_run_to_active = false;
     app->debug.step_out_active = false;
+    app->debug.step_out_return_valid = false;
     app->debug.stop_requested = true;
 }
 
@@ -1899,9 +1921,13 @@ static void app_debug_callback(void *user_data, uint64_t pins) {
             app->debug.stop_requested = true;
         }
         if (app->debug.step_out_active) {
-            /* The routine has returned once SP rises above its entry value. */
+            /* The routine has returned once execution reaches the return
+               address captured at the stack top, or SP rises above its
+               entry value. */
             const uint16_t popped = (uint16_t)(cpu->sp - app->debug.step_out_sp);
-            if (popped >= 1 && popped < 0x8000) {
+            if ((app->debug.step_out_return_valid &&
+                 next_pc == app->debug.step_out_return_address) ||
+                (popped >= 1 && popped < 0x8000)) {
                 app_debug_stop_with(app, "Stepped out to %04X", next_pc);
                 return;
             }
@@ -2014,6 +2040,12 @@ static void app_debug_step_out(AppState *app) {
     app_debug_resume(app);
     app->debug.step_out_active = true;
     app->debug.step_out_sp = app_debug_cpu(app)->sp;
+    /* Capture the return address at the top of the stack (the usual
+       step-out breakpoint other debuggers set); the SP-rise check below
+       still covers exits that do not return through it. */
+    app->debug.step_out_return_address =
+        app_debug_mem_rd16(app, app->debug.step_out_sp);
+    app->debug.step_out_return_valid = app->debug.step_out_to_return;
     app->debug.debugger_run_to_active = false;
     app_debug_refresh_window(app);
 }
@@ -3062,6 +3094,21 @@ static INT_PTR CALLBACK app_debugger_dlgproc(HWND hwnd, UINT msg, WPARAM wparam,
                         return TRUE;
                     }
                     app_debug_step_over_instruction(app);
+                    return TRUE;
+                case APP_CTRL_DEBUG_OPT_STEP_OVER_LOOPS:
+                    app->debug.step_over_loops = !app->debug.step_over_loops;
+                    app_save_toggle("debug_step_over_loops", app->debug.step_over_loops);
+                    app_debug_update_controls(app);
+                    return TRUE;
+                case APP_CTRL_DEBUG_OPT_STEP_OUT_RETURN:
+                    app->debug.step_out_to_return = !app->debug.step_out_to_return;
+                    app_save_toggle("debug_step_out_return", app->debug.step_out_to_return);
+                    app_debug_update_controls(app);
+                    return TRUE;
+                case APP_CTRL_DEBUG_OPT_INVALID_CONDITION:
+                    app->debug.break_on_invalid_condition = !app->debug.break_on_invalid_condition;
+                    app_save_toggle("debug_break_invalid_condition", app->debug.break_on_invalid_condition);
+                    app_debug_update_controls(app);
                     return TRUE;
                 case APP_CTRL_DEBUG_REFRESH:
                     if (!app_debug_ready(app)) {

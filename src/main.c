@@ -183,6 +183,9 @@ enum
     APP_CTRL_DEBUG_PREV_BP = 2043,
     APP_CTRL_DEBUG_NEXT_BP = 2044,
     APP_CTRL_DEBUG_RUN_CURSOR = 2045,
+    APP_CTRL_DEBUG_OPT_STEP_OVER_LOOPS = 2046,
+    APP_CTRL_DEBUG_OPT_STEP_OUT_RETURN = 2047,
+    APP_CTRL_DEBUG_OPT_INVALID_CONDITION = 2048,
     APP_CTRL_DEBUG_FLAGS = 2050,
     APP_CTRL_DEBUG_FLAG_FIRST = 2051,
     APP_CTRL_ASM_SOURCE = 2102,
@@ -483,6 +486,11 @@ typedef struct DebugState
     uint16_t debugger_run_to_address;
     uint16_t debugger_skip_breakpoint_address;
     uint16_t step_out_sp;
+    uint16_t step_out_return_address;
+    bool step_out_return_valid;
+    bool step_over_loops;
+    bool step_out_to_return;
+    bool break_on_invalid_condition;
     uint16_t instruction_pc;
     AppDebugPoint *points;
     size_t point_count;
@@ -9439,6 +9447,12 @@ int main(int argc, char **argv)
     app.main_hwnd = hwnd;
     app.main_menu = menu;
     app_load_saved_toggle("next_autosave", &app.next_autosave);
+    app.debug.step_over_loops = true;
+    app.debug.step_out_to_return = true;
+    app.debug.break_on_invalid_condition = true;
+    app_load_saved_toggle("debug_step_over_loops", &app.debug.step_over_loops);
+    app_load_saved_toggle("debug_step_out_return", &app.debug.step_out_to_return);
+    app_load_saved_toggle("debug_break_invalid_condition", &app.debug.break_on_invalid_condition);
     (void)app_rewind_init(&app);
     app_rewind_capture(&app);
     app_update_title(hwnd, &app.spec);

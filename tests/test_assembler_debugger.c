@@ -309,6 +309,70 @@ static void test_debugger_disassembly(void)
     }
 }
 
+static void test_debugger_options(void)
+{
+    char error[256] = {0};
+    memset(&test_app, 0, sizeof(test_app));
+    spectrum_init(&test_app.spec, SPECTRUM_MODEL_48K);
+    if (!spectrum_load_roms(&test_app.spec, "redist/roms/48.rom", NULL, error, sizeof(error)))
+    {
+        fprintf(stderr, "debugger options setup failed: %s\n", error);
+        CHECK(false);
+        return;
+    }
+    test_app.spec.machine.cpu.a = 0x42;
+    /* DJNZ at 8000h, LDIR at 8002h, CALL at 8004h. */
+    mem_wr(&test_app.spec.machine.mem, 0x8000, 0x10);
+    mem_wr(&test_app.spec.machine.mem, 0x8001, 0xFE);
+    mem_wr(&test_app.spec.machine.mem, 0x8002, 0xED);
+    mem_wr(&test_app.spec.machine.mem, 0x8003, 0xB0);
+    mem_wr(&test_app.spec.machine.mem, 0x8004, 0xCD);
+    mem_wr(&test_app.spec.machine.mem, 0x8005, 0x00);
+    mem_wr(&test_app.spec.machine.mem, 0x8006, 0x80);
+
+    test_app.debug.step_over_loops = true;
+    CHECK(app_debug_is_step_over_candidate(&test_app, 0x8000));
+    CHECK(app_debug_is_step_over_candidate(&test_app, 0x8002));
+    CHECK(app_debug_is_step_over_candidate(&test_app, 0x8004));
+    test_app.debug.step_over_loops = false;
+    CHECK(!app_debug_is_step_over_candidate(&test_app, 0x8000));
+    CHECK(!app_debug_is_step_over_candidate(&test_app, 0x8002));
+    CHECK(app_debug_is_step_over_candidate(&test_app, 0x8004));
+
+    /* Invalid breakpoint conditions break by default, or not at all
+       when the option is off (and then do not count as hits). */
+    {
+        AppDebugPoint point;
+        memset(&point, 0, sizeof(point));
+        point.kind = APP_DEBUG_POINT_EXEC;
+        point.start = point.end = 0x8000;
+        point.enabled = true;
+        point.value = -1;
+        point.hit_target = 1;
+        strcpy(point.condition, "1/0");
+        test_app.debug.break_on_invalid_condition = true;
+        CHECK(app_debug_point_triggers(&test_app, &point, 0x8000, 0x8000, 0));
+        CHECK(point.hits == 1);
+        point.hits = 0;
+        test_app.debug.break_on_invalid_condition = false;
+        CHECK(!app_debug_point_triggers(&test_app, &point, 0x8000, 0x8000, 0));
+        CHECK(point.hits == 0);
+    }
+
+    /* Step-out captures the return address at the stack top. */
+    test_app.spec.machine.cpu.sp = 0x9000;
+    mem_wr(&test_app.spec.machine.mem, 0x9000, 0x00);
+    mem_wr(&test_app.spec.machine.mem, 0x9001, 0x85);
+    test_app.debug.step_out_to_return = true;
+    app_debug_step_out(&test_app);
+    CHECK(test_app.debug.step_out_active);
+    CHECK(test_app.debug.step_out_return_valid);
+    CHECK(test_app.debug.step_out_return_address == 0x8500);
+    test_app.debug.step_out_to_return = false;
+    app_debug_step_out(&test_app);
+    CHECK(!test_app.debug.step_out_return_valid);
+}
+
 int main(void)
 {
     test_assembler();
@@ -316,6 +380,7 @@ int main(void)
     test_debugger_expressions();
     test_debugger_points();
     test_debugger_disassembly();
+    test_debugger_options();
     if (failures == 0)
         puts("Assembler and debugger checks passed.");
     return failures != 0;
