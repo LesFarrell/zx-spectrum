@@ -163,7 +163,11 @@ static bool next_ay_held(const NextMachine *machine)
 static void next_reset_ay(NextMachine *machine)
 {
     for (unsigned chip = 0; chip < 3; ++chip)
+    {
         ay38910_reset(&machine->ay[chip]);
+        /* FPGA core reset loads the enable register with all-ones. */
+        ay38910_set_register(&machine->ay[chip], AY38910_REG_ENABLE, 0xFF);
+    }
     machine->audio_ay_dirty = true;
     machine->selected_ay = 0;
     memset(machine->ay_pan, 3, sizeof(machine->ay_pan));
@@ -188,8 +192,9 @@ static const float next_ym_volumes[32] = {
     0.333730067903f, 0.400427252613f, 0.467383840696f, 0.53443198291f,
     0.635172045472f, 0.75800717174f, 0.879926756695f, 1.0f};
 
-/* Output gains per stereo side. Three AYs at full volume reach about 0.9;
-   the soft limiter keeps rare peaks with the beeper and DACs from clipping. */
+/* Output gains per stereo side. Three AYs at full volume can exceed
+   full scale; the soft limiter keeps rare peaks with the beeper and
+   DACs from clipping. */
 #define NEXT_DAC_GAIN (1.0f / 512.0f)
 
 static void next_init_audio(
@@ -252,19 +257,22 @@ static void next_ay_accumulate(NextMachine *machine, unsigned chip, bool ym)
         level[i] = audible ? (ym ? next_ym_volumes[envelope ? (step & 0x1F) : step * 2 + 1]
                                   : next_ay_volumes[step & 0x0F]) : 0.0f;
     }
+    /* Centre channel sums full into both sides and mono is the full
+       sum (turbosound.vhd stereo/mono mix); the soft limiter in the
+       output path absorbs the extra headroom against DACs/beeper. */
     if ((machine->nextregs[0x09] & (0x20 << chip)) != 0)
     {
-        left = right = (level[0] + level[1] + level[2]) * 0.5f;
+        left = right = level[0] + level[1] + level[2];
     }
     else if ((machine->nextregs[0x08] & 0x20) != 0)
     {
-        left = level[0] + level[2] * 0.5f;
-        right = level[1] + level[2] * 0.5f;
+        left = level[0] + level[2];
+        right = level[1] + level[2];
     }
     else
     {
-        left = level[0] + level[1] * 0.5f;
-        right = level[2] + level[1] * 0.5f;
+        left = level[0] + level[1];
+        right = level[2] + level[1];
     }
     if ((machine->ay_pan[chip] & 0x02) != 0)
         machine->audio_ay_level_left += left * ay->mag;
@@ -328,8 +336,11 @@ static void next_audio_tick(NextMachine *machine)
             for (unsigned chip = 0; chip < 3; ++chip)
             {
                 ay38910_tick(&machine->ay[chip]);
-                /* Tone, noise and envelope only step every 8 AY ticks. */
-                changed |= (machine->ay[chip].tick & 7) == 0;
+                /* Tone/noise step every 8 AY ticks; the envelope counter
+                   is zeroed exactly on an envelope step, which can land
+                   on any tick after a shape restart. */
+                changed |= (machine->ay[chip].tick & 7) == 0 ||
+                           machine->ay[chip].env.counter == 0;
             }
             if (changed)
             {
@@ -349,9 +360,11 @@ static void next_audio_tick(NextMachine *machine)
         float left = 0.0f;
         float right = 0.0f;
         /* NR$06 bit 6 diverts the beeper exclusively to the internal
-           speaker, so it never appears in the main mix (with the
-           speaker disabled by NR$08 bit 4 it is silent everywhere). */
-        const bool beeper_muted = (machine->nextregs[0x06] & 0x40) != 0;
+           speaker, but only while that speaker is enabled (NR$08 bit 4):
+           beep_spkr_excl = internal_speaker_beep AND speaker_en. With
+           the speaker disabled the beeper stays in the main mix. */
+        const bool beeper_muted = (machine->nextregs[0x06] & 0x40) != 0 &&
+                                  (machine->nextregs[0x08] & 0x10) != 0;
 
         if (!beeper_muted)
         {
@@ -707,6 +720,19 @@ static void next_soft_reset(NextMachine *machine)
     machine->initial_pc = 0;
     machine->initial_sp = 0;
     machine->contention_wait = 0;
+    /* Core reset also resets the audio blocks: AY registers/select/pans
+       and the beeper latch (port FE bits 4/3) all clear in the FPGA. */
+    next_reset_ay(machine);
+    beeper_reset(&machine->beeper);
+    if (machine->mic_level && machine->tape_output != NULL)
+        machine->tape_output(machine->tape_user_data, false, machine->tape_ticks);
+    machine->mic_level = false;
+    machine->audio_ay_left = 0.0f;
+    machine->audio_ay_right = 0.0f;
+    machine->audio_ay_count = 0;
+    machine->audio_ay_level_left = 0.0f;
+    machine->audio_ay_level_right = 0.0f;
+    machine->audio_sample_pos = 0;
     next_reset_gpio(machine);
     machine->nextregs[0xC6] = machine->nextregs[0xCA] = 0;
     memset(machine->dac, 0x80, sizeof(machine->dac));
@@ -2013,7 +2039,31 @@ static void next_write_nextreg(NextMachine *machine, uint8_t reg, uint8_t value)
         }
         if ((value & 0x02) != 0)
         {
+            /* Guest hard reset asserts the same core reset list as the
+               other reset paths: only $06 hotkey bits 7/5, $08 bit 6 and
+               $09 sprite-tie are forced; the audio bits of $06/$08/$09
+               and $11 survive (zxnext.vhd reset process). */
+            const uint8_t saved_06 = machine->nextregs[0x06];
+            const uint8_t saved_08 = machine->nextregs[0x08];
+            const uint8_t saved_09 = machine->nextregs[0x09];
+            const uint8_t saved_11 = machine->nextregs[0x11];
             next_machine_reset(machine);
+            machine->nextregs[0x06] = (uint8_t)((saved_06 & (uint8_t)~0xA0) | 0xA0);
+            machine->nextregs[0x08] = (uint8_t)(saved_08 & (uint8_t)~0x40);
+            machine->nextregs[0x09] = (uint8_t)(saved_09 & (uint8_t)~0x10);
+            machine->nextregs[0x11] = saved_11;
+            machine->beeper.period = (int)next_machine_base_clock_hz(machine);
+            for (unsigned chip = 0; chip < 3; ++chip)
+                machine->ay[chip].sample_period = machine->beeper.period / 2;
+            {
+                const ay38910_type_t type = (saved_06 & 0x01) != 0
+                    ? AY38910_TYPE_8912 : AY38910_TYPE_YM2149;
+                if (machine->ay[0].type != type)
+                {
+                    for (unsigned chip = 0; chip < 3; ++chip)
+                        ay38910_set_type(&machine->ay[chip], type);
+                }
+            }
         }
         else if ((value & 0x01) != 0)
         {
@@ -2100,11 +2150,16 @@ static void next_write_nextreg(NextMachine *machine, uint8_t reg, uint8_t value)
         else
         {
             /* Keep the shared AY cores' envelope behaviour in step with
-               the selected flavour (bit 0: 0 = YM2149, 1 = AY). */
+               the selected flavour (bit 0: 0 = YM2149, 1 = AY). The FPGA
+               muxes tables combinationally, so only a real flavour
+               change may restart the envelopes. */
             const ay38910_type_t type = (value & 0x01) != 0
                 ? AY38910_TYPE_8912 : AY38910_TYPE_YM2149;
-            for (unsigned chip = 0; chip < 3; ++chip)
-                ay38910_set_type(&machine->ay[chip], type);
+            if (machine->ay[0].type != type)
+            {
+                for (unsigned chip = 0; chip < 3; ++chip)
+                    ay38910_set_type(&machine->ay[chip], type);
+            }
         }
     }
     else if (reg == 0x08)
@@ -2698,7 +2753,18 @@ uint8_t next_machine_read_port(NextMachine *machine, uint16_t port)
         if (!next_port_enabled(machine, 16))
             return 0xFF;
         const ay38910_t *ay = &machine->ay[machine->selected_ay];
-        return ay->addr < AY38910_NUM_REGISTERS ? ay->reg[ay->addr] : 0xFF;
+        if (ay->addr >= AY38910_NUM_REGISTERS)
+            return 0xFF;
+        /* AY modes mask unused register bits to zero on readback; the
+           YM2149 returns the full stored byte (ym2149.vhd p_rdata). */
+        if (ay->type != AY38910_TYPE_YM2149)
+        {
+            static const uint8_t ay_read_mask[AY38910_NUM_REGISTERS] = {
+                0xFF, 0x0F, 0xFF, 0x0F, 0xFF, 0x0F, 0x1F, 0xFF,
+                0x1F, 0x1F, 0x1F, 0xFF, 0xFF, 0x0F, 0xFF, 0xFF};
+            return (uint8_t)(ay->reg[ay->addr] & ay_read_mask[ay->addr]);
+        }
+        return ay->reg[ay->addr];
     }
     if ((uint8_t)port == 0xE3)
         return next_port_enabled(machine, 8) ? machine->divmmc_control : 0xFF;

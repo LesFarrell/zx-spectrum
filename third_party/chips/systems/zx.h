@@ -71,7 +71,7 @@ extern "C" {
 #endif
 
 // bump this whenever the zx_t struct layout changes
-#define ZX_SNAPSHOT_VERSION (0x0013)
+#define ZX_SNAPSHOT_VERSION (0x0014)
 
 #define ZX_MAX_AUDIO_SAMPLES (1024)      // max number of audio samples in internal sample buffer
 #define ZX_DEFAULT_AUDIO_SAMPLES (128)   // default number of samples in internal sample buffer
@@ -319,6 +319,8 @@ typedef struct {
     uint32_t speech_step_accum;
     float speech_level_sum;
     uint32_t speech_level_count;
+    float beeper_dc;        /* long-window DC follower for the beeper mix */
+    uint32_t ay_clock_accum; /* fractional AY clock accumulator (Fuller) */
     uint32_t tick_count;
     uint8_t asic_bus_latch;
     uint32_t frame_tstate;
@@ -1006,7 +1008,10 @@ void zx_init(zx_t* sys, const zx_desc_t* desc) {
     });
     ay38910_init(&sys->ay, &(ay38910_desc_t){
         .type = AY38910_TYPE_8912,
-        .tick_hz = (int)sys->freq_hz / 2,
+        /* Built-in AYs run at half the CPU clock; the Fuller Box AY on a
+           48K has its own measured 1.63819 MHz oscillator. */
+        .tick_hz = (sys->type == ZX_TYPE_48K && sys->fuller_audio_enabled)
+            ? 1638190 : (int)sys->freq_hz / 2,
         .sound_hz = audio_hz,
         .magnitude = _ZX_DEFAULT(desc->audio.ay_volume, 0.5f)
     });
@@ -1041,6 +1046,8 @@ void zx_reset(zx_t* sys) {
     sys->speech_step_accum = 0;
     sys->speech_level_sum = 0.0f;
     sys->speech_level_count = 0;
+    sys->beeper_dc = 0.0f;
+    sys->ay_clock_accum = 0;
     sys->multiface_paged = false;
     sys->multiface_software_lockout = false;
     sys->multiface_nmi_ticks = 0;
@@ -1316,27 +1323,16 @@ static void _zx_uspeech_page(zx_t* sys) {
         return;
     }
     sys->uspeech_paged = true;
+    /* The 2 KB ROM is mirrored at 0800h-0FFFh (only A11 decodes). */
     mem_map_rom(&sys->mem, 0, 0x0000, 0x0800, sys->uspeech_rom);
+    mem_map_rom(&sys->mem, 0, 0x0800, 0x0800, sys->uspeech_rom);
 }
 
 static void _zx_uspeech_unpage(zx_t* sys) {
     sys->uspeech_paged = false;
-    if (sys->type == ZX_TYPE_PLUS2A || sys->type == ZX_TYPE_PLUS3) {
-        _zx_update_memory_map_plus3(sys);
-    }
-    else if (sys->type == ZX_TYPE_128) {
-        mem_map_rom(&sys->mem, 0, 0x0000, 0x4000,
-                    sys->rom[(sys->last_mem_config >> 4) & 1]);
-    }
-    else {
-        mem_map_rom(&sys->mem, 0, 0x0000, 0x4000, sys->rom[0]);
-    }
-    if (sys->multiface_paged) {
-        _zx_multiface_page(sys);
-    }
-    if (sys->interface1_paged) {
-        _zx_interface1_page(sys);
-    }
+    /* Rebuild through the common mapper so every other paged overlay
+       (PlusD/Disciple/Beta/Didaktik/Multiface/IF1) is reapplied. */
+    _zx_init_memory_map(sys);
 }
 
 static void _zx_uspeech_toggle(zx_t* sys) {
@@ -2809,6 +2805,12 @@ static _ZX_FORCE_INLINE uint64_t _zx_tick(zx_t* sys, uint64_t pins) {
                 Z80_SET_DATA(pins, sp0256_busy(&sys->speech) ? 1 : 0);
                 handled = true;
             }
+            else if (sys->uspeech_paged && addr >= 0x1000 && addr < 0x4000) {
+                /* While paged the Spectrum ROM is fully disabled;
+                   2000h/3000h reads float high (MAME mreq_r). */
+                Z80_SET_DATA(pins, 0xFF);
+                handled = true;
+            }
             if (!handled && sys->opus_enabled && sys->opus_paged && addr >= 0x2800 && addr < 0x3800 &&
                 sys->opus_memory_read != NULL) {
                 const uint8_t value = sys->opus_memory_read(sys->opus_user_data, addr, &handled);
@@ -3152,23 +3154,21 @@ static _ZX_FORCE_INLINE uint64_t _zx_tick(zx_t* sys, uint64_t pins) {
             }
         }
         else if (sys->type == ZX_TYPE_48K && sys->fuller_audio_enabled &&
-                 (uint8_t)io_addr == 0x3F && (pins & Z80_WR)) {
+                 (uint8_t)io_addr == 0x3F) {
             /* The Fuller Box supplies the AY chip absent from a stock 48K:
-               3Fh selects a register and 5Fh transfers register data. */
-            ay38910_set_addr_latch(&sys->ay, (uint8_t)(Z80_GET_DATA(pins) & 0x0F));
+               3Fh is the register port (write selects, read reads back)
+               and 5Fh is the write-only data port (Fuse/ProblemKaputt). */
+            if (pins & Z80_WR) {
+                ay38910_set_addr_latch(&sys->ay, (uint8_t)(Z80_GET_DATA(pins) & 0x0F));
+            }
+            else if (pins & Z80_RD) {
+                pins = ay38910_iorq(&sys->ay, pins | AY38910_BC1) & Z80_PIN_MASK;
+            }
         }
         else if (sys->type == ZX_TYPE_48K && sys->fuller_audio_enabled &&
-                 (uint8_t)io_addr == 0x5F) {
-            if (pins & Z80_RD) {
-                Z80_SET_DATA(pins,
-                    sys->ay.addr < AY38910_NUM_REGISTERS
-                        ? sys->ay.reg[sys->ay.addr]
-                        : 0xFF);
-            }
-            else if (pins & Z80_WR) {
-                ay38910_set_register(
-                    &sys->ay, sys->ay.addr, Z80_GET_DATA(pins));
-            }
+                 (uint8_t)io_addr == 0x5F && (pins & Z80_WR)) {
+            ay38910_set_register(
+                &sys->ay, sys->ay.addr, Z80_GET_DATA(pins));
         }
         else if (sys->specdrum_enabled && (uint8_t)io_addr == 0xDF &&
                  (pins & Z80_WR)) {
@@ -3182,11 +3182,19 @@ static _ZX_FORCE_INLINE uint64_t _zx_tick(zx_t* sys, uint64_t pins) {
         }
         else if (((pins & (Z80_A15|Z80_A1)) == Z80_A15) && (sys->type != ZX_TYPE_48K)) {
             // AY-3-8912 access (1*............0.)
-            if (pins & Z80_A14) { pins |= AY38910_BC1; }
-            if (pins & Z80_WR) { pins |= AY38910_BDIR; }
-            pins = ay38910_iorq(&sys->ay, pins) & Z80_PIN_MASK;
-            /* A discrete AY-3-8912 latches only DA0-DA3. */
-            sys->ay.addr &= 0x0F;
+            if (!(pins & Z80_WR) && !(pins & Z80_A14) && sys->type == ZX_TYPE_128) {
+                /* BFFDh read on 128/+2 (and Pentagon): the AY is inactive
+                   on this cycle and the floating bus is returned. The
+                   gate-array +2A/+3 return the register instead. */
+                Z80_SET_DATA(pins, _zx_floating_bus_value(sys));
+            }
+            else {
+                if (pins & Z80_A14) { pins |= AY38910_BC1; }
+                if (pins & Z80_WR) { pins |= AY38910_BDIR; }
+                pins = ay38910_iorq(&sys->ay, pins) & Z80_PIN_MASK;
+                /* A discrete AY-3-8912 latches only DA0-DA3. */
+                sys->ay.addr &= 0x0F;
+            }
         }
         else if (sys->joystick_type == ZX_JOYSTICKTYPE_FULLER &&
                  (pins & Z80_RD) && (uint8_t)io_addr == 0x7F) {
@@ -3207,9 +3215,19 @@ static _ZX_FORCE_INLINE uint64_t _zx_tick(zx_t* sys, uint64_t pins) {
     // tick the AY at half frequency, use the buffered chip select
     // pin mask so that the AY doesn't miss any IO requests. A stock 48K has
     // no AY: unless the Fuller Box supplies one it stays silent and idle.
-    if ((++sys->tick_count & 1) &&
-        (sys->type != ZX_TYPE_48K || sys->fuller_audio_enabled)) {
-        ay38910_tick(&sys->ay);
+    // The Fuller AY runs from its own 1.63819 MHz oscillator instead.
+    ++sys->tick_count;
+    if (sys->type != ZX_TYPE_48K) {
+        if ((sys->tick_count & 1) != 0) {
+            ay38910_tick(&sys->ay);
+        }
+    }
+    else if (sys->fuller_audio_enabled) {
+        sys->ay_clock_accum += 1638190u;
+        if (sys->ay_clock_accum >= sys->freq_hz) {
+            sys->ay_clock_accum -= (uint32_t)sys->freq_hz;
+            ay38910_tick(&sys->ay);
+        }
     }
 
     /* The SP0256 runs from its own crystal: step it at 10 kHz of CPU
@@ -3227,7 +3245,15 @@ static _ZX_FORCE_INLINE uint64_t _zx_tick(zx_t* sys, uint64_t pins) {
     // tick the beeper
     if (beeper_tick(&sys->beeper)) {
         // new sample ready (if this is not a ZX128, sys->ay.sample will be 0)
-        float sample = sys->beeper.sample;
+        /* The beeper sample is the unipolar 128-tick average; remove its
+           long-window DC (the real speaker is AC-coupled) with a ~20 Hz
+           one-pole follower so tones stay centred without collapsing. */
+        float sample;
+        {
+            const float k = 1.0f - expf(-125.6637f / (float)sys->beeper.sample_step);
+            sys->beeper_dc += (sys->beeper.sample - sys->beeper_dc) * k;
+            sample = sys->beeper.sample - sys->beeper_dc;
+        }
         if (sys->type != ZX_TYPE_48K || sys->fuller_audio_enabled) {
             sample += sys->ay.sample;
         }
@@ -3438,6 +3464,16 @@ void zx_amx_mouse_move(zx_t* sys, int delta_x, int delta_y) {
 
 void zx_set_expansion_audio(zx_t* sys, bool fuller_audio, bool specdrum, bool covox) {
     CHIPS_ASSERT(sys && sys->valid);
+    if (sys->type == ZX_TYPE_48K && fuller_audio != sys->fuller_audio_enabled) {
+        /* Fuller AY clock differs from the built-in half-CPU rate. */
+        const int new_period = fuller_audio ? 1638190 : (int)sys->freq_hz / 2;
+        if (sys->ay.sample_period != new_period) {
+            sys->ay.sample_counter = (int)((int64_t)sys->ay.sample_counter *
+                                           new_period / sys->ay.sample_period);
+            sys->ay.sample_period = new_period;
+            sys->ay_clock_accum = 0;
+        }
+    }
     sys->fuller_audio_enabled = fuller_audio;
     sys->specdrum_enabled = specdrum;
     sys->covox_enabled = covox;

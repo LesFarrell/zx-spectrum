@@ -422,7 +422,7 @@ static void _ay38910_update_values(ay38910_t* ay) {
            count-down, the lowest period value is 000000000001 (divide by 1)
            and the highest period value is 111111111111 (divide by 4095)
         */
-        chn->period = (ay->reg[2*i+1]<<8)|(ay->reg[2*i]);
+        chn->period = ((ay->reg[2*i+1]&0x0F)<<8)|(ay->reg[2*i]);
         if (0 == chn->period) {
             chn->period = 1;
         }
@@ -431,7 +431,7 @@ static void _ay38910_update_values(ay38910_t* ay) {
         chn->noise_disable = (ay->enable>>(3+i)) & 1;
     }
     // noise generator values
-    ay->noise.period = ay->period_noise;
+    ay->noise.period = ay->period_noise & 0x1F;
     if (ay->noise.period == 0) {
         ay->noise.period = 1;
     }
@@ -487,6 +487,9 @@ void ay38910_init(ay38910_t* ay, const ay38910_desc_t* desc) {
     ay->user_data = desc->user_data;
     ay->type = desc->type;
     ay->noise.rng = 1;
+    /* Noise prescaler starts high so the LFSR first shifts at the
+       second period expiry (MAME/ayumi reset state). */
+    ay->noise.bit = 1;
     ay->sample_period = desc->tick_hz;
     ay->sample_step = desc->sound_hz;
     ay->sample_counter = ay->sample_period;
@@ -517,7 +520,7 @@ void ay38910_reset(ay38910_t* ay) {
         ay->tone[i].bit = 0;
     }
     ay->noise.counter = 0;
-    ay->noise.bit = 0;
+    ay->noise.bit = 1;
     ay->noise.rng = 1;
     ay->sample_sum = 0.0f;
     ay->sample_count = 0;
@@ -554,13 +557,17 @@ bool ay38910_tick(ay38910_t* ay) {
     }
 
     // tick the envelope generator: AY steps every 16 ticks per period
-    // count (period 0 steps every 8); the YM2149 steps twice as often
-    // (8 ticks, period 0 every 4) through its 32 output levels.
+    // count (period 0 steps every 8, half the period-1 interval); the
+    // YM2149 steps twice as often (8 ticks) through its 32 output
+    // levels, with period 0 stepping at the period-1 rate (MAME's
+    // executable model and the FPGA ena_div cadence both do this).
     {
         const bool ym = ay->type == AY38910_TYPE_YM2149;
-        const uint32_t step_ticks = ay->env.period == 0
-            ? (ym ? 4u : 8u)
-            : (uint32_t)ay->env.period * (ym ? 8u : 16u);
+        const uint32_t step_ticks = ym
+            ? (uint32_t)(ay->env.period == 0 ? 1u : ay->env.period) * 8u
+            : (ay->env.period == 0
+                ? 8u
+                : (uint32_t)ay->env.period * 16u);
         if (++ay->env.counter >= step_ticks) {
             ay->env.counter = 0;
             if (!ay->env.shape_holding) {
@@ -648,6 +655,17 @@ bool ay38910_tick(ay38910_t* ay) {
 
 static void _ay38910_notify_port_direction(ay38910_t* ay, uint8_t old_enable);
 
+/* Register readback: AY types mask unused bits to zero (MAME AY-3-8910
+   behaviour, also the Next FPGA's AY mode); the YM2149 returns the full
+   stored byte. Values are stored unmasked and masked here / in
+   _ay38910_update_values for functional use. */
+static uint8_t _ay38910_read_reg(const ay38910_t* ay, uint8_t addr) {
+    if (ay->type == AY38910_TYPE_YM2149) {
+        return ay->reg[addr];
+    }
+    return (uint8_t)(ay->reg[addr] & _ay38910_reg_mask[addr]);
+}
+
 uint64_t ay38910_iorq(ay38910_t* ay, uint64_t pins) {
     if (pins & AY38910_BDIR) {
         const uint8_t data = AY38910_GET_DATA(pins);
@@ -666,7 +684,7 @@ uint64_t ay38910_iorq(ay38910_t* ay, uint64_t pins) {
             if (ay->addr < AY38910_NUM_REGISTERS) {
                 // write register content, and update dependent values
                 const uint8_t old_enable = ay->enable;
-                ay->reg[ay->addr] = data & _ay38910_reg_mask[ay->addr];
+                ay->reg[ay->addr] = data;
                 _ay38910_update_values(ay);
                 if (ay->addr == AY38910_REG_ENABLE) {
                     _ay38910_notify_port_direction(ay, old_enable);
@@ -719,33 +737,31 @@ uint64_t ay38910_iorq(ay38910_t* ay, uint64_t pins) {
                     bit7 = 0: port B in input mode
             */
             if (ay->addr == AY38910_REG_IO_PORT_A) {
-                if ((ay->enable & (1<<6)) == 0) {
-                    if (ay->in_cb) {
-                        ay->port_a = ay->in_cb(AY38910_PORT_A, ay->user_data);
-                    }
-                    else {
-                        ay->port_a = 0xFF;
-                    }
+                /* External data is returned even in output mode (MAME). */
+                if (ay->in_cb) {
+                    ay->port_a = ay->in_cb(AY38910_PORT_A, ay->user_data);
+                }
+                else if ((ay->enable & (1<<6)) == 0) {
+                    ay->port_a = 0xFF;
                 }
             }
             else if (ay->addr == AY38910_REG_IO_PORT_B) {
-                if ((ay->enable & (1<<7)) == 0) {
-                    if (ay->in_cb) {
-                        ay->port_b = ay->in_cb(AY38910_PORT_B, ay->user_data);
-                    }
-                    else {
-                        ay->port_b = 0xFF;
-                    }
+                if (ay->in_cb) {
+                    ay->port_b = ay->in_cb(AY38910_PORT_B, ay->user_data);
+                }
+                else if ((ay->enable & (1<<7)) == 0) {
+                    ay->port_b = 0xFF;
                 }
             }
             // read register content into data pins
-            const uint8_t data = ay->reg[ay->addr];
+            const uint8_t data = _ay38910_read_reg(ay, ay->addr);
             AY38910_SET_DATA(pins, data);
         }
         else {
-            // see: https://github.com/floooh/chips/pull/111
-            //      https://worldofspectrum.org/forums/discussion/23327/
-            AY38910_SET_DATA(pins, 0);
+            /* Invalid latch: chip inactive, bus high impedance (MAME
+               returns 0xFF). System layers with a 4-bit latch never
+               reach this through their masked address path. */
+            AY38910_SET_DATA(pins, 0xFF);
         }
         AY38910_SET_PA(pins, ay->port_a);
         AY38910_SET_PB(pins, ay->port_b);
@@ -779,13 +795,23 @@ void ay38910_set_register(ay38910_t* ay, uint8_t addr, uint8_t data) {
     CHIPS_ASSERT(ay);
     if (addr < AY38910_NUM_REGISTERS) {
         const uint8_t old_enable = ay->enable;
-        ay->reg[addr] = data & _ay38910_reg_mask[addr];
+        ay->reg[addr] = data;
         _ay38910_update_values(ay);
         if (addr == AY38910_REG_ENABLE) {
             _ay38910_notify_port_direction(ay, old_enable);
         }
         if (addr == AY38910_REG_ENV_SHAPE_CYCLE) {
             _ay38910_restart_env_shape(ay);
+        }
+        else if (addr == AY38910_REG_IO_PORT_A) {
+            if ((ay->enable & (1<<6)) && ay->out_cb) {
+                ay->out_cb(AY38910_PORT_A, ay->port_a, ay->user_data);
+            }
+        }
+        else if (addr == AY38910_REG_IO_PORT_B) {
+            if ((ay->enable & (1<<7)) && ay->out_cb) {
+                ay->out_cb(AY38910_PORT_B, ay->port_b, ay->user_data);
+            }
         }
     }
 }

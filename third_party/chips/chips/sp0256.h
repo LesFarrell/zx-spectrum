@@ -37,6 +37,7 @@ typedef struct {
     uint32_t frames_left;
     uint32_t cycles_left;
     uint32_t samples_left;    /* samples left in the current pitch cycle */
+    uint32_t cycle_period;    /* latched pitch-cycle length at cycle start */
     uint8_t delay_index;
     uint8_t queued_allophone;
     bool active;              /* an allophone is playing */
@@ -82,6 +83,7 @@ static void sp0256_begin_frame(sp0256_t *chip)
     const voice_t *frame = &voice[chip->frame_index];
     chip->cycles_left = frame->ncy;
     chip->samples_left = sp0256_frame_period(chip, frame);
+    chip->cycle_period = chip->samples_left;
     chip->last_frame_index = chip->frame_index;
 }
 
@@ -125,7 +127,18 @@ void sp0256_set_allophone(sp0256_t *chip, uint8_t allophone)
 
 bool sp0256_busy(const sp0256_t *chip)
 {
-    return chip->active && !chip->tail_loop;
+    if (!chip->active)
+    {
+        return false;
+    }
+    if (!chip->tail_loop)
+    {
+        return true;
+    }
+    /* Sustained tail: measured hardware pulses busy briefly at each
+       repeat of the final frame (Maziac), so report busy through the
+       first pitch cycle of every repeat. */
+    return chip->cycles_left >= voice[chip->frame_index].ncy;
 }
 
 void sp0256_set_intonation(sp0256_t *chip, bool high)
@@ -156,8 +169,11 @@ float sp0256_tick(sp0256_t *chip)
             chip->out = -(int32_t)frame->vol;
         }
     }
-    else if (chip->samples_left >= sp0256_frame_period(chip, frame))
+    else if (chip->samples_left == chip->cycle_period)
     {
+        /* Exactly one excitation impulse per pitch cycle, against the
+           period latched at cycle start (live pitch changes must not
+           re-trigger it within the same cycle). */
         chip->out = frame->vol;
     }
     else
@@ -209,6 +225,7 @@ float sp0256_tick(sp0256_t *chip)
             return (float)chip->out / 2047.0f;
         }
         chip->samples_left = sp0256_frame_period(chip, frame);
+        chip->cycle_period = chip->samples_left;
     }
     return (float)chip->out / 2047.0f;
 }

@@ -402,6 +402,110 @@ static void capture_stereo(const float *samples, int frames, void *user_data)
     }
 }
 
+typedef struct MonoCapture {
+    unsigned samples;
+} MonoCapture;
+
+static void capture_mono(const float *samples, int num_samples, void *user_data)
+{
+    MonoCapture *capture = (MonoCapture *)user_data;
+    for (int i = 0; i < num_samples; ++i)
+        CHECK(isfinite(samples[i]) && fabsf(samples[i]) <= 1.0f);
+    capture->samples += (unsigned)num_samples;
+}
+
+/* Live audio reconfigure: partial buffers are delivered (not dropped)
+   and sample counters rescale with the new rate. */
+static void test_classic_audio_reconfigure(void)
+{
+    static Spectrum spec;
+    char error[256];
+    MonoCapture capture = {0};
+    spectrum_init(&spec, SPECTRUM_MODEL_48K);
+    if (!spectrum_load_roms(&spec, "src/roms/48.rom", NULL, error, sizeof(error)))
+    {
+        fprintf(stderr, "%s\n", error);
+        CHECK(false);
+        return;
+    }
+    spectrum_configure_audio(&spec,
+        (chips_audio_callback_t){capture_mono, &capture}, 44100, 128, 0.35f, 0.20f);
+    spectrum_exec_ticks(&spec, 10000);
+    const unsigned delivered = capture.samples;
+    const int beeper_counter = spec.machine.beeper.counter;
+    const int pending = spec.machine.audio.sample_pos;
+    CHECK(pending > 0 && pending < 128);
+    spectrum_configure_audio(&spec,
+        (chips_audio_callback_t){capture_mono, &capture}, 22050, 64, 0.35f, 0.20f);
+    CHECK(capture.samples == delivered + (unsigned)pending);
+    CHECK(spec.machine.audio.sample_pos == 0);
+    CHECK(spec.machine.beeper.sample_step == 22050);
+    CHECK(abs(spec.machine.beeper.counter - beeper_counter / 2) <= 1);
+    CHECK(spec.machine.ay.sample_step == 22050);
+}
+
+/* ZXSTUSPEECH: presence enables µSpeech in SZX files, byte = paged-in. */
+static void test_szx_uspeech_block(void)
+{
+    static Spectrum source, restored;
+    static uint8_t data[256 * 1024];
+    static uint8_t uspeech_rom[0x800];
+    char error[256];
+    FILE *file = fopen("build/tests/uspeech_test.rom", "wb");
+    CHECK(file != NULL);
+    if (file == NULL)
+        return;
+    for (size_t i = 0; i < sizeof(uspeech_rom); ++i)
+        uspeech_rom[i] = (uint8_t)i;
+    CHECK(fwrite(uspeech_rom, 1, sizeof(uspeech_rom), file) == sizeof(uspeech_rom));
+    fclose(file);
+
+    spectrum_init(&source, SPECTRUM_MODEL_48K);
+    spectrum_init(&restored, SPECTRUM_MODEL_48K);
+    if (!spectrum_load_roms(&source, "src/roms/48.rom", NULL, error, sizeof(error)) ||
+        !spectrum_load_roms(&restored, "src/roms/48.rom", NULL, error, sizeof(error)) ||
+        !spectrum_load_uspeech_rom(&source, "build/tests/uspeech_test.rom", error, sizeof(error)) ||
+        !spectrum_load_uspeech_rom(&restored, "build/tests/uspeech_test.rom", error, sizeof(error)))
+    {
+        fprintf(stderr, "%s\n", error);
+        CHECK(false);
+        return;
+    }
+    spectrum_set_uspeech_enabled(&source, true);
+    source.machine.uspeech_paged = true;
+    if (!spectrum_save_snapshot_szx_file(&source, "build/tests/uspe.szx", error, sizeof(error)))
+    {
+        fprintf(stderr, "%s\n", error);
+        CHECK(false);
+        return;
+    }
+    file = fopen("build/tests/uspe.szx", "rb");
+    CHECK(file != NULL);
+    if (file == NULL)
+        return;
+    const size_t size = fread(data, 1, sizeof(data), file);
+    fclose(file);
+    bool found = false;
+    for (size_t i = 0; i + 4 <= size; ++i)
+    {
+        if (memcmp(data + i, "USPE", 4) == 0)
+        {
+            found = true;
+            break;
+        }
+    }
+    CHECK(found);
+    CHECK(!restored.machine.uspeech_enabled);
+    if (!spectrum_load_snapshot_szx_data(&restored, data, size, error, sizeof(error)))
+    {
+        fprintf(stderr, "%s\n", error);
+        CHECK(false);
+        return;
+    }
+    CHECK(restored.machine.uspeech_enabled);
+    CHECK(restored.machine.uspeech_paged);
+}
+
 typedef struct NextTiming {
     unsigned irq_ticks;
     unsigned ticks;
@@ -746,6 +850,126 @@ static void test_next_av(void)
         next_machine_exec_frame(&next);
         CHECK(capture.peak[1] == 0.0f);
         CHECK(audible ? capture.peak[0] > 0.1f : capture.peak[0] == 0.0f);
+    }
+
+    /* Centre channel sums full into both sides (turbosound.vhd):
+       channel B alone reaches full level on both sides in ABC mode. */
+    {
+        AudioCapture capture = {0};
+        next_machine_reset(&next);
+        next_machine_configure_audio(&next,
+            (chips_audio_callback_t){capture_stereo, &capture}, 44100, 16, 0.35f, 0.20f);
+        next_machine_write_nextreg(&next, 0x08, 0x10); /* speaker on, ABC, no DAC */
+        next_machine_write_port(&next, 0xFFFD, 7);
+        next_machine_write_port(&next, 0xBFFD, 0x3F);
+        next_machine_write_port(&next, 0xFFFD, 9);
+        next_machine_write_port(&next, 0xBFFD, 15);
+        next_machine_exec_frame(&next);
+        CHECK(capture.peak[0] > 0.17f && capture.peak[1] > 0.17f);
+    }
+    /* Mono mode is the full three-channel sum on both sides. */
+    {
+        AudioCapture capture = {0};
+        next_machine_reset(&next);
+        next_machine_configure_audio(&next,
+            (chips_audio_callback_t){capture_stereo, &capture}, 44100, 16, 0.35f, 0.20f);
+        next_machine_write_nextreg(&next, 0x08, 0x10);
+        next_machine_write_nextreg(&next, 0x09, 0x20); /* PSG0 mono */
+        next_machine_write_port(&next, 0xFFFD, 7);
+        next_machine_write_port(&next, 0xBFFD, 0x3F);
+        next_machine_write_port(&next, 0xFFFD, 8);
+        next_machine_write_port(&next, 0xBFFD, 15);
+        next_machine_write_port(&next, 0xFFFD, 9);
+        next_machine_write_port(&next, 0xBFFD, 15);
+        next_machine_write_port(&next, 0xFFFD, 10);
+        next_machine_write_port(&next, 0xBFFD, 15);
+        next_machine_exec_frame(&next);
+        CHECK(capture.peak[0] > 0.5f && capture.peak[1] > 0.5f);
+    }
+    /* Beeper diversion: excluded from the main mix only when $06.6 and
+       $08.4 are both set (beep_spkr_excl in zxnext.vhd). */
+    for (unsigned divert = 0; divert < 2; ++divert)
+    {
+        for (unsigned speaker = 0; speaker < 2; ++speaker)
+        {
+            AudioCapture capture = {0};
+            next_machine_reset(&next);
+            next_machine_configure_audio(&next,
+                (chips_audio_callback_t){capture_stereo, &capture}, 44100, 16, 0.35f, 0.20f);
+            next_machine_write_nextreg(&next, 0x06, (uint8_t)(0xA0 | (divert ? 0x40 : 0)));
+            next_machine_write_nextreg(&next, 0x08, speaker ? 0x10 : 0x00);
+            next_machine_write_port(&next, 0xFE, 0x10); /* beeper on */
+            next_machine_exec_frame(&next);
+            if (divert && speaker)
+            {
+                CHECK(capture.peak[0] == 0.0f && capture.peak[1] == 0.0f);
+            }
+            else
+            {
+                CHECK(capture.peak[0] > 0.05f || capture.peak[1] > 0.05f);
+            }
+        }
+    }
+    /* Writing $06 without changing the PSG flavour bit must not
+       retrigger running envelopes (FPGA muxes tables combinationally). */
+    {
+        AudioCapture capture = {0};
+        next_machine_reset(&next);
+        next_machine_configure_audio(&next,
+            (chips_audio_callback_t){capture_stereo, &capture}, 44100, 16, 0.35f, 0.20f);
+        next_machine_write_port(&next, 0xFFFD, 7);
+        next_machine_write_port(&next, 0xBFFD, 0x3F);
+        next_machine_write_port(&next, 0xFFFD, 8);
+        next_machine_write_port(&next, 0xBFFD, 0x10);
+        next_machine_write_port(&next, 0xFFFD, 11);
+        next_machine_write_port(&next, 0xBFFD, 0xFF);
+        next_machine_write_port(&next, 0xFFFD, 12);
+        next_machine_write_port(&next, 0xBFFD, 0xFF);
+        next_machine_write_port(&next, 0xFFFD, 13);
+        next_machine_write_port(&next, 0xBFFD, 0x08);
+        next_machine_exec_frame(&next);
+        const uint32_t env_counter = next.ay[0].env.counter;
+        const uint8_t env_state = next.ay[0].env.shape_state;
+        const uint8_t env_step = next.ay[0].env.shape_counter;
+        CHECK(env_counter > 1000);
+        next_machine_write_nextreg(&next, 0x06, 0xE0); /* toggle bit 6 only */
+        CHECK(next.ay[0].env.counter == env_counter);
+        CHECK(next.ay[0].env.shape_state == env_state);
+        CHECK(next.ay[0].env.shape_counter == env_step);
+    }
+    /* Soft reset clears AY registers/select/pan and the beeper latch. */
+    {
+        AudioCapture capture = {0};
+        next_machine_reset(&next);
+        next_machine_configure_audio(&next,
+            (chips_audio_callback_t){capture_stereo, &capture}, 44100, 16, 0.35f, 0.20f);
+        next_machine_write_nextreg(&next, 0x08, 0x12); /* TurboSound */
+        next_machine_write_port(&next, 0xFFFD, 0xDE); /* select AY1, pan = 2 */
+        next_machine_write_port(&next, 0xFFFD, 8);
+        next_machine_write_port(&next, 0xBFFD, 15);
+        next_machine_write_port(&next, 0xFE, 0x18); /* MIC + beeper on */
+        CHECK(next.selected_ay == 1 && next.ay[1].reg[8] == 15);
+        CHECK(next.beeper.state == 1 && next.mic_level);
+        next_machine_write_nextreg(&next, 0x02, 0x01); /* soft reset */
+        CHECK(next.selected_ay == 0);
+        CHECK(next.ay[1].reg[8] == 0 && next.ay[1].reg[7] == 0xFF);
+        CHECK(next.ay_pan[1] == 3);
+        CHECK(next.beeper.state == 0 && !next.mic_level);
+    }
+    /* Guest hard reset preserves the audio bits of $06/$08/$09 and $11
+       (only hotkey bits 7/5, $08 bit 6 and $09 sprite-tie are forced). */
+    {
+        next_machine_reset(&next);
+        next_machine_write_nextreg(&next, 0x06, 0x61); /* divert + AY flavour */
+        next_machine_write_nextreg(&next, 0x08, 0x38); /* stereo/speaker/DAC */
+        next_machine_write_nextreg(&next, 0x09, 0x20); /* mono PSG0 */
+        next_machine_write_nextreg(&next, 0x11, 3);
+        next_machine_write_nextreg(&next, 0x02, 0x02); /* hard reset */
+        CHECK(next_machine_read_nextreg(&next, 0x06) == 0xE1);
+        CHECK((next_machine_read_nextreg(&next, 0x08) & 0x38) == 0x38);
+        CHECK((next_machine_read_nextreg(&next, 0x09) & 0x20) == 0x20);
+        CHECK(next_machine_read_nextreg(&next, 0x11) == 3);
+        CHECK(next.ay[0].type == AY38910_TYPE_8912);
     }
     next_machine_discard(&next);
 }
@@ -1659,6 +1883,8 @@ int main(void)
     test_classic_flash_load();
     test_machine_roms();
     test_snapshot_round_trips();
+    test_classic_audio_reconfigure();
+    test_szx_uspeech_block();
     test_classic_video();
     test_classic_live_fetch();
     test_next_serial_hardware();

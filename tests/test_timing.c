@@ -47,6 +47,24 @@ static void capture_audio(const float *samples, int num_samples, void *user_data
     ++capture->callbacks;
 }
 
+static uint8_t test_ay_port_in(int port_id, void *user_data)
+{
+    (void)port_id;
+    (void)user_data;
+    return 0x5A;
+}
+
+static uint8_t test_ay_port_out_last;
+static unsigned test_ay_port_out_calls;
+
+static void test_ay_port_out(int port_id, uint8_t data, void *user_data)
+{
+    (void)port_id;
+    (void)user_data;
+    test_ay_port_out_last = data;
+    ++test_ay_port_out_calls;
+}
+
 static void test_audio_waveforms(void)
 {
     uint8_t rom[0x4000] = {0};
@@ -315,8 +333,343 @@ static void test_sound_chips(void)
             for (int i = 0; i < 8; ++i)
                 (void)ay38910_tick(&ym);
         }
-        for (unsigned step = 32; step < 40; ++step)
-            CHECK(hold_zero[step] == 0);
+        for (unsigned step = 0; step < 40; ++step)
+            CHECK(hold_zero[step] == (step < 32 ? 31u - step : 0u));
+
+        /* YM envelope period 0 steps at the period-1 rate (8 ticks),
+           matching MAME's executable model and the FPGA ena_div
+           cadence, unlike the AY half-rate rule. */
+        ay38910_set_register(&ym, 11, 0);
+        ay38910_set_register(&ym, 12, 0);
+        ay38910_set_register(&ym, 13, 0x08); /* decay loop */
+        for (int i = 0; i < 80; ++i)
+            (void)ay38910_tick(&ym);
+        const unsigned ym_period0_counter = ym.env.shape_counter;
+        ay38910_set_register(&ym, 11, 1);
+        ay38910_set_register(&ym, 12, 0);
+        ay38910_set_register(&ym, 13, 0x08);
+        for (int i = 0; i < 80; ++i)
+            (void)ay38910_tick(&ym);
+        CHECK(ym_period0_counter == ym.env.shape_counter);
+        CHECK(ym.env.shape_counter == 21);
+    }
+
+    /* Noise prescaler: the LFSR first shifts at the second period
+       expiry after reset (MAME/ayumi), not the first. */
+    {
+        ay38910_t ay;
+        ay38910_init(&ay, &(ay38910_desc_t){ .type = AY38910_TYPE_8912,
+                                             .tick_hz = 1750000, .sound_hz = 44100,
+                                             .magnitude = 0.5f });
+        ay38910_set_register(&ay, 6, 1); /* noise period 1 */
+        for (int i = 0; i < 8; ++i)
+            (void)ay38910_tick(&ay);
+        CHECK(ay.noise.rng == 1);
+        for (int i = 0; i < 8; ++i)
+            (void)ay38910_tick(&ay);
+        CHECK(ay.noise.rng == 0x10000);
+    }
+
+    /* Register readback masking and invalid-latch behaviour: AY types
+       mask unused bits, YM2149 returns the full stored byte; a latch
+       above 15 reads back high-impedance (0xFF). */
+    {
+        ay38910_t ym;
+        ay38910_t ay;
+        uint64_t pins;
+        ay38910_init(&ym, &(ay38910_desc_t){ .type = AY38910_TYPE_YM2149,
+                                             .tick_hz = 1750000, .sound_hz = 44100,
+                                             .magnitude = 0.5f });
+        ay38910_set_register(&ym, 0, 0xFF);
+        ay38910_set_register(&ym, 1, 0xFF);
+        ay38910_set_addr_latch(&ym, 1);
+        pins = ay38910_iorq(&ym, AY38910_BC1);
+        CHECK(AY38910_GET_DATA(pins) == 0xFF);
+        CHECK(ym.tone[0].period == 0xFFF); /* functional coarse mask */
+        ay38910_set_addr_latch(&ym, 0x10);
+        pins = ay38910_iorq(&ym, AY38910_BC1);
+        CHECK(AY38910_GET_DATA(pins) == 0xFF);
+
+        ay38910_init(&ay, &(ay38910_desc_t){ .type = AY38910_TYPE_8912,
+                                             .tick_hz = 1750000, .sound_hz = 44100,
+                                             .magnitude = 0.5f });
+        ay38910_set_register(&ay, 1, 0xFF);
+        ay38910_set_addr_latch(&ay, 1);
+        pins = ay38910_iorq(&ay, AY38910_BC1);
+        CHECK(AY38910_GET_DATA(pins) == 0x0F);
+
+        /* IO port A: external input is returned even in output mode,
+           and set_register notifies port-write callbacks. */
+        test_ay_port_out_calls = 0;
+        test_ay_port_out_last = 0;
+        ay38910_init(&ay, &(ay38910_desc_t){ .type = AY38910_TYPE_8912,
+                                             .tick_hz = 1750000, .sound_hz = 44100,
+                                             .magnitude = 0.5f,
+                                             .in_cb = test_ay_port_in,
+                                             .out_cb = test_ay_port_out });
+        ay38910_set_register(&ay, 7, 0x40); /* port A output */
+        test_ay_port_out_calls = 0; /* ignore direction-change notify */
+        ay38910_set_register(&ay, 14, 0x11);
+        CHECK(test_ay_port_out_calls == 1 && test_ay_port_out_last == 0x11);
+        ay38910_set_addr_latch(&ay, 14);
+        pins = ay38910_iorq(&ay, AY38910_BC1);
+        CHECK(AY38910_GET_DATA(pins) == 0x5A);
+    }
+}
+
+/* The classic mix removes the beeper's DC (AC-coupled speaker); a held
+   or low-frequency beeper must average to ~0 with symmetric peaks. */
+typedef struct DcCapture {
+    double sum;
+    unsigned samples;
+    float max;
+    float min;
+} DcCapture;
+
+static void capture_dc(const float *samples, int num_samples, void *user_data)
+{
+    DcCapture *capture = (DcCapture *)user_data;
+    for (int i = 0; i < num_samples; ++i)
+    {
+        capture->sum += samples[i];
+        if (samples[i] > capture->max) capture->max = samples[i];
+        if (samples[i] < capture->min) capture->min = samples[i];
+        ++capture->samples;
+    }
+}
+
+static void test_classic_beeper_dc(void)
+{
+    uint8_t rom[0x4000] = {0};
+    zx_t machine;
+    zx_desc_t desc = {0};
+    DcCapture capture = {0};
+    desc.type = ZX_TYPE_128;
+    desc.audio.callback.func = capture_dc;
+    desc.audio.callback.user_data = &capture;
+    desc.audio.num_samples = 8;
+    desc.audio.sample_rate = 44100;
+    desc.roms.zx128_0 = (chips_range_t){ rom, sizeof(rom) };
+    desc.roms.zx128_1 = (chips_range_t){ rom, sizeof(rom) };
+    zx_init(&machine, &desc);
+
+    beeper_set(&machine.beeper, true);
+    zx_exec_ticks(&machine, 200000); /* settle the DC follower */
+    memset(&capture, 0, sizeof(capture));
+    zx_exec_ticks(&machine, 100000); /* still held on: steady-state DC */
+    CHECK(capture.samples > 1000);
+    CHECK(fabs(capture.sum / (double)capture.samples) < 0.005);
+
+    /* Warm up the follower on the 440 Hz square, then measure. */
+    for (unsigned tick = 0; tick < 200000u; tick += 3977u)
+    {
+        beeper_set(&machine.beeper, ((tick / 3977u) & 1u) == 0);
+        zx_exec_ticks(&machine, 3977);
+    }
+    memset(&capture, 0, sizeof(capture));
+    for (unsigned tick = 0; tick < 700000u; tick += 3977u)
+    {
+        beeper_set(&machine.beeper, ((tick / 3977u) & 1u) == 0);
+        zx_exec_ticks(&machine, 3977);
+    }
+    CHECK(capture.samples > 8000);
+    CHECK(fabs(capture.sum / (double)capture.samples) < 0.005);
+    CHECK(capture.max > 0.1f && capture.min < -0.1f);
+    zx_discard(&machine);
+}
+
+/* Fuller Box: register port $3F is readable, data port $5F is
+   write-only, and the AY runs at its own 1.63819 MHz clock. */
+static void test_fuller_ay(void)
+{
+    static const uint8_t port_program[] = {
+        0x3E, 0x08,       /* LD A,08 */
+        0xD3, 0x3F,       /* OUT (3Fh),A - latch reg 8 */
+        0x3E, 0x0F,       /* LD A,0Fh */
+        0xD3, 0x5F,       /* OUT (5Fh),A - write volume 15 */
+        0xDB, 0x3F,       /* IN A,(3Fh) */
+        0x32, 0x00, 0x90, /* LD (9000h),A */
+        0xDB, 0x5F,       /* IN A,(5Fh) */
+        0x32, 0x01, 0x90, /* LD (9001h),A */
+        0x76              /* HALT */
+    };
+    uint8_t rom[0x4000] = {0};
+    uint8_t fuller_read = 0, fuller_data = 0, plain_read = 0, plain_data = 0;
+    for (int run = 0; run < 2; ++run)
+    {
+        zx_t machine;
+        zx_desc_t desc = {0};
+        desc.type = ZX_TYPE_48K;
+        desc.expansion.fuller_audio = run == 0;
+        desc.roms.zx48k = (chips_range_t){ rom, sizeof(rom) };
+        zx_init(&machine, &desc);
+        memcpy(machine.ram[1], port_program, sizeof(port_program));
+        machine.pins = z80_prefetch(&machine.cpu, 0x8000);
+        zx_exec_ticks(&machine, 40000);
+        if (run == 0)
+        {
+            fuller_read = machine.ram[1][0x1000];
+            fuller_data = machine.ram[1][0x1001];
+            /* 350000 CPU ticks at 1.63819/3.5 MHz => ~163819 AY ticks. */
+            zx_exec_ticks(&machine, 310000);
+            CHECK(machine.ay.tick >= 163818u && machine.ay.tick <= 163822u);
+        }
+        else
+        {
+            plain_read = machine.ram[1][0x1000];
+            plain_data = machine.ram[1][0x1001];
+        }
+        zx_discard(&machine);
+    }
+    CHECK(fuller_read == 15);
+    CHECK(plain_read != 15);
+    CHECK(fuller_data == plain_data); /* $5F read floats either way */
+}
+
+/* AY $BFFD read: register on +2A/+3 (gate array), floating bus on
+   128/+2. $FFFD reads the register on both. */
+static void test_ay_bffd_read(void)
+{
+    static const uint8_t program[] = {
+        0x3E, 0x08, 0x01, 0xFD, 0xFF, 0xED, 0x79, /* latch reg 8 via FFFDh */
+        0x3E, 0x0F, 0x01, 0xFD, 0xBF, 0xED, 0x79, /* write 15 via BFFDh */
+        0x01, 0xFD, 0xFF, 0xED, 0x78, 0x32, 0x00, 0x90, /* IN FFFDh -> 9000h */
+        0x01, 0xFD, 0xBF, 0xED, 0x78, 0x32, 0x01, 0x90, /* IN BFFDh -> 9001h */
+        0x76
+    };
+    uint8_t rom[0x4000] = {0};
+    for (int run = 0; run < 2; ++run)
+    {
+        zx_t machine;
+        zx_desc_t desc = {0};
+        desc.type = run == 0 ? ZX_TYPE_128 : ZX_TYPE_PLUS3;
+        desc.roms.zx128_0 = (chips_range_t){ rom, sizeof(rom) };
+        desc.roms.zx128_1 = (chips_range_t){ rom, sizeof(rom) };
+        desc.roms.zxplus3_0 = (chips_range_t){ rom, sizeof(rom) };
+        desc.roms.zxplus3_1 = (chips_range_t){ rom, sizeof(rom) };
+        desc.roms.zxplus3_2 = (chips_range_t){ rom, sizeof(rom) };
+        desc.roms.zxplus3_3 = (chips_range_t){ rom, sizeof(rom) };
+        zx_init(&machine, &desc);
+        memcpy(machine.ram[2], program, sizeof(program));
+        machine.pins = z80_prefetch(&machine.cpu, 0x8000);
+        zx_exec_ticks(&machine, 40000);
+        CHECK(machine.ram[2][0x1000] == 15);
+        if (run == 0)
+        {
+            CHECK(machine.ram[2][0x1001] != 15);
+        }
+        else
+        {
+            CHECK(machine.ram[2][0x1001] == 15);
+        }
+        zx_discard(&machine);
+    }
+}
+
+/* uSpeech address space while paged: ROM mirrored at 0800h, Spectrum
+   ROM fully disabled at 1000h-3FFFh (busy at 1000h, FF elsewhere). */
+static void test_uspeech_mirror(void)
+{
+    static const uint8_t program[] = {
+        0x3A, 0x38, 0x00, /* LD A,(0038h) - page uSpeech in */
+        0x3A, 0x00, 0x00, 0x32, 0x00, 0x90,
+        0x3A, 0x00, 0x08, 0x32, 0x01, 0x90,
+        0x3A, 0x00, 0x20, 0x32, 0x02, 0x90,
+        0x3A, 0x00, 0x30, 0x32, 0x03, 0x90,
+        0x76
+    };
+    uint8_t rom[0x4000];
+    uint8_t uspeech_rom[0x800] = {0};
+    zx_t machine;
+    zx_desc_t desc = {0};
+    memset(rom, 0x11, sizeof(rom));
+    uspeech_rom[0] = 0x5A;
+    desc.type = ZX_TYPE_48K;
+    desc.expansion.uspeech_enabled = true;
+    desc.expansion.uspeech_rom = (chips_range_t){ uspeech_rom, sizeof(uspeech_rom) };
+    desc.roms.zx48k = (chips_range_t){ rom, sizeof(rom) };
+    zx_init(&machine, &desc);
+    memcpy(machine.ram[1], program, sizeof(program));
+    machine.pins = z80_prefetch(&machine.cpu, 0x8000);
+    zx_exec_ticks(&machine, 400000);
+    CHECK(machine.ram[1][0x1000] == 0x5A);
+    CHECK(machine.ram[1][0x1001] == 0x5A); /* mirror, not Spectrum ROM 11h */
+    CHECK(machine.ram[1][0x1002] == 0xFF);
+    CHECK(machine.ram[1][0x1003] == 0xFF);
+    zx_discard(&machine);
+}
+
+/* Unpaging uSpeech must restore other paged overlays (PlusD here). */
+static void test_uspeech_unpage_overlays(void)
+{
+    uint8_t rom[0x4000] = {0};
+    uint8_t plusd_rom[0x2000] = {0};
+    uint8_t plusd_ram[0x2000] = {0};
+    uint8_t uspeech_rom[0x800] = {0};
+    zx_t machine;
+    zx_desc_t desc = {0};
+    rom[0] = 0x11;
+    plusd_rom[0] = 0xA5;
+    uspeech_rom[0] = 0x5A;
+    desc.type = ZX_TYPE_48K;
+    desc.expansion.plusd_enabled = true;
+    desc.expansion.plusd_rom = (chips_range_t){ plusd_rom, sizeof(plusd_rom) };
+    desc.expansion.plusd_ram = (chips_range_t){ plusd_ram, sizeof(plusd_ram) };
+    desc.expansion.uspeech_enabled = true;
+    desc.expansion.uspeech_rom = (chips_range_t){ uspeech_rom, sizeof(uspeech_rom) };
+    desc.roms.zx48k = (chips_range_t){ rom, sizeof(rom) };
+    zx_init(&machine, &desc);
+    _zx_plusd_page(&machine);
+    CHECK(mem_rd(&machine.mem, 0) == 0xA5);
+    _zx_uspeech_toggle(&machine);
+    CHECK(machine.uspeech_paged && mem_rd(&machine.mem, 0) == 0x5A);
+    _zx_uspeech_toggle(&machine);
+    CHECK(!machine.uspeech_paged && machine.plusd_paged);
+    CHECK(mem_rd(&machine.mem, 0) == 0xA5);
+    zx_discard(&machine);
+}
+
+/* SP0256: busy pulses briefly at each sustained-tail repeat, and the
+   voiced impulse fires exactly once per pitch cycle even when the
+   pitch scale moves mid-cycle. */
+static void test_sp0256_tail_and_impulse(void)
+{
+    {
+        sp0256_t chip;
+        bool seen_busy = false, seen_idle = false;
+        sp0256_init(&chip);
+        sp0256_set_allophone(&chip, 1); /* PA2: one 4-cycle frame */
+        for (int i = 0; i < 300; ++i)
+            (void)sp0256_tick(&chip);
+        for (int i = 0; i < 2000; ++i)
+        {
+            (void)sp0256_tick(&chip);
+            if (sp0256_busy(&chip)) seen_busy = true; else seen_idle = true;
+        }
+        CHECK(seen_busy && seen_idle);
+    }
+    {
+        sp0256_t chip;
+        const voice_t *frame = &voice[5]; /* first OY frame: vol 320, tim 91 */
+        int32_t expected = 0;
+        sp0256_init(&chip);
+        chip.active = true;
+        chip.frame_index = 5;
+        chip.frames_left = 10;
+        chip.cycles_left = 10;
+        chip.samples_left = 91;
+        chip.cycle_period = 91;
+        chip.pitch_scale = 0.9946f;
+        (void)sp0256_tick(&chip);
+        CHECK(chip.out == 320);
+        for (int i = 0; i < NSPFLT; ++i)
+            expected += ((int32_t)frame->fa[i] * 320 >> 8) +
+                        ((int32_t)frame->fb[i] * 0 >> 9);
+        if (expected > 2047) expected = 2047;
+        if (expected < -2047) expected = -2047;
+        chip.pitch_scale = 0.9944f; /* live period would now round to 90 */
+        (void)sp0256_tick(&chip);
+        CHECK(chip.out == expected);
     }
 }
 
@@ -412,6 +765,12 @@ int main(void)
     test_specdrum_dac();
     test_uspeech();
     test_sound_chips();
+    test_classic_beeper_dc();
+    test_fuller_ay();
+    test_ay_bffd_read();
+    test_uspeech_mirror();
+    test_uspeech_unpage_overlays();
+    test_sp0256_tail_and_impulse();
 
     if (failures != 0) {
         fprintf(stderr, "%d timing checks failed.\n", failures);

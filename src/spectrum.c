@@ -749,6 +749,10 @@ void spectrum_configure_audio(
     {
         sample_rate = 44100;
     }
+    if (sample_rate > 192000)
+    {
+        sample_rate = 192000;
+    }
     if (num_samples < 1 || num_samples > ZX_MAX_AUDIO_SAMPLES)
     {
         num_samples = ZX_DEFAULT_AUDIO_SAMPLES;
@@ -762,11 +766,31 @@ void spectrum_configure_audio(
        the mix parameters all live in the chips state. */
     if (spec->machine_ready)
     {
+        /* Deliver (do not discard) any partial buffer built under the
+           previous configuration, then rescale the sample counters so
+           the time to the next sample is preserved across rate changes. */
+        if (spec->machine.audio.sample_pos > 0 &&
+            spec->machine.audio.callback.func != NULL)
+        {
+            spec->machine.audio.callback.func(
+                spec->machine.audio.sample_buffer,
+                spec->machine.audio.sample_pos,
+                spec->machine.audio.callback.user_data);
+        }
+        spec->machine.audio.sample_pos = 0;
         spec->machine.audio.callback = callback;
         spec->machine.audio.num_samples = num_samples;
-        if (spec->machine.audio.sample_pos >= num_samples)
+        if (spec->machine.beeper.sample_step > 0)
         {
-            spec->machine.audio.sample_pos = 0;
+            spec->machine.beeper.counter = (int)((int64_t)spec->machine.beeper.counter *
+                                                 sample_rate /
+                                                 spec->machine.beeper.sample_step);
+        }
+        if (spec->machine.ay.sample_step > 0)
+        {
+            spec->machine.ay.sample_counter = (int)((int64_t)spec->machine.ay.sample_counter *
+                                                    sample_rate /
+                                                    spec->machine.ay.sample_step);
         }
         spec->machine.beeper.base_volume = beeper_volume;
         spec->machine.beeper.sample_step = sample_rate;
@@ -2172,10 +2196,10 @@ bool spectrum_save_snapshot_szx_file(
     }
     const bool is_48k = spec->model == SPECTRUM_MODEL_48K;
     const unsigned pages = is_48k ? 3 : 8;
-    const size_t capacity = SZX_HEADER_SIZE + 8 * SZX_BLOCK_HEADER_SIZE +
+    const size_t capacity = SZX_HEADER_SIZE + 9 * SZX_BLOCK_HEADER_SIZE +
         SZX_IF1_BASE_SIZE + ZX_INTERFACE1_ROM_SIZE +
         SZX_Z80R_SIZE + SZX_SPCR_SIZE + SZX_AY_SIZE + SZX_PLTT_SIZE +
-        1 + 4 + 2 + ZX_MULTIFACE_RAM_SIZE +
+        1 + 4 + 1 + 2 + ZX_MULTIFACE_RAM_SIZE +
         pages * (SZX_BLOCK_HEADER_SIZE + 3 + SZX_PAGE_SIZE);
     uint8_t *data = calloc(1, capacity);
     zx_t *saved = _aligned_malloc(sizeof(*saved), _Alignof(zx_t));
@@ -2288,6 +2312,8 @@ bool spectrum_save_snapshot_szx_file(
         *spectrum_szx_block(&next, "DRUM", 1) = machine->specdrum_value;
     if (machine->covox_enabled)
         *spectrum_szx_block(&next, "COVX", 4) = machine->covox_value;
+    if (machine->uspeech_enabled)
+        *spectrum_szx_block(&next, "USPE", 1) = machine->uspeech_paged ? 1 : 0;
     if (spec->machine.multiface_enabled)
     {
         const size_t ram_size = machine->multiface_16k_ram_mode ?
@@ -2347,6 +2373,8 @@ typedef struct SpectrumSzxState
     bool ulaplus_enabled;
     bool has_specdrum;
     bool has_covox;
+    bool has_uspeech;
+    bool uspeech_paged;
     bool has_multiface;
     bool has_if1;
     uint8_t if1_flags;
@@ -2508,6 +2536,16 @@ static bool spectrum_parse_szx(
             }
             state->covox_value = payload[0];
             state->has_covox = true;
+        }
+        else if (memcmp(header, "USPE", 4) == 0)
+        {
+            if (state->has_uspeech || payload_size != 1)
+            {
+                snprintf(error_buffer, error_buffer_size, "Invalid or duplicate SZX USPE block.");
+                goto fail;
+            }
+            state->has_uspeech = true;
+            state->uspeech_paged = payload[0] != 0;
         }
         else if (memcmp(header, "IF1\0", 4) == 0)
         {
@@ -2827,6 +2865,12 @@ bool spectrum_load_snapshot_szx_data(
         state.has_covox);
     spec->machine.specdrum_value = state.specdrum_value;
     spec->machine.covox_value = state.covox_value;
+    /* ZXSTUSPEECH: block presence enables µSpeech; absent means off. */
+    spectrum_set_uspeech_enabled(spec, state.has_uspeech);
+    if (state.has_uspeech && state.uspeech_paged)
+    {
+        _zx_uspeech_page(&spec->machine);
+    }
     if (state.has_if1)
     {
         if (state.has_if1_rom)
