@@ -152,11 +152,14 @@ static uint8_t spectrum_plusd_port_in(void *user_data, uint16_t port)
     Spectrum *spec = (Spectrum *)user_data;
     wd1772_sync(&spec->plusd_fdc, spec->machine.tick_count,
                 (uint32_t)spec->machine.freq_hz);
-    switch ((uint8_t)port) {
-        case 0xE3: return wd1772_read_register(&spec->plusd_fdc, 0);
-        case 0xEB: return wd1772_read_register(&spec->plusd_fdc, 1);
-        case 0xF3: return wd1772_read_register(&spec->plusd_fdc, 2);
-        case 0xFB: return wd1772_read_register(&spec->plusd_fdc, 3);
+    /* +D decodes ignore A0 and the high address byte (masked 0x7E). */
+    switch ((uint8_t)port & 0x7E) {
+        case 0x62: return wd1772_read_register(&spec->plusd_fdc, 0);
+        case 0x6A: return wd1772_read_register(&spec->plusd_fdc, 1);
+        case 0x72: return wd1772_read_register(&spec->plusd_fdc, 2);
+        case 0x7A: return wd1772_read_register(&spec->plusd_fdc, 3);
+        case 0x66: return 0;    /* patch port: paging handled by the core */
+        case 0x76: return 0x7F; /* printer never busy */
         default: return 0xFF;
     }
 }
@@ -166,13 +169,16 @@ static void spectrum_plusd_port_out(void *user_data, uint16_t port, uint8_t valu
     Spectrum *spec = (Spectrum *)user_data;
     wd1772_sync(&spec->plusd_fdc, spec->machine.tick_count,
                 (uint32_t)spec->machine.freq_hz);
-    switch ((uint8_t)port) {
-        case 0xE3: wd1772_write_register(&spec->plusd_fdc, 0, value); break;
-        case 0xEB: wd1772_write_register(&spec->plusd_fdc, 1, value); break;
-        case 0xF3: wd1772_write_register(&spec->plusd_fdc, 2, value); break;
-        case 0xFB: wd1772_write_register(&spec->plusd_fdc, 3, value); break;
-        case 0xEF:
-            wd1772_set_drive(&spec->plusd_fdc, value & 1, (value >> 7) & 1);
+    switch ((uint8_t)port & 0x7E) {
+        case 0x62: wd1772_write_register(&spec->plusd_fdc, 0, value); break;
+        case 0x6A: wd1772_write_register(&spec->plusd_fdc, 1, value); break;
+        case 0x72: wd1772_write_register(&spec->plusd_fdc, 2, value); break;
+        case 0x7A: wd1772_write_register(&spec->plusd_fdc, 3, value); break;
+        case 0x6E:
+            /* Bit 0 selects drive 0, bit 1 selects drive 1, bit 7 side. */
+            wd1772_set_drive(&spec->plusd_fdc,
+                             (value & 0x03) == 0x02 ? 1 : 0,
+                             (value >> 7) & 1);
             break;
         default: break;
     }
@@ -215,6 +221,12 @@ static uint8_t spectrum_disciple_port_in(void *user_data, uint16_t port)
         case 0x5B: return wd1772_read_register(&spec->disciple_fdc, 1);
         case 0x9B: return wd1772_read_register(&spec->disciple_fdc, 2);
         case 0xDB: return wd1772_read_register(&spec->disciple_fdc, 3);
+        case 0x1F:
+            /* Joystick 1 in Kempston format; bit 6 = printer not busy. */
+            return (uint8_t)(0xE0 |
+                ((spec->machine.kbd_joymask | spec->machine.joy_joymask) & 0x1F));
+        case 0xBB: return 0; /* patch port: paging handled by the core */
+        case 0x7B: return 0; /* boot flip-flop read: state handled by the core */
         default: return 0xFF;
     }
 }
@@ -229,7 +241,12 @@ static void spectrum_disciple_port_out(void *user_data, uint16_t port, uint8_t v
         case 0x5B: wd1772_write_register(&spec->disciple_fdc, 1, value); break;
         case 0x9B: wd1772_write_register(&spec->disciple_fdc, 2, value); break;
         case 0xDB: wd1772_write_register(&spec->disciple_fdc, 3, value); break;
-        case 0x1F: wd1772_set_drive(&spec->disciple_fdc, value & 1, (value >> 1) & 1); break;
+        /* Bit 0 selects the drive (0 = drive 0), bit 1 the side. The
+           density bit is ignored, as in Fuse: MGT images are read by
+           sector geometry either way. */
+        case 0x1F: wd1772_set_drive(&spec->disciple_fdc,
+                                    (value & 1) ? 0 : 1,
+                                    (value >> 1) & 1); break;
         default: break;
     }
 }

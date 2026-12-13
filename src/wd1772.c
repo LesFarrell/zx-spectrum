@@ -292,6 +292,16 @@ void wd1772_sync(Wd1772 *fdc, uint32_t now, uint32_t clock_hz) {
             fdc->force_index_pending = false;
             fdc->interrupt_request = true;
         }
+        /* Type I status bit 1 is the index pulse: one pulse per
+           revolution. DOSes poll it after a Force Interrupt. Only
+           drive it while no Type II/III transfer owns the DRQ bit. */
+        if ((fdc->status & WD1772_STATUS_BUSY) == 0)
+        {
+            if (fdc->rotation < fdc->revolution_ticks / 50u)
+                fdc->status |= WD1772_STATUS_DRQ;
+            else
+                fdc->status &= (uint8_t)~WD1772_STATUS_DRQ;
+        }
     }
     if (fdc->byte_ticks == 0) return;
     while ((fdc->status & WD1772_STATUS_BUSY) &&

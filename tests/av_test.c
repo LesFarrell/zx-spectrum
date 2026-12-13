@@ -146,6 +146,15 @@ static void test_machine_roms(void)
     }
     CHECK(spectrum_load_beta_rom(&spec, "src/roms/trdos.rom", error, sizeof(error)));
     CHECK(spec.beta_rom_loaded);
+    CHECK(spectrum_load_disciple_rom(&spec, "src/roms/disciple.rom", error, sizeof(error)));
+    CHECK(spec.disciple_rom_loaded);
+    CHECK(spectrum_load_plusd_rom(&spec, "src/roms/plusd.rom", error, sizeof(error)));
+    CHECK(spec.plusd_rom_loaded);
+    /* Wrong-size images are rejected rather than truncated. */
+    CHECK(!spectrum_load_disciple_rom(&spec, "src/roms/trdos.rom", error, sizeof(error)));
+    CHECK(!spec.disciple_rom_loaded);
+    CHECK(!spectrum_load_plusd_rom(&spec, "src/roms/48.rom", error, sizeof(error)));
+    CHECK(!spec.plusd_rom_loaded);
 
     static uint8_t rom[NEXT_ROM_SIZE], divmmc[NEXT_BOOT_ROM_SIZE], loader[NEXT_BOOT_ROM_SIZE];
     CHECK(read_rom("src/roms/next/enNextZX.rom", rom, sizeof(rom)));

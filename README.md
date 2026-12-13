@@ -78,8 +78,10 @@ Spectrum Next, and includes a debugger, an assembler, and a poke tool.
   sector reads, catalogs, bootable disks, sector writes, and saving changes
   back to the source image
 - MGT and compatible IMG through +D or DISCiPLE, TRD and SCL through Beta Disk,
-  D40 and D80 through Didaktik, and OPD/OPU through Opus Discovery. Install the
-  matching controller ROM in `roms`. The loader also recognises SAD, SDF, FDI,
+  D40 and D80 through Didaktik, and OPD/OPU through Opus Discovery. The bundled
+  `plusd.rom` (G+DOS v1a) and `disciple.rom` (GDOS v3) cover +D and DISCiPLE;
+  choose between them under **Disk / MGT Interface** (or `--plusd` / `--disciple`
+  on the command line). The loader also recognises SAD, SDF, FDI,
   UDI, and normal TD0 images. SCL, SAD, UDI, and TD0 are read-only.
 - `.z80` snapshot loading for 48K, 128K, +2, +2A, and +3 snapshots
 - `.z80` snapshot saving for 48K, 128K, +2, +2A, and +3 machines
@@ -183,6 +185,9 @@ With no arguments, the emulator looks for `plus3.rom`, `plus2a.rom`,
 48K/128K/+2 machines when `Interface1-v2.rom` is present there. When dedicated +2
 or +2A ROMs are absent, the 128K or +3 ROM set is used as a compatible
 fallback. Pentagon uses `128.rom` if its dedicated pair is incomplete. Beta Disk uses `trdos.rom`.
+MGT images use the interface selected under **Disk / MGT Interface**: `plusd.rom`
+for +D or `disciple.rom` for DISCiPLE (both bundled in `roms`). The choice is
+remembered across runs; if the selected ROM is absent, the other is used.
 A plain launch restores the last available model, including the Next
 when its boot files are installed. Without a saved model, the classic startup
 order is +3, 128K, then 48K.
@@ -241,6 +246,13 @@ Spectrum +3 with one combined 64 KB ROM:
 
 ```powershell
 .\redist\zx-spectrum.exe --plus3 path\to\plus3.rom
+```
+
+Select the MGT disk interface for MGT/IMG images (`--plusd` is the default):
+
+```powershell
+.\redist\zx-spectrum.exe --disciple
+.\redist\zx-spectrum.exe --plusd
 ```
 
 ## Keyboard

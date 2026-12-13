@@ -406,6 +406,8 @@ typedef struct {
     zx_printer_write_callback_t plusd_printer_write;
     bool disciple_enabled;
     bool disciple_paged;
+    bool disciple_swapped;
+    uint32_t disciple_reset_delay;
     uint8_t *disciple_rom;
     uint8_t *disciple_ram;
     zx_expansion_port_in_callback_t disciple_port_in;
@@ -1068,6 +1070,8 @@ void zx_reset(zx_t* sys) {
     sys->multiface_nmi_ticks = 0;
     sys->plusd_paged = false;
     sys->disciple_paged = false;
+    sys->disciple_swapped = false;
+    sys->disciple_reset_delay = 64;
     sys->beta_paged = false;
     sys->didaktik_paged = false;
     sys->opus_paged = sys->opus_enabled;
@@ -2838,9 +2842,24 @@ static _ZX_FORCE_INLINE uint64_t _zx_tick(zx_t* sys, uint64_t pins) {
                              (sys->type == ZX_TYPE_48K || (sys->last_mem_config & 0x10) != 0))
                         _zx_beta_page(sys);
                 }
-                if (!sys->beta_paged && sys->interface1_enabled && (pins & Z80_M1) &&
+                if (!sys->beta_paged && sys->interface1_enabled &&
+                    !sys->plusd_paged && !sys->disciple_paged &&
+                    (pins & Z80_M1) &&
                 (addr == 0x0008 || addr == 0x1708)) {
                     _zx_interface1_page(sys);
+                }
+                /* +D and DISCiPLE PALs also page their ROMs in on M1
+                   fetches at the RST 08, error-handler and NMI vectors;
+                   GDOS/G+DOS rely on this to intercept RUN and friends. */
+                if (sys->plusd_enabled && (pins & Z80_M1) &&
+                    (addr == 0x0008 || addr == 0x003A || addr == 0x0066)) {
+                    _zx_plusd_page(sys);
+                }
+                if (sys->disciple_enabled && sys->disciple_reset_delay == 0 &&
+                    (pins & Z80_M1) &&
+                    (addr == 0x0001 || addr == 0x0008 || addr == 0x0066 ||
+                     addr == 0x028E)) {
+                    _zx_disciple_page(sys);
                 }
                 Z80_SET_DATA(pins, mem_rd(&sys->mem, addr));
             }
@@ -2928,11 +2947,11 @@ static _ZX_FORCE_INLINE uint64_t _zx_tick(zx_t* sys, uint64_t pins) {
             }
         }
         else if (sys->plusd_enabled &&
-            ((uint8_t)io_addr == 0xE3 || (uint8_t)io_addr == 0xE7 ||
-             (uint8_t)io_addr == 0xEB || (uint8_t)io_addr == 0xEF ||
-             (uint8_t)io_addr == 0xF3 || (uint8_t)io_addr == 0xF7 ||
-             (uint8_t)io_addr == 0xFB)) {
-            if ((uint8_t)io_addr == 0xE7) {
+            ((io_addr & 0x7E) == 0x62 || (io_addr & 0x7E) == 0x66 ||
+             (io_addr & 0x7E) == 0x6A || (io_addr & 0x7E) == 0x6E ||
+             (io_addr & 0x7E) == 0x72 || (io_addr & 0x7E) == 0x76 ||
+             (io_addr & 0x7E) == 0x7A)) {
+            if ((io_addr & 0x7E) == 0x66) {
                 if (pins & Z80_RD) _zx_plusd_page(sys);
                 else if (pins & Z80_WR) _zx_plusd_unpage(sys);
             }
@@ -2943,7 +2962,7 @@ static _ZX_FORCE_INLINE uint64_t _zx_tick(zx_t* sys, uint64_t pins) {
             else if (pins & Z80_WR && sys->plusd_port_out != NULL) {
                 sys->plusd_port_out(sys->plusd_user_data, io_addr, Z80_GET_DATA(pins));
             }
-            if ((pins & Z80_WR) && (uint8_t)io_addr == 0xF7 &&
+            if ((pins & Z80_WR) && (io_addr & 0x7E) == 0x76 &&
                 sys->plusd_printer_write != NULL) {
                 sys->plusd_printer_write(sys->plusd_user_data, Z80_GET_DATA(pins));
             }
@@ -2956,6 +2975,14 @@ static _ZX_FORCE_INLINE uint64_t _zx_tick(zx_t* sys, uint64_t pins) {
             if ((uint8_t)io_addr == 0xBB) {
                 if (pins & Z80_RD) _zx_disciple_page(sys);
                 else if (pins & Z80_WR) _zx_disciple_unpage(sys);
+            }
+            if ((uint8_t)io_addr == 0x7B) {
+                /* Boot flip-flop: read = ROM at 0000h, write = swapped. */
+                const bool swapped = (pins & Z80_WR) != 0;
+                if (swapped != sys->disciple_swapped) {
+                    sys->disciple_swapped = swapped;
+                    _zx_init_memory_map(sys);
+                }
             }
             if (pins & Z80_RD) {
                 Z80_SET_DATA(pins, sys->disciple_port_in != NULL
@@ -3230,6 +3257,9 @@ static _ZX_FORCE_INLINE uint64_t _zx_tick(zx_t* sys, uint64_t pins) {
     // no AY: unless the Fuller Box supplies one it stays silent and idle.
     // The Fuller AY runs from its own 1.63819 MHz oscillator instead.
     ++sys->tick_count;
+    if (sys->disciple_reset_delay > 0) {
+        --sys->disciple_reset_delay;
+    }
     if (sys->type != ZX_TYPE_48K) {
         if ((sys->tick_count & 1) != 0) {
             ay38910_tick(&sys->ay);
@@ -3525,6 +3555,7 @@ void zx_unpage_peripherals(zx_t* sys) {
     if (sys->disciple_paged) {
         _zx_disciple_unpage(sys);
     }
+    sys->disciple_swapped = false;
     if (sys->didaktik_paged) {
         _zx_didaktik_unpage(sys);
     }
@@ -3596,13 +3627,24 @@ void zx_notify_disk_changed(zx_t* sys) {
    mapper writes, device page/unpage) goes through this so paging one
    device in or out never silently drops another device's mapping. */
 static void _zx_reapply_paged_overlays(zx_t* sys) {
+    /* Interface 1 is applied first so a paged +D/DISCiPLE wins the
+       0000h window: both page in on RST 08 fetches, and GDOS must
+       see those fetches to intercept BASIC. */
+    if (sys->interface1_paged) {
+        _zx_interface1_page(sys);
+    }
     if (sys->plusd_enabled && sys->plusd_paged) {
         mem_map_rom(&sys->mem, 0, 0x0000, 0x2000, sys->plusd_rom);
         mem_map_ram(&sys->mem, 0, 0x2000, 0x2000, sys->plusd_ram);
     }
     if (sys->disciple_enabled && sys->disciple_paged) {
-        mem_map_rom(&sys->mem, 0, 0x0000, 0x2000, sys->disciple_rom);
-        mem_map_ram(&sys->mem, 0, 0x2000, 0x2000, sys->disciple_ram);
+        if (sys->disciple_swapped) {
+            mem_map_ram(&sys->mem, 0, 0x0000, 0x2000, sys->disciple_ram);
+            mem_map_rom(&sys->mem, 0, 0x2000, 0x2000, sys->disciple_rom);
+        } else {
+            mem_map_rom(&sys->mem, 0, 0x0000, 0x2000, sys->disciple_rom);
+            mem_map_ram(&sys->mem, 0, 0x2000, 0x2000, sys->disciple_ram);
+        }
     }
     if (sys->didaktik_enabled && sys->didaktik_paged) {
         mem_map_rom(&sys->mem, 0, 0x0000, 0x3800, sys->didaktik_rom);
@@ -3611,9 +3653,6 @@ static void _zx_reapply_paged_overlays(zx_t* sys) {
     if (sys->opus_enabled && sys->opus_paged) {
         mem_map_rom(&sys->mem, 0, 0x0000, 0x2000, sys->opus_rom);
         mem_map_ram(&sys->mem, 0, 0x2000, 0x0800, sys->opus_ram);
-    }
-    if (sys->interface1_paged) {
-        _zx_interface1_page(sys);
     }
     if (sys->beta_enabled && sys->beta_paged) {
         mem_map_rom(&sys->mem, 0, 0x0000, 0x4000, sys->beta_rom);
@@ -3649,8 +3688,11 @@ static void _zx_init_memory_map(zx_t* sys) {
 }
 
 static void _zx_plusd_page(zx_t* sys) {
-    if (sys->plusd_enabled && !sys->plusd_paged) {
+    if (sys->plusd_enabled) {
         sys->plusd_paged = true;
+        /* Rebuild even when already paged: another overlay (Interface 1
+           mirrors its ROM over 0000h-3FFFh when it pages in) may have
+           overwritten the map since the last page-in. */
         _zx_init_memory_map(sys);
     }
 }
@@ -3663,7 +3705,7 @@ static void _zx_plusd_unpage(zx_t* sys) {
 }
 
 static void _zx_disciple_page(zx_t* sys) {
-    if (sys->disciple_enabled && !sys->disciple_paged) {
+    if (sys->disciple_enabled) {
         sys->disciple_paged = true;
         _zx_init_memory_map(sys);
     }
@@ -4166,6 +4208,7 @@ uint32_t zx_save_snapshot(zx_t* sys, zx_t* dst) {
        machine keeps its configuration (restored again on load). */
     dst->plusd_paged = false;
     dst->disciple_paged = false;
+    dst->disciple_swapped = false;
     dst->beta_paged = false;
     dst->didaktik_paged = false;
     dst->opus_paged = false;

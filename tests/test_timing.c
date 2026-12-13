@@ -699,6 +699,37 @@ static void test_uspeech_unpage_overlays(void)
     zx_discard(&machine);
 }
 
+/* DISCiPLE paging maps its ROM at 0000-1FFF and RAM at 2000-3FFF, and
+   unpaging restores the Spectrum ROM. */
+static void test_disciple_paging(void)
+{
+    uint8_t rom[0x4000] = {0};
+    uint8_t disciple_rom[0x2000] = {0};
+    uint8_t disciple_ram[0x2000] = {0};
+    zx_t machine;
+    zx_desc_t desc = {0};
+    rom[0] = 0x11;
+    disciple_rom[0] = 0xD5;
+    disciple_rom[0x1FFF] = 0x5D;
+    disciple_ram[0] = 0xA5;
+    desc.type = ZX_TYPE_48K;
+    desc.expansion.disciple_enabled = true;
+    desc.expansion.disciple_rom = (chips_range_t){ disciple_rom, sizeof(disciple_rom) };
+    desc.expansion.disciple_ram = (chips_range_t){ disciple_ram, sizeof(disciple_ram) };
+    desc.roms.zx48k = (chips_range_t){ rom, sizeof(rom) };
+    zx_init(&machine, &desc);
+    CHECK(mem_rd(&machine.mem, 0) == 0x11);
+    _zx_disciple_page(&machine);
+    CHECK(machine.disciple_paged);
+    CHECK(mem_rd(&machine.mem, 0) == 0xD5);
+    CHECK(mem_rd(&machine.mem, 0x1FFF) == 0x5D);
+    CHECK(mem_rd(&machine.mem, 0x2000) == 0xA5);
+    _zx_disciple_unpage(&machine);
+    CHECK(!machine.disciple_paged);
+    CHECK(mem_rd(&machine.mem, 0) == 0x11);
+    zx_discard(&machine);
+}
+
 /* SP0256: busy pulses briefly at each sustained-tail repeat, and the
    voiced impulse fires exactly once per pitch cycle even when the
    pitch scale moves mid-cycle. */
@@ -944,6 +975,7 @@ int main(void)
     test_classic_ay_port_a();
     test_uspeech_mirror();
     test_uspeech_unpage_overlays();
+    test_disciple_paging();
     test_sp0256_tail_and_impulse();
     test_z80_quickload_hardening();
 

@@ -95,6 +95,8 @@ enum
     APP_MENU_TAPE_OPEN = 1025,
     APP_MENU_NEXT_SD2_OPEN = 1026,
     APP_MENU_NEXT_SD2_EJECT = 1027,
+    APP_MENU_DISK_MGT_PLUSD = 1028,
+    APP_MENU_DISK_MGT_DISCIPLE = 1029,
     APP_MENU_IF1_BAUD_BASE = 1030,
     APP_MENU_SOUND_MUTE = 1101,
     APP_MENU_SOUND_FULLER_AY = 1102,
@@ -562,6 +564,9 @@ struct RomSelection
     char multiface3_rom[MAX_PATH];
     char plusd_rom[MAX_PATH];
     char disciple_rom[MAX_PATH];
+    /* MGT interface chosen on the command line: -1 = none (use the saved
+       menu choice), 0 = +D, 1 = DISCiPLE. */
+    int mgt_interface;
     bool has_multiface1_rom;
     bool has_multiface128_rom;
     bool has_multiface3_rom;
@@ -665,6 +670,9 @@ struct AppState
     bool covox_enabled;
     bool uspeech_enabled;
     bool multiface_enabled;
+    /* Selected MGT disk interface for MGT/IMG images: false = +D,
+       true = DISCiPLE. Falls back to whichever ROM is present. */
+    bool disciple_interface;
     bool host_networking_enabled;
     uint8_t mouse_x;
     uint8_t mouse_y;
@@ -1314,6 +1322,15 @@ static HMENU app_create_menu(void)
     AppendMenuA(disk_menu, MF_STRING, APP_MENU_DISK2_EJECT, "Eject Drive 2");
     AppendMenuA(disk_menu, MF_SEPARATOR, 0, NULL);
     AppendMenuA(disk_menu, MF_STRING, APP_MENU_DISK_NEW, "&Create Blank +3 Disk...");
+    {
+        HMENU mgt_menu = CreatePopupMenu();
+        if (mgt_menu != NULL)
+        {
+            AppendMenuA(mgt_menu, MF_STRING, APP_MENU_DISK_MGT_PLUSD, "&+D");
+            AppendMenuA(mgt_menu, MF_STRING, APP_MENU_DISK_MGT_DISCIPLE, "&DISCiPLE");
+            AppendMenuA(disk_menu, MF_POPUP, (UINT_PTR)mgt_menu, "&MGT Interface");
+        }
+    }
     AppendMenuA(disk_menu, MF_SEPARATOR, 0, NULL);
     AppendMenuA(disk_menu, MF_STRING, APP_MENU_NEXT_SD_OPEN, "Open Next SD Card Image...");
     AppendMenuA(disk_menu, MF_STRING, APP_MENU_NEXT_SD2_OPEN, "Open Next Second SD Card Image...");
@@ -1452,15 +1469,42 @@ static bool app_disk_controller_available(const Spectrum *spec, DskInterface con
 }
 
 /* Keep expansion ROMs with overlapping ports or address ranges from
-   answering cycles intended for the selected drive. A reset follows. */
-static void app_select_disk_controller(zx_t *machine, DskInterface controller)
+   answering cycles intended for the selected drive. A reset follows.
+   The MGT entry selects +D or DISCiPLE per the menu choice, falling back
+   to whichever ROM is actually loaded. */
+static void app_select_disk_controller(zx_t *machine, DskInterface controller, bool disciple_interface,
+                                       bool interface1_rom_loaded)
 {
-    machine->plusd_enabled = controller == DSK_INTERFACE_MGT && machine->plusd_rom != NULL;
-    machine->disciple_enabled = controller == DSK_INTERFACE_MGT &&
-        !machine->plusd_enabled && machine->disciple_rom != NULL;
+    const bool disciple = disciple_interface && machine->disciple_rom != NULL;
+    machine->disciple_enabled = controller == DSK_INTERFACE_MGT && disciple;
+    machine->plusd_enabled = controller == DSK_INTERFACE_MGT && !disciple &&
+        machine->plusd_rom != NULL;
     machine->beta_enabled = controller == DSK_INTERFACE_BETA && machine->beta_rom != NULL;
     machine->didaktik_enabled = controller == DSK_INTERFACE_DIDAKTIK && machine->didaktik_rom != NULL;
     machine->opus_enabled = controller == DSK_INTERFACE_OPUS && machine->opus_rom != NULL;
+    /* A real +D cannot coexist with Interface 1 (no pass-through), and
+       GDOS emulates Interface 1 services itself on DISCiPLE. Keep the
+       shadow ROMs from fighting over RST 08 while an MGT disk is in. */
+    machine->interface1_enabled = interface1_rom_loaded &&
+        machine->type != ZX_TYPE_PLUS2A && machine->type != ZX_TYPE_PLUS3 &&
+        controller != DSK_INTERFACE_MGT;
+}
+
+/* Applies the MGT menu choice to the live machine without disturbing the
+   other disk controllers or resetting a running program. The chosen
+   interface stays inactive while another controller's disk is inserted. */
+static void app_apply_mgt_interface(AppState *app)
+{
+    zx_t *machine = &app->spec.machine;
+    const bool mgt_active = !app->disk.inserted ||
+        app->disk.controller == DSK_INTERFACE_MGT;
+    machine->disciple_enabled = mgt_active && app->disciple_interface &&
+        machine->disciple_rom != NULL;
+    machine->plusd_enabled = mgt_active && !machine->disciple_enabled &&
+        machine->plusd_rom != NULL;
+    machine->interface1_enabled = app->spec.interface1_rom_loaded &&
+        machine->type != ZX_TYPE_PLUS2A && machine->type != ZX_TYPE_PLUS3 &&
+        !(app->disk.inserted && app->disk.controller == DSK_INTERFACE_MGT);
 }
 
 static bool app_load_disk2_file(AppState *app, const char *path,
@@ -1535,6 +1579,8 @@ static const UINT app_classic_only_commands[] = {
     APP_MENU_DISK2_OPEN,
     APP_MENU_DISK2_SAVE,
     APP_MENU_DISK2_EJECT,
+    APP_MENU_DISK_MGT_PLUSD,
+    APP_MENU_DISK_MGT_DISCIPLE,
     APP_MENU_MACHINE_MULTIFACE,
     APP_MENU_MACHINE_MULTIFACE_NMI,
     APP_MENU_MACHINE_CUSTOM_ROM,
@@ -1793,6 +1839,20 @@ static void app_update_runtime_menu(HWND hwnd, const AppState *app)
     CheckMenuItem(menu, APP_MENU_MACHINE_MULTIFACE, MF_BYCOMMAND | (app->multiface_enabled ? MF_CHECKED : MF_UNCHECKED));
     EnableMenuItem(menu, APP_MENU_MACHINE_MULTIFACE, MF_BYCOMMAND | (app->machine_kind == APP_MACHINE_CLASSIC && (app->spec.multiface_rom_loaded || app->spec.machine.multiface_16k_ram_mode) ? MF_ENABLED : MF_GRAYED));
     EnableMenuItem(menu, APP_MENU_MACHINE_MULTIFACE_NMI, MF_BYCOMMAND | (app->machine_kind == APP_MACHINE_CLASSIC && app->multiface_enabled && (app->spec.multiface_rom_loaded || app->spec.machine.multiface_16k_ram_mode) ? MF_ENABLED : MF_GRAYED));
+    {
+        const bool classic = app->machine_kind == APP_MACHINE_CLASSIC;
+        const bool disciple = app->disciple_interface && app->spec.disciple_rom_loaded;
+        CheckMenuRadioItem(
+            menu,
+            APP_MENU_DISK_MGT_PLUSD,
+            APP_MENU_DISK_MGT_DISCIPLE,
+            disciple ? APP_MENU_DISK_MGT_DISCIPLE : APP_MENU_DISK_MGT_PLUSD,
+            MF_BYCOMMAND);
+        EnableMenuItem(menu, APP_MENU_DISK_MGT_PLUSD,
+            MF_BYCOMMAND | (classic && app->spec.plusd_rom_loaded ? MF_ENABLED : MF_GRAYED));
+        EnableMenuItem(menu, APP_MENU_DISK_MGT_DISCIPLE,
+            MF_BYCOMMAND | (classic && app->spec.disciple_rom_loaded ? MF_ENABLED : MF_GRAYED));
+    }
     CheckMenuItem(
         menu,
         APP_MENU_MACHINE_HOST_NETWORKING,
@@ -3533,7 +3593,8 @@ static bool app_insert_loaded_disk(
     app_release_all_keys(app);
     app_audio_flush(app);
     app_stop_tape(app);
-    app_select_disk_controller(&app->spec.machine, loaded->controller);
+    app_select_disk_controller(&app->spec.machine, loaded->controller, app->disciple_interface,
+                               app->spec.interface1_rom_loaded);
     dsk_discard(&app->disk);
     app->disk = *loaded;
     dsk_init(loaded);
@@ -3611,6 +3672,7 @@ static void app_eject_disk(HWND hwnd, AppState *app)
 {
     dsk_discard(&app->disk);
     spectrum_notify_disk_changed(&app->spec);
+    app_apply_mgt_interface(app);
     app_update_disk_menu(hwnd, false, false);
 }
 
@@ -5856,7 +5918,8 @@ static void app_switch_model(HWND hwnd, AppState *app, SpectrumModel model)
     app_rewind_clear(app);
     if (app->disk.inserted && app_disk_controller_available(&app->spec, app->disk.controller))
     {
-        app_select_disk_controller(&app->spec.machine, app->disk.controller);
+        app_select_disk_controller(&app->spec.machine, app->disk.controller, app->disciple_interface,
+                                   app->spec.interface1_rom_loaded);
         spectrum_reset(&app->spec);
         app_apply_joystick_mask(app);
     }
@@ -7420,6 +7483,39 @@ static LRESULT CALLBACK app_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
                     app_rewind_clear(app);
                 }
                 return 0;
+            case APP_MENU_DISK_MGT_PLUSD:
+            case APP_MENU_DISK_MGT_DISCIPLE:
+                if (app->machine_kind == APP_MACHINE_CLASSIC)
+                {
+                    const bool disciple = LOWORD(wparam) == APP_MENU_DISK_MGT_DISCIPLE;
+                    if ((disciple ? app->spec.disciple_rom_loaded : app->spec.plusd_rom_loaded) &&
+                        app->disciple_interface != disciple)
+                    {
+                        app_autotype_clear(app);
+                        app_release_all_keys(app);
+                        app_audio_flush(app);
+                        app->disciple_interface = disciple;
+                        app_save_toggle("disciple_interface", disciple);
+                        if (app->disk.inserted &&
+                            app->disk.controller == DSK_INTERFACE_MGT)
+                        {
+                            /* The DOS in RAM belongs to the other interface. */
+                            app_select_disk_controller(
+                                &app->spec.machine, DSK_INTERFACE_MGT, disciple,
+                                app->spec.interface1_rom_loaded);
+                            spectrum_notify_disk_changed(&app->spec);
+                            spectrum_reset(&app->spec);
+                            app_apply_joystick_mask(app);
+                            app_rewind_clear(app);
+                        }
+                        else
+                        {
+                            app_apply_mgt_interface(app);
+                        }
+                    }
+                }
+                app_update_runtime_menu(hwnd, app);
+                return 0;
             case APP_MENU_MACHINE_NEXT_NMI:
                 if (app->machine_kind == APP_MACHINE_NEXT)
                     next_machine_press_nmi(&app->next);
@@ -7881,7 +7977,9 @@ static bool app_parse_args(
     const char **rom_a,
     const char **rom_b,
     const char **media_path,
-    const char **media_path2)
+    const char **media_path2,
+    bool *disciple_interface,
+    bool *disciple_explicit)
 {
     *model = SPECTRUM_MODEL_48K;
     *model_explicit = false;
@@ -7889,6 +7987,8 @@ static bool app_parse_args(
     *rom_b = NULL;
     *media_path = NULL;
     *media_path2 = NULL;
+    *disciple_interface = false;
+    *disciple_explicit = false;
 
     for (int i = 1; i < argc; ++i)
     {
@@ -7934,6 +8034,18 @@ static bool app_parse_args(
         {
             *model = SPECTRUM_MODEL_48K;
             *model_explicit = true;
+            continue;
+        }
+        if (strcmp(argv[i], "--disciple") == 0)
+        {
+            *disciple_interface = true;
+            *disciple_explicit = true;
+            continue;
+        }
+        if (strcmp(argv[i], "--plusd") == 0)
+        {
+            *disciple_interface = false;
+            *disciple_explicit = true;
             continue;
         }
         extension = strrchr(argv[i], '.');
@@ -8021,6 +8133,7 @@ static void app_print_usage(void)
     fprintf(stderr, "  zx-spectrum.exe --plus3 <plus3-combined-64k.rom>\n");
     fprintf(stderr, "  zx-spectrum.exe <media-file>\n");
     fprintf(stderr, "  zx-spectrum.exe --disk2=<media-file>\n");
+    fprintf(stderr, "  zx-spectrum.exe --plusd|--disciple\n");
     fprintf(stderr, "  zx-spectrum.exe\n");
     fprintf(stderr, "\nAutodetects ROM images in the roms folder.\n");
 }
@@ -8818,6 +8931,7 @@ static bool app_load_model_roms(
         return false;
     }
 
+    app_apply_mgt_interface(app);
     app->spec.machine.disk_format_track = app_disk_format_track;
     app->spec.machine.tape_output = app_tape_record_edge;
     app->spec.machine.microdrive_raw_flags = microdrive_raw_flags;
@@ -9070,6 +9184,8 @@ static bool app_resolve_roms(
 {
     SpectrumModel model;
     bool model_explicit;
+    bool disciple_interface;
+    bool disciple_explicit;
     const char *rom_a = NULL;
     const char *rom_b = NULL;
     RomSet *target_set;
@@ -9083,7 +9199,9 @@ static bool app_resolve_roms(
             &rom_a,
             &rom_b,
             media_path,
-            media_path2))
+            media_path2,
+            &disciple_interface,
+            &disciple_explicit))
     {
         snprintf(error_buffer, error_buffer_size,
                  "Invalid command line. Use --help for supported ROM and media forms.");
@@ -9101,6 +9219,7 @@ static bool app_resolve_roms(
 
     ZeroMemory(selection, sizeof(*selection));
     selection->model = model;
+    selection->mgt_interface = disciple_explicit ? (disciple_interface ? 1 : 0) : -1;
     if (app_find_rom(rom_path, sizeof(rom_path), "Interface1-v2.rom"))
     {
         snprintf(selection->interface1_rom, sizeof(selection->interface1_rom), "%s", rom_path);
@@ -9272,6 +9391,7 @@ int main(int argc, char **argv)
     bool saved_covox_enabled = false;
     bool saved_uspeech_enabled = false;
     bool saved_multiface_enabled = false;
+    bool saved_disciple_interface = false;
     bool has_saved_model;
     bool has_saved_tape_autoload;
     bool has_saved_fast_tape_loading;
@@ -9286,6 +9406,7 @@ int main(int argc, char **argv)
     bool has_saved_covox_enabled;
     bool has_saved_uspeech_enabled;
     bool has_saved_multiface_enabled;
+    bool has_saved_disciple_interface;
     char rom_error[512] = {0};
     INITCOMMONCONTROLSEX common_controls;
     ZeroMemory(&selection, sizeof(selection));
@@ -9312,6 +9433,8 @@ int main(int argc, char **argv)
         app_load_saved_toggle("uspeech", &saved_uspeech_enabled);
     has_saved_multiface_enabled =
         app_load_saved_toggle("multiface", &saved_multiface_enabled);
+    has_saved_disciple_interface =
+        app_load_saved_toggle("disciple_interface", &saved_disciple_interface);
     if (!app_resolve_roms(
             argc,
             argv,
@@ -9372,6 +9495,11 @@ int main(int argc, char **argv)
     app.multiface_enabled = has_saved_multiface_enabled
                                 ? saved_multiface_enabled
                                 : false;
+    app.disciple_interface = selection.mgt_interface >= 0
+                                 ? selection.mgt_interface == 1
+                                 : (has_saved_disciple_interface
+                                        ? saved_disciple_interface
+                                        : false);
     app.host_networking_enabled = false;
     app_load_saved_toggle("next_host_networking",
                           &app.host_networking_enabled);
