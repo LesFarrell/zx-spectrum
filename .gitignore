@@ -5,6 +5,7 @@ src/*.tap
 src/examples/*.tap
 src/*.mdr
 src/*.o
+*.obj
 src/*.res
 src/*.pdb
 src/*.exe
