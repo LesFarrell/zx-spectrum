@@ -1,0 +1,322 @@
+/* Assembler and debugger-logic tests. Both implementations live inside
+   main.c (assembler_core.c and debugger.c are included translation
+   units sharing its statics), so this test includes main.c directly
+   with WinMain renamed out of the way and exercises the static entry
+   points: app_assemble_source for the assembler and the condition /
+   breakpoint parsers for the debugger. */
+#define WinMain app_test_unused_winmain
+#define main app_test_unused_main
+#include "../src/main.c"
+#undef main
+#undef WinMain
+
+#include <stdio.h>
+
+static int failures;
+
+#define CHECK(condition) do { \
+    if (!(condition)) { \
+        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #condition); \
+        ++failures; \
+    } \
+} while (0)
+
+static AppState test_app;
+
+/* Assembles `source` at `org` into `output` (caller frees via
+   app_assembler_free_binary_output). Returns success. */
+static bool assemble_text(const char *source, uint16_t org,
+                          AssemblerBinaryOutput *output, char *status, size_t status_size)
+{
+    AssemblerPreparedSource prepared = {0};
+    /* app_assemble_source duplicates the text internally. */
+    prepared.text = (char *)source;
+    prepared.text_length = strlen(source);
+    memset(output, 0, sizeof(*output));
+    return app_assemble_source(&test_app, org, &prepared, false, output,
+                               status, status_size);
+}
+
+static void expect_bytes(const char *source, uint16_t org,
+                         const uint8_t *expected, size_t expected_size)
+{
+    AssemblerBinaryOutput output;
+    char status[256] = {0};
+    const bool ok = assemble_text(source, org, &output, status, sizeof(status));
+    if (!ok)
+        fprintf(stderr, "assemble failed: %s\nsource:\n%s\n", status, source);
+    CHECK(ok);
+    CHECK(output.length == expected_size);
+    if (ok && output.length == expected_size)
+        CHECK(memcmp(output.bytes, expected, expected_size) == 0);
+    CHECK(output.start_address == org);
+    app_assembler_free_binary_output(&output);
+}
+
+static void test_assembler(void)
+{
+    /* Basic instruction, label and forward JR branch. */
+    {
+        static const uint8_t expected[] = {0x3E, 0x42, 0x18, 0x02, 0x00, 0x00, 0x76};
+        expect_bytes("ORG $8000\n"
+                     "LD A,$42\n"
+                     "JR done\n"
+                     "DB 0,0\n"
+                     "done: HALT\n",
+                     0x8000, expected, sizeof(expected));
+    }
+    /* Backward JR to a label (offset -2). */
+    {
+        static const uint8_t expected[] = {0x18, 0xFE};
+        expect_bytes("ORG $8000\n"
+                     "loop: JR loop\n",
+                     0x8000, expected, sizeof(expected));
+    }
+    /* EQU constants and simple expressions. */
+    {
+        static const uint8_t expected[] = {0x3E, 0x12, 0xC6, 0x01};
+        expect_bytes("ORG $8000\n"
+                     "VAL EQU $10\n"
+                     "LD A,VAL+2\n"
+                     "ADD A,1\n",
+                     0x8000, expected, sizeof(expected));
+    }
+    /* DB with a string literal and character literals. */
+    {
+        static const uint8_t expected[] = {0x41, 0x42, 0x00, 0x43, 0x0A};
+        expect_bytes("ORG $8000\n"
+                     "DB \"AB\",0,'C',10\n",
+                     0x8000, expected, sizeof(expected));
+    }
+    /* Z80N extensions: NEXTREG (ED 91 nn,n and ED 92 nn) and PIXELDN. */
+    {
+        static const uint8_t expected[] = {0xED, 0x91, 0x14, 0x42, 0xED, 0x92, 0x14, 0xED, 0x93};
+        expect_bytes("ORG $8000\n"
+                     "NEXTREG $14,$42\n"
+                     "NEXTREG $14,A\n"
+                     "PIXELDN\n",
+                     0x8000, expected, sizeof(expected));
+    }
+    /* DEFS reserves zero-filled bytes; DS with fill. */
+    {
+        static const uint8_t expected[] = {0x00, 0x00, 0x00, 0xFF, 0xFF};
+        expect_bytes("ORG $8000\n"
+                     "DEFS 3\n"
+                     "DB $FF\n"
+                     "DS 1,$FF\n",
+                     0x8000, expected, sizeof(expected));
+    }
+    /* Undefined label is an error naming the line. */
+    {
+        AssemblerBinaryOutput output;
+        char status[256] = {0};
+        CHECK(!assemble_text("ORG $8000\nJR missing\n", 0x8000, &output, status, sizeof(status)));
+        CHECK(status[0] != '\0');
+        app_assembler_free_binary_output(&output);
+    }
+    /* Unknown mnemonic is an error. */
+    {
+        AssemblerBinaryOutput output;
+        char status[256] = {0};
+        CHECK(!assemble_text("ORG $8000\nFROBNICATE A\n", 0x8000, &output, status, sizeof(status)));
+        CHECK(status[0] != '\0');
+        app_assembler_free_binary_output(&output);
+    }
+    /* TAP writing: two-block CODE file whose header checksum validates. */
+    {
+        static const uint8_t code[] = {0x3E, 0x42, 0x76};
+        const char *path = "build/tests/assembler-out.tap";
+        char error[256] = {0};
+        uint8_t file_data[128];
+        size_t file_size = 0;
+        FILE *file;
+        CHECK(app_assembler_write_tap_file(path, 0x8000, code, sizeof(code), error, sizeof(error)));
+        file = fopen(path, "rb");
+        CHECK(file != NULL);
+        if (file != NULL)
+        {
+            uint8_t checksum = 0;
+            size_t i;
+            file_size = fread(file_data, 1, sizeof(file_data), file);
+            fclose(file);
+            /* Header block: length 19, flag 0, type 3 (CODE), start 8000h. */
+            CHECK(file_size > 21);
+            CHECK(file_data[0] == 19 && file_data[1] == 0);
+            CHECK(file_data[2] == 0);              /* flag byte */
+            CHECK(file_data[3] == 3);              /* CODE */
+            CHECK(file_data[14] == 3 && file_data[15] == 0);
+            CHECK(file_data[16] == 0x00 && file_data[17] == 0x80);
+            for (i = 2; i < 20; ++i)
+                checksum ^= file_data[i];
+            CHECK(checksum == file_data[20]);
+            /* Data block follows: length 5 (flag + code), flag 0xFF, code, checksum. */
+            CHECK(file_data[21] == 5 && file_data[22] == 0);
+            CHECK(file_data[23] == 0xFF);
+            CHECK(file_data[24] == 0x3E && file_data[25] == 0x42 && file_data[26] == 0x76);
+            CHECK((uint8_t)(0xFF ^ 0x3E ^ 0x42 ^ 0x76) == file_data[27]);
+            CHECK(file_size == 28);
+        }
+        remove(path);
+    }
+}
+
+static void test_debugger_numbers(void)
+{
+    int value = 0;
+    CHECK(app_debug_parse_number("8000", &value) && value == 0x8000);
+    CHECK(app_debug_parse_number("#127", &value) && value == 127);
+    CHECK(app_debug_parse_number("$7F", &value) && value == 0x7F);
+    CHECK(app_debug_parse_number("%1010", &value) && value == 10);
+    CHECK(app_debug_parse_number("7Fh", &value) && value == 0x7F);
+    CHECK(app_debug_parse_number("0x10", &value) && value == 0x10);
+    CHECK(app_debug_parse_number("FE", &value) && value == 0xFE);
+    CHECK(!app_debug_parse_number("", &value));
+    CHECK(!app_debug_parse_number("#", &value));
+    CHECK(!app_debug_parse_number("xyz", &value));
+    CHECK(!app_debug_parse_number("12xz", &value));
+}
+
+static bool eval_long(const char *text, uint16_t pc, long *result)
+{
+    char error[128] = {0};
+    return app_debug_evaluate(&test_app, text, pc, 0x9000, 0xAB, result, error, sizeof(error));
+}
+
+static void test_debugger_expressions(void)
+{
+    long result = 0;
+    char error[256] = {0};
+    memset(&test_app, 0, sizeof(test_app));
+    spectrum_init(&test_app.spec, SPECTRUM_MODEL_48K);
+    if (!spectrum_load_roms(&test_app.spec, "redist/roms/48.rom", NULL, error, sizeof(error)))
+    {
+        fprintf(stderr, "debugger test setup failed: %s\n", error);
+        CHECK(false);
+        return;
+    }
+    test_app.spec.machine.cpu.a = 0x42;
+    test_app.spec.machine.cpu.f = 0x2C;
+    test_app.spec.machine.cpu.bc = 0x1234;
+    test_app.spec.machine.cpu.hl = 0x8000;
+    mem_wr(&test_app.spec.machine.mem, 0x9000, 0xAB);
+    mem_wr(&test_app.spec.machine.mem, 0x9001, 0xCD);
+
+    CHECK(eval_long("A==42", 0x8000, &result) && result == 1);
+    CHECK(eval_long("A==43", 0x8000, &result) && result == 0);
+    CHECK(eval_long("A+1==43", 0x8000, &result) && result == 1);
+    CHECK(eval_long("BC==1234", 0x8000, &result) && result == 1);
+    CHECK(eval_long("HL==8000", 0x8000, &result) && result == 1);
+    CHECK(eval_long("PC==8000", 0x8000, &result) && result == 1);
+    CHECK(eval_long("PEEK(9000)==AB", 0x8000, &result) && result == 1);
+    CHECK(eval_long("DPEEK(9000)==CDAB", 0x8000, &result) && result == 1);
+    CHECK(eval_long("ADDR==9000 && VALUE==AB", 0x8000, &result) && result == 1);
+    CHECK(eval_long("NR(14)==0", 0x8000, &result) && result == 1); /* classic: NR reads 0 */
+    CHECK(eval_long("(A+2)*2==88", 0x8000, &result) && result == 1);
+    CHECK(eval_long("14+28==3C", 0x8000, &result) && result == 1); /* hex arithmetic */
+    CHECK(eval_long("ZF==0 && CF==0", 0x8000, &result) && result == 1);
+    CHECK(!eval_long("A +", 0x8000, &result));
+    CHECK(!eval_long("NOSUCHREG", 0x8000, &result));
+    CHECK(!eval_long("1/0", 0x8000, &result));
+    CHECK(!eval_long("A==42 junk", 0x8000, &result));
+}
+
+static void test_debugger_points(void)
+{
+    AppDebugPoint point;
+    char error[256] = {0};
+    char text[128];
+
+    CHECK(app_debug_parse_point("bp 8000", &point, error, sizeof(error)));
+    CHECK(point.kind == APP_DEBUG_POINT_EXEC && point.start == 0x8000 && point.end == 0x8000);
+    CHECK(point.enabled && point.value < 0 && point.hit_target == 1);
+    CHECK(app_debug_point_covers(&point, 0x8000));
+    CHECK(!app_debug_point_covers(&point, 0x8001));
+    app_debug_format_point(&point, text, sizeof(text));
+    CHECK(strcmp(text, "bp 8000") == 0);
+
+    CHECK(app_debug_parse_point("bw 9000-9FFF =42", &point, error, sizeof(error)));
+    CHECK(point.kind == APP_DEBUG_POINT_WRITE && point.start == 0x9000 && point.end == 0x9FFF);
+    CHECK(point.value == 0x42);
+    CHECK(app_debug_point_covers(&point, 0x9ABC));
+
+    /* Port breakpoints with a byte range match the low port byte. */
+    CHECK(app_debug_parse_point("bo FE", &point, error, sizeof(error)));
+    CHECK(point.kind == APP_DEBUG_POINT_OUT && point.end == 0xFE);
+    CHECK(app_debug_point_covers(&point, 0x12FE));
+    CHECK(!app_debug_point_covers(&point, 0x12FF));
+
+    CHECK(app_debug_parse_point("bp 8000 if A==42", &point, error, sizeof(error)));
+    CHECK(strcmp(point.condition, "A==42") == 0);
+
+    CHECK(app_debug_parse_point("bp 8000 hits 3 off", &point, error, sizeof(error)));
+    CHECK(point.hit_target == 3 && !point.enabled);
+
+    CHECK(!app_debug_parse_point("xx 8000", &point, error, sizeof(error)));
+    CHECK(!app_debug_parse_point("bp ZZZZ", &point, error, sizeof(error)));
+    CHECK(!app_debug_parse_point("bp", &point, error, sizeof(error)));
+    CHECK(!app_debug_parse_point("bp 9000-8000", &point, error, sizeof(error)));
+}
+
+static void test_debugger_disassembly(void)
+{
+    char error[256] = {0};
+    char text[64];
+    uint16_t length = 0;
+    static const struct {
+        uint16_t address;
+        const char *expected;
+        uint16_t expected_length;
+    } cases[] = {
+        {0x8000, "LD A,42h", 2},
+        {0x8002, "JR 8002h", 2},
+        {0x8004, "LDIR", 2},
+        {0x8006, "BIT 0,(IX+2)", 4},
+        {0x800A, "JP (HL)", 1},
+        {0x800B, "LD BC,1234h", 3},
+    };
+    memset(&test_app, 0, sizeof(test_app));
+    spectrum_init(&test_app.spec, SPECTRUM_MODEL_48K);
+    if (!spectrum_load_roms(&test_app.spec, "redist/roms/48.rom", NULL, error, sizeof(error)))
+    {
+        fprintf(stderr, "disassembly test setup failed: %s\n", error);
+        CHECK(false);
+        return;
+    }
+    mem_wr(&test_app.spec.machine.mem, 0x8000, 0x3E);
+    mem_wr(&test_app.spec.machine.mem, 0x8001, 0x42);
+    mem_wr(&test_app.spec.machine.mem, 0x8002, 0x18);
+    mem_wr(&test_app.spec.machine.mem, 0x8003, 0xFE);
+    mem_wr(&test_app.spec.machine.mem, 0x8004, 0xED);
+    mem_wr(&test_app.spec.machine.mem, 0x8005, 0xB0);
+    mem_wr(&test_app.spec.machine.mem, 0x8006, 0xDD);
+    mem_wr(&test_app.spec.machine.mem, 0x8007, 0xCB);
+    mem_wr(&test_app.spec.machine.mem, 0x8008, 0x02);
+    mem_wr(&test_app.spec.machine.mem, 0x8009, 0x46);
+    mem_wr(&test_app.spec.machine.mem, 0x800A, 0xE9);
+    mem_wr(&test_app.spec.machine.mem, 0x800B, 0x01);
+    mem_wr(&test_app.spec.machine.mem, 0x800C, 0x34);
+    mem_wr(&test_app.spec.machine.mem, 0x800D, 0x12);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i)
+    {
+        app_debug_decode_instruction_partial(&test_app, cases[i].address,
+                                             text, sizeof(text), &length);
+        if (strcmp(text, cases[i].expected) != 0 || length != cases[i].expected_length)
+            fprintf(stderr, "decode %04X: got '%s' (%u) expected '%s' (%u)\n",
+                    cases[i].address, text, length,
+                    cases[i].expected, cases[i].expected_length);
+        CHECK(strcmp(text, cases[i].expected) == 0);
+        CHECK(length == cases[i].expected_length);
+    }
+}
+
+int main(void)
+{
+    test_assembler();
+    test_debugger_numbers();
+    test_debugger_expressions();
+    test_debugger_points();
+    test_debugger_disassembly();
+    if (failures == 0)
+        puts("Assembler and debugger checks passed.");
+    return failures != 0;
+}

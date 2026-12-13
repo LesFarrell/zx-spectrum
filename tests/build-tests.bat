@@ -65,6 +65,13 @@ if errorlevel 1 goto :build_failed
 build\tests\next-sd-folder-tests.exe
 set "RESULT=%ERRORLEVEL%"
 del /q build\tests\next-sd-folder-tests.exe build\tests\next_sd_folder_test.obj build\tests\next_sd_folder.obj build\tests\ff.obj build\tests\ffunicode.obj 2>nul
+if not "%RESULT%"=="0" goto :finished
+cl /nologo /std:c11 /W4 /wd4324 /wd4702 /D_CRT_SECURE_NO_WARNINGS /I src /I third_party /I third_party\chips /I third_party\scintilla\include /I third_party\fatfs /Fo:build\tests\ /Fe:build\tests\assembler-debugger-tests.exe tests\test_assembler_debugger.c src\spectrum.c src\file_util.c src\next_machine.c src\next_dma.c src\next_copper.c src\next_sprite.c src\next_sd.c src\next_sd_folder.c src\next_rtc.c src\next_wifi.c src\szx_inflate.c src\zip.c third_party\fatfs\ff.c third_party\fatfs\ffunicode.c src\disk.c src\wd1772.c src\microdrive.c src\tape.c gdi32.lib comdlg32.lib comctl32.lib shell32.lib user32.lib winmm.lib ws2_32.lib iphlpapi.lib secur32.lib crypt32.lib
+if errorlevel 1 goto :build_failed
+build\tests\assembler-debugger-tests.exe
+set "RESULT=%ERRORLEVEL%"
+del /q build\tests\assembler-debugger-tests.exe build\tests\test_assembler_debugger.obj build\tests\spectrum.obj build\tests\file_util.obj build\tests\next_machine.obj build\tests\next_dma.obj build\tests\next_copper.obj build\tests\next_sprite.obj build\tests\next_sd.obj build\tests\next_sd_folder.obj build\tests\next_rtc.obj build\tests\next_wifi.obj build\tests\szx_inflate.obj build\tests\zip.obj build\tests\ff.obj build\tests\ffunicode.obj build\tests\disk.obj build\tests\wd1772.obj build\tests\microdrive.obj build\tests\tape.obj 2>nul
+if not "%RESULT%"=="0" goto :finished
 if not defined ZX_ASAN goto :finished
 if not exist build\tests\asan mkdir build\tests\asan
 cl /nologo /std:c11 /W4 /wd4324 /wd4702 /D_CRT_SECURE_NO_WARNINGS /fsanitize=address /Od /Zi /I src /I third_party /I third_party\chips /Fo:build\tests\asan\ /Fe:build\tests\asan\core-tests.exe tests\test_core.c src\disk.c src\file_util.c src\microdrive.c src\szx_inflate.c src\tape.c src\wd1772.c src\zip.c user32.lib
