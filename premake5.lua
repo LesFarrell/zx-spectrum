@@ -33,6 +33,7 @@ project "zx-spectrum"
         "src/next_copper.c",
         "src/next_sprite.c",
         "src/next_sd.c",
+        "src/next_sd_folder.c",
         "src/next_rtc.c",
         "src/next_wifi.c",
         "src/szx_inflate.c",
