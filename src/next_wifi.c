@@ -1,6 +1,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <wlanapi.h>
 #include <iphlpapi.h>
 #include <icmpapi.h>
 #define SECURITY_WIN32
@@ -15,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdlib.h>
 #include <time.h>
 
 enum {
@@ -68,7 +70,12 @@ typedef struct NextWifiConnection {
     bool active;
     bool udp;
     bool server;
-    char type[4];
+    uint8_t udp_mode;
+    bool udp_peer_changed;
+    uint8_t tls_auth;
+    struct sockaddr_storage remote_addr;
+    int remote_addr_len;
+    char type[8];
     char host[256];
     char peer_host[64];
     char tls_name[256];
@@ -82,6 +89,7 @@ typedef struct NextWifiConnection {
 struct NextWifi {
     CRITICAL_SECTION lock;
     HANDLE wake_event;
+    HANDLE rx_space_event;
     HANDLE thread;
     HANDLE stop_event;
     bool enabled;
@@ -172,6 +180,49 @@ struct NextWifi {
     unsigned rfpower;
     unsigned ipv6;
     unsigned check_seq;
+    unsigned wifi_reconn_interval;
+    unsigned wifi_reconn_repeat;
+    unsigned ap_proto;
+    unsigned station_proto;
+    unsigned dhcp_ap_lease;
+    char dhcp_ap_start[16];
+    char dhcp_ap_end[16];
+    bool dhcp_ap_custom;
+    unsigned lapopt_reserved;
+    unsigned lapopt_print_mask;
+    int lapopt_rssi;
+    unsigned lapopt_auth_mask;
+    unsigned smart_type;
+    uint8_t ssl_auth[NEXT_WIFI_MAX_CONNECTIONS];
+    uint8_t ssl_pki[NEXT_WIFI_MAX_CONNECTIONS];
+    uint8_t ssl_ca[NEXT_WIFI_MAX_CONNECTIONS];
+    char ssl_cn[NEXT_WIFI_MAX_CONNECTIONS][65];
+    char ssl_alpn[NEXT_WIFI_MAX_CONNECTIONS][5][64];
+    unsigned ssl_alpn_count[NEXT_WIFI_MAX_CONNECTIONS];
+    char ssl_psk[NEXT_WIFI_MAX_CONNECTIONS][33];
+    char ssl_psk_hint[NEXT_WIFI_MAX_CONNECTIONS][33];
+    unsigned ssl_buffer_size;
+    unsigned ssl_enabled;
+    uint32_t systimestamp;
+    bool systimestamp_set;
+    unsigned syslog_enabled;
+    unsigned sleep_wake_source;
+    unsigned sleep_wake_param1;
+    unsigned sleep_wake_param2;
+    bool saved_translink;
+    char saved_translink_host[256];
+    unsigned saved_translink_port;
+    char saved_translink_type[8];
+    unsigned saved_translink_aux;
+    bool send_expanded;
+    bool send_escaped;
+    bool send_remote_valid;
+    struct sockaddr_storage send_remote;
+    int send_remote_len;
+    uint64_t transparent_last_tick;
+    uint64_t transparent_plus_tick;
+    uint64_t transparent_exit_tick;
+    bool transparent_exit_pending;
 
     SOCKET listener;
     bool server_enabled;
@@ -189,6 +240,10 @@ struct NextWifi {
     NextWifiConnection connections[NEXT_WIFI_MAX_CONNECTIONS];
 };
 
+static bool next_wifi_open_connection_ex(NextWifi *wifi, int id, const char *type, const char *host, unsigned port, unsigned local_port, unsigned keepalive, unsigned udp_mode);
+static void next_wifi_process_tx_byte(NextWifi *wifi, uint8_t value);
+static const char *next_wifi_next_token(const char *text, char *destination, size_t size);
+static bool next_wifi_stopping(const NextWifi *wifi);
 static void next_wifi_close_connection(NextWifiConnection *connection);
 static void next_wifi_close_listener(NextWifi *wifi);
 static void next_wifi_worker_reset(NextWifi *wifi);
@@ -307,6 +362,60 @@ static void next_wifi_worker_reset(NextWifi *wifi)
     wifi->check_seq = 0;
     wifi->server_max_connections = NEXT_WIFI_MAX_CONNECTIONS;
     wifi->server_timeout = 180;
+    wifi->wifi_reconn_interval = 0;
+    wifi->wifi_reconn_repeat = 0;
+    wifi->ap_proto = 3;
+    wifi->station_proto = 3;
+    wifi->dhcp_ap_lease = 120;
+    snprintf(wifi->dhcp_ap_start, sizeof(wifi->dhcp_ap_start), "%s", "192.168.4.2");
+    snprintf(wifi->dhcp_ap_end, sizeof(wifi->dhcp_ap_end), "%s", "192.168.4.15");
+    wifi->dhcp_ap_custom = false;
+    wifi->lapopt_reserved = 1;
+    wifi->lapopt_print_mask = 0x7FF;
+    wifi->lapopt_rssi = -100;
+    wifi->lapopt_auth_mask = 0xFFFF;
+    wifi->smart_type = 0;
+    for (unsigned i = 0; i < NEXT_WIFI_MAX_CONNECTIONS; ++i)
+    {
+        wifi->ssl_auth[i] = 2;
+        wifi->ssl_pki[i] = 0;
+        wifi->ssl_ca[i] = 0;
+        wifi->ssl_cn[i][0] = '\0';
+        wifi->ssl_alpn_count[i] = 0;
+        wifi->ssl_psk[i][0] = '\0';
+        wifi->ssl_psk_hint[i][0] = '\0';
+    }
+    wifi->ssl_buffer_size = 2048;
+    wifi->ssl_enabled = 1;
+    wifi->systimestamp = 0;
+    wifi->systimestamp_set = false;
+    wifi->syslog_enabled = 0;
+    wifi->sleep_wake_source = 0;
+    wifi->sleep_wake_param1 = 0;
+    wifi->sleep_wake_param2 = 0;
+    wifi->send_expanded = false;
+    wifi->send_escaped = false;
+    wifi->send_remote_valid = false;
+    wifi->transparent_last_tick = 0;
+    wifi->transparent_plus_tick = 0;
+    wifi->transparent_exit_tick = 0;
+    wifi->transparent_exit_pending = false;
+    /* A saved transparent link takes effect on (re)boot into passthrough. */
+    if (wifi->saved_translink && wifi->station_connected && !wifi->multiplex)
+    {
+        const bool udp = strcmp(wifi->saved_translink_type, "UDP") == 0 ||
+                         strcmp(wifi->saved_translink_type, "UDPv6") == 0;
+        if (next_wifi_open_connection_ex(wifi, 0, wifi->saved_translink_type,
+                                         wifi->saved_translink_host,
+                                         wifi->saved_translink_port,
+                                         udp ? wifi->saved_translink_aux : 0,
+                                         udp ? 0 : wifi->saved_translink_aux, 0))
+        {
+            wifi->cipmode = true;
+            wifi->transparent = true;
+            wifi->transparent_last_tick = GetTickCount64();
+        }
+    }
 }
 
 static size_t next_wifi_rx_free(NextWifi *wifi)
@@ -337,28 +446,39 @@ static void next_wifi_queue_bytes(NextWifi *wifi, const void *data, size_t size)
 {
     const uint8_t *bytes = (const uint8_t *)data;
     size_t queued = 0;
-    EnterCriticalSection(&wifi->lock);
-    if (!wifi->enabled || wifi->esp_held || wifi->esp_bootloader ||
-        wifi->generation != wifi->worker_generation)
+
+    /* Block (worker thread) while the queue is full instead of dropping
+       bytes: the real module stalls UART output until the host drains
+       it. Space is signalled by read_rx/advance freeing room. */
+    while (queued < size)
     {
+        EnterCriticalSection(&wifi->lock);
+        if (!wifi->enabled || wifi->esp_held || wifi->esp_bootloader ||
+            wifi->generation != wifi->worker_generation)
+        {
+            LeaveCriticalSection(&wifi->lock);
+            return;
+        }
+        if (wifi->uart_clocked)
+        {
+            while (queued < size && wifi->from_esp.count < NEXT_WIFI_WIRE_CAPACITY)
+                next_wifi_wire_push(&wifi->from_esp, bytes[queued++]);
+        }
+        else while (queued < size && wifi->rx_count < NEXT_WIFI_RX_CAPACITY)
+        {
+            wifi->rx_after_error[wifi->rx_write] = false;
+            wifi->rx[wifi->rx_write] = bytes[queued++];
+            wifi->rx_write = (wifi->rx_write + 1) % NEXT_WIFI_RX_CAPACITY;
+            ++wifi->rx_count;
+        }
         LeaveCriticalSection(&wifi->lock);
-        return;
+        if (queued < size)
+        {
+            if (next_wifi_stopping(wifi))
+                return;
+            WaitForSingleObject(wifi->rx_space_event, 50);
+        }
     }
-    if (wifi->uart_clocked)
-    {
-        while (queued < size && wifi->from_esp.count < NEXT_WIFI_WIRE_CAPACITY)
-            next_wifi_wire_push(&wifi->from_esp, bytes[queued++]);
-    }
-    else while (queued < size && wifi->rx_count < NEXT_WIFI_RX_CAPACITY)
-    {
-        wifi->rx_after_error[wifi->rx_write] = false;
-        wifi->rx[wifi->rx_write] = bytes[queued++];
-        wifi->rx_write = (wifi->rx_write + 1) % NEXT_WIFI_RX_CAPACITY;
-        ++wifi->rx_count;
-    }
-    if (queued < size)
-        wifi->rx_overflow = wifi->error_pending = true;
-    LeaveCriticalSection(&wifi->lock);
 }
 
 static void next_wifi_queue_text(NextWifi *wifi, const char *text)
@@ -496,14 +616,17 @@ static bool next_wifi_wait_for_socket(NextWifi *wifi, SOCKET socket, bool write_
     return false;
 }
 
-static bool next_wifi_send_raw(NextWifi *wifi, SOCKET socket,
-                                  const uint8_t *data, size_t size)
+static bool next_wifi_send_raw_to(NextWifi *wifi, SOCKET socket,
+                                  const uint8_t *data, size_t size,
+                                  const struct sockaddr *address, int address_length)
 {
     size_t sent = 0;
     while (sent < size && !next_wifi_stopping(wifi))
     {
-        const int amount = send(socket, (const char *)data + sent,
-                                (int)(size - sent), 0);
+        const int amount = address != NULL ?
+            sendto(socket, (const char *)data + sent, (int)(size - sent), 0,
+                   address, address_length) :
+            send(socket, (const char *)data + sent, (int)(size - sent), 0);
         if (amount > 0)
         {
             sent += (size_t)amount;
@@ -517,6 +640,12 @@ static bool next_wifi_send_raw(NextWifi *wifi, SOCKET socket,
         return false;
     }
     return sent == size;
+}
+
+static bool next_wifi_send_raw(NextWifi *wifi, SOCKET socket,
+                               const uint8_t *data, size_t size)
+{
+    return next_wifi_send_raw_to(wifi, socket, data, size, NULL, 0);
 }
 
 static void next_wifi_tls_keep_extra(NextWifiTls *tls, size_t extra)
@@ -562,6 +691,8 @@ static bool next_wifi_tls_handshake(NextWifi *wifi, NextWifiConnection *connecti
                           ISC_REQ_CONFIDENTIALITY | ISC_REQ_ALLOCATE_MEMORY |
                           ISC_REQ_STREAM | ISC_REQ_USE_SUPPLIED_CREDS |
                           ISC_REQ_EXTENDED_ERROR;
+        if (connection->tls_auth == 0)
+            requested |= ISC_REQ_MANUAL_CRED_VALIDATION;
 #ifdef NEXT_WIFI_TLS_TEST
         if (next_wifi_test_custom_trust())
             requested |= ISC_REQ_MANUAL_CRED_VALIDATION;
@@ -616,6 +747,8 @@ static bool next_wifi_start_tls(NextWifi *wifi, NextWifiConnection *connection, 
     SecInvalidateHandle(&tls->context);
     settings.dwVersion = SCH_CREDENTIALS_VERSION;
     settings.dwFlags = SCH_CRED_AUTO_CRED_VALIDATION | SCH_CRED_NO_DEFAULT_CREDS;
+    if (connection->tls_auth == 0)
+        settings.dwFlags = SCH_CRED_MANUAL_CRED_VALIDATION | SCH_CRED_NO_DEFAULT_CREDS;
 #ifdef NEXT_WIFI_TLS_TEST
     if (next_wifi_test_custom_trust())
         settings.dwFlags = SCH_CRED_MANUAL_CRED_VALIDATION | SCH_CRED_NO_DEFAULT_CREDS;
@@ -665,30 +798,48 @@ static void next_wifi_update_peer(NextWifiConnection *connection)
     }
 }
 
-static bool next_wifi_open_connection(
+static bool next_wifi_open_connection_ex(
     NextWifi *wifi,
     int id,
     const char *type,
     const char *host,
-    unsigned port)
+    unsigned port,
+    unsigned local_port,
+    unsigned keepalive,
+    unsigned udp_mode)
 {
     ADDRINFOEXW hints;
     ADDRINFOEXW *addresses = NULL;
-    ADDRINFOEXW *address;
+    ADDRINFOEXW *address = NULL;
     wchar_t service[16];
     SOCKET connected_socket = INVALID_SOCKET;
-    const bool udp = strcmp(type, "UDP") == 0;
-    const bool tls = strcmp(type, "SSL") == 0;
+    struct sockaddr_storage remote_addr;
+    int remote_addr_len = 0;
+    char base_type[8];
+    size_t type_length = strlen(type);
+    bool ipv6 = false;
+    if (type_length > 2 && strcmp(type + type_length - 2, "v6") == 0)
+    {
+        ipv6 = true;
+        type_length -= 2;
+    }
+    if (type_length >= sizeof(base_type))
+        return false;
+    memcpy(base_type, type, type_length);
+    base_type[type_length] = '\0';
+    const bool udp = strcmp(base_type, "UDP") == 0;
+    const bool tls = strcmp(base_type, "SSL") == 0;
 
     if (!wifi->winsock_ready || id < 0 || id >= NEXT_WIFI_MAX_CONNECTIONS ||
-        host[0] == '\0' || port == 0 || port > 65535 ||
-        (!udp && !tls && strcmp(type, "TCP") != 0))
+        host[0] == '\0' || port == 0 || port > 65535 || local_port > 65535 ||
+        udp_mode > 2 || (ipv6 && !wifi->ipv6) ||
+        (!udp && !tls && strcmp(base_type, "TCP") != 0))
     {
         return false;
     }
 
     memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
+    hints.ai_family = ipv6 ? AF_INET6 : AF_UNSPEC;
     hints.ai_socktype = udp ? SOCK_DGRAM : SOCK_STREAM;
     hints.ai_protocol = udp ? IPPROTO_UDP : IPPROTO_TCP;
     swprintf(service, _countof(service), L"%u", port);
@@ -708,8 +859,45 @@ static bool next_wifi_open_connection(
         if (connected_socket == INVALID_SOCKET)
             continue;
         ioctlsocket(connected_socket, FIONBIO, &nonblocking);
-        result = connect(connected_socket, address->ai_addr,
-                         (int)address->ai_addrlen);
+        if (local_port != 0)
+        {
+            struct sockaddr_storage bound;
+            bool bound_ok;
+            memset(&bound, 0, sizeof(bound));
+            memcpy(&bound, address->ai_addr,
+                   address->ai_addrlen < sizeof(bound) ? address->ai_addrlen : sizeof(bound));
+            if (bound.ss_family == AF_INET)
+            {
+                ((struct sockaddr_in *)&bound)->sin_port = htons((u_short)local_port);
+                bound_ok = bind(connected_socket, (struct sockaddr *)&bound,
+                                sizeof(struct sockaddr_in)) == 0;
+            }
+            else if (bound.ss_family == AF_INET6)
+            {
+                ((struct sockaddr_in6 *)&bound)->sin6_port = htons((u_short)local_port);
+                bound_ok = bind(connected_socket, (struct sockaddr *)&bound,
+                                sizeof(struct sockaddr_in6)) == 0;
+            }
+            else
+            {
+                bound_ok = false;
+            }
+            if (!bound_ok)
+            {
+                closesocket(connected_socket);
+                connected_socket = INVALID_SOCKET;
+                continue;
+            }
+        }
+        if (udp && udp_mode != 0)
+        {
+            result = 0; /* unconnected: peer may change per mode 1/2 */
+        }
+        else
+        {
+            result = connect(connected_socket, address->ai_addr,
+                             (int)address->ai_addrlen);
+        }
         if (result == 0 ||
             (WSAGetLastError() == WSAEWOULDBLOCK &&
              next_wifi_wait_for_socket(wifi, connected_socket, true) &&
@@ -722,15 +910,42 @@ static bool next_wifi_open_connection(
         closesocket(connected_socket);
         connected_socket = INVALID_SOCKET;
     }
+    if (connected_socket != INVALID_SOCKET && address != NULL &&
+        address->ai_addrlen <= (int)sizeof(remote_addr))
+    {
+        memcpy(&remote_addr, address->ai_addr, address->ai_addrlen);
+        remote_addr_len = (int)address->ai_addrlen;
+    }
     FreeAddrInfoExW(addresses);
     if (connected_socket == INVALID_SOCKET)
         return false;
 
+    if (!udp && keepalive != 0)
+    {
+        struct {
+            u_long onoff;
+            u_long keepalivetime;
+            u_long keepaliveinterval;
+        } keepalive_values = {1, keepalive * 1000u, 1000u};
+        DWORD returned = 0;
+        WSAIoctl(connected_socket, 2550133252u /* SIO_KEEPALIVE_VALS */,
+                 &keepalive_values, sizeof(keepalive_values), NULL, 0,
+                 &returned, NULL, NULL);
+    }
     next_wifi_close_connection(&wifi->connections[id]);
     wifi->connections[id].socket = connected_socket;
+    wifi->connections[id].tls_auth = wifi->ssl_auth[id];
+    wifi->connections[id].udp_mode = (uint8_t)(udp ? udp_mode : 0);
+    if (remote_addr_len != 0)
+    {
+        memcpy(&wifi->connections[id].remote_addr, &remote_addr, remote_addr_len);
+        wifi->connections[id].remote_addr_len = remote_addr_len;
+    }
     const char *tls_name = wifi->tls_server_name[id][0] != '\0' ?
                            wifi->tls_server_name[id] : host;
-    if (tls && !next_wifi_start_tls(wifi, &wifi->connections[id], tls_name))
+    const char *verify_name = wifi->ssl_cn[id][0] != '\0' ?
+                              wifi->ssl_cn[id] : tls_name;
+    if (tls && !next_wifi_start_tls(wifi, &wifi->connections[id], verify_name))
     {
         next_wifi_close_connection(&wifi->connections[id]);
         return false;
@@ -748,6 +963,16 @@ static bool next_wifi_open_connection(
     wifi->connections[id].last_activity = GetTickCount64();
     next_wifi_update_peer(&wifi->connections[id]);
     return true;
+}
+
+static bool next_wifi_open_connection(
+    NextWifi *wifi,
+    int id,
+    const char *type,
+    const char *host,
+    unsigned port)
+{
+    return next_wifi_open_connection_ex(wifi, id, type, host, port, 0, 0, 0);
 }
 
 static bool next_wifi_open_listener(NextWifi *wifi, unsigned port)
@@ -789,7 +1014,22 @@ static bool next_wifi_send_socket(NextWifi *wifi, NextWifiConnection *connection
 {
     NextWifiTls *tls = connection->tls;
     if (tls == NULL)
+    {
+        if (connection->udp &&
+            (connection->udp_mode != 0 || wifi->send_remote_valid))
+        {
+            const struct sockaddr *address = wifi->send_remote_valid ?
+                (const struct sockaddr *)&wifi->send_remote :
+                (const struct sockaddr *)&connection->remote_addr;
+            const int address_length = wifi->send_remote_valid ?
+                wifi->send_remote_len : connection->remote_addr_len;
+            if (address_length <= 0)
+                return false;
+            return next_wifi_send_raw_to(wifi, connection->socket, data, size,
+                                         address, address_length);
+        }
         return next_wifi_send_raw(wifi, connection->socket, data, size);
+    }
 
     while (size != 0)
     {
@@ -820,7 +1060,51 @@ static int next_wifi_recv_socket(NextWifi *wifi, NextWifiConnection *connection,
 {
     NextWifiTls *tls = connection->tls;
     if (tls == NULL)
+    {
+        if (connection->udp && connection->udp_mode != 0)
+        {
+            struct sockaddr_storage from;
+            int from_length = sizeof(from);
+            const int amount = recvfrom(connection->socket, (char *)data,
+                                        (int)size, 0, (struct sockaddr *)&from,
+                                        &from_length);
+            if (amount <= 0)
+                return amount;
+            bool same = connection->remote_addr_len == from_length &&
+                        memcmp(&connection->remote_addr, &from, from_length) == 0;
+            if (!same)
+            {
+                if (connection->udp_mode == 2 ||
+                    (connection->udp_mode == 1 && !connection->udp_peer_changed))
+                {
+                    memcpy(&connection->remote_addr, &from, from_length);
+                    connection->remote_addr_len = from_length;
+                    connection->udp_peer_changed = true;
+                    {
+                        char peer[64];
+                        char service[16];
+                        if (getnameinfo((struct sockaddr *)&from, (socklen_t)from_length,
+                                       peer, (DWORD)sizeof(peer), service,
+                                       (DWORD)sizeof(service),
+                                       NI_NUMERICHOST | NI_NUMERICSERV) == 0)
+                        {
+                            snprintf(connection->peer_host,
+                                     sizeof(connection->peer_host), "%s", peer);
+                            connection->remote_port =
+                                (uint16_t)strtoul(service, NULL, 10);
+                        }
+                    }
+                }
+                else
+                {
+                    WSASetLastError(WSAEWOULDBLOCK);
+                    return SOCKET_ERROR;
+                }
+            }
+            return amount;
+        }
         return recv(connection->socket, (char *)data, (int)size, 0);
+    }
 
     while (tls->plain_size == 0)
     {
@@ -985,6 +1269,9 @@ static void next_wifi_finish_send(NextWifi *wifi)
     wifi->send_payload = NULL;
     wifi->send_length = 0;
     wifi->send_received = 0;
+    wifi->send_expanded = false;
+    wifi->send_escaped = false;
+    wifi->send_remote_valid = false;
     next_wifi_queue_text(wifi, sent ? "\r\nSEND OK\r\n" : "\r\nSEND FAIL\r\n");
     if (!sent && connection != NULL)
     {
@@ -1001,25 +1288,31 @@ static bool next_wifi_parse_cipstart(
     size_t type_size,
     char *host,
     size_t host_size,
-    unsigned *port)
+    unsigned *port,
+    unsigned *local_port,
+    unsigned *extra)
 {
     int parsed_id = 0;
     char parsed_type[8];
     char parsed_host[256];
     unsigned parsed_port;
     int fields;
+    int consumed = 0;
 
+    *local_port = 0;
+    *extra = 0;
     if (multiplex)
     {
-        fields = sscanf(arguments, "%d,\"%7[^\"]\",\"%255[^\"]\",%u",
-                        &parsed_id, parsed_type, parsed_host, &parsed_port);
+        fields = sscanf(arguments, "%d,\"%7[^\"]\",\"%255[^\"]\",%u%n",
+                        &parsed_id, parsed_type, parsed_host, &parsed_port,
+                        &consumed);
         if (fields != 4)
             return false;
     }
     else
     {
-        fields = sscanf(arguments, "\"%7[^\"]\",\"%255[^\"]\",%u",
-                        parsed_type, parsed_host, &parsed_port);
+        fields = sscanf(arguments, "\"%7[^\"]\",\"%255[^\"]\",%u%n",
+                        parsed_type, parsed_host, &parsed_port, &consumed);
         if (fields != 3)
             return false;
     }
@@ -1029,21 +1322,49 @@ static bool next_wifi_parse_cipstart(
     *port = parsed_port;
     snprintf(type, type_size, "%s", parsed_type);
     snprintf(host, host_size, "%s", parsed_host);
+    /* Optional trailing parameters: TCP/SSL keep-alive then local IP;
+       UDP local port, mode, then local IP. */
+    {
+        char first[32] = {0};
+        char second[32] = {0};
+        const char *rest = arguments + consumed;
+        unsigned value;
+        rest = next_wifi_next_token(rest, first, sizeof(first));
+        if (first[0] != '\0' && next_wifi_parse_uint(first, &value))
+        {
+            const bool udp = strcmp(parsed_type, "UDP") == 0 ||
+                             strcmp(parsed_type, "UDPv6") == 0;
+            if (udp)
+                *local_port = value;
+            else
+                *extra = value;
+            next_wifi_next_token(rest, second, sizeof(second));
+            if (udp && second[0] != '\0' &&
+                next_wifi_parse_uint(second, &value))
+            {
+                *extra = value;
+            }
+        }
+    }
     return true;
 }
 
-static void next_wifi_begin_send(NextWifi *wifi, const char *arguments)
+static void next_wifi_begin_send(NextWifi *wifi, const char *arguments, bool expanded)
 {
     int id = 0;
     unsigned length = 0;
     int fields;
+    int consumed = 0;
+    wifi->send_remote_valid = false;
+    wifi->send_expanded = false;
+    wifi->send_escaped = false;
     if (wifi->multiplex)
     {
-        fields = sscanf(arguments, "%d,%u", &id, &length);
+        fields = sscanf(arguments, "%d,%u%n", &id, &length, &consumed);
         if (fields != 2)
             length = 0;
     }
-    else if (sscanf(arguments, "%u", &length) != 1)
+    else if (sscanf(arguments, "%u%n", &length, &consumed) != 1)
     {
         length = 0;
     }
@@ -1053,15 +1374,56 @@ static void next_wifi_begin_send(NextWifi *wifi, const char *arguments)
         next_wifi_queue_text(wifi, "ERROR\r\n");
         return;
     }
+    /* Optional UDP remote override: ,<host>,<port> after the length. */
+    {
+        char host[256];
+        char port_text[16];
+        const char *rest = next_wifi_next_token(arguments + consumed, host,
+                                                sizeof(host));
+        if (host[0] != '\0')
+        {
+            unsigned port = 0;
+            ADDRINFOEXW hints;
+            ADDRINFOEXW *addresses = NULL;
+            wchar_t service[16];
+            next_wifi_next_token(rest, port_text, sizeof(port_text));
+            if (!wifi->connections[id].udp ||
+                !next_wifi_parse_uint(port_text, &port) || port == 0 || port > 65535)
+            {
+                next_wifi_queue_text(wifi, "ERROR\r\n");
+                return;
+            }
+            memset(&hints, 0, sizeof(hints));
+            hints.ai_family = AF_UNSPEC;
+            hints.ai_socktype = SOCK_DGRAM;
+            hints.ai_protocol = IPPROTO_UDP;
+            swprintf(service, _countof(service), L"%u", port);
+            addresses = next_wifi_lookup(wifi, host, service, &hints);
+            if (addresses == NULL ||
+                addresses->ai_addrlen > (int)sizeof(wifi->send_remote))
+            {
+                if (addresses != NULL)
+                    FreeAddrInfoExW(addresses);
+                next_wifi_queue_text(wifi, "ERROR\r\n");
+                return;
+            }
+            memcpy(&wifi->send_remote, addresses->ai_addr, addresses->ai_addrlen);
+            wifi->send_remote_len = (int)addresses->ai_addrlen;
+            FreeAddrInfoExW(addresses);
+            wifi->send_remote_valid = true;
+        }
+    }
     wifi->send_payload = (uint8_t *)malloc(length);
     if (wifi->send_payload == NULL)
     {
+        wifi->send_remote_valid = false;
         next_wifi_queue_text(wifi, "ERROR\r\n");
         return;
     }
     wifi->send_length = length;
     wifi->send_received = 0;
     wifi->send_connection = id;
+    wifi->send_expanded = expanded;
     next_wifi_queue_text(wifi, "OK\r\n>");
 }
 
@@ -1074,49 +1436,125 @@ static void next_wifi_begin_transparent(NextWifi *wifi)
     }
     wifi->transparent = true;
     wifi->transparent_pluses = 0;
+    wifi->transparent_exit_pending = false;
+    wifi->transparent_last_tick = GetTickCount64();
     next_wifi_queue_text(wifi, "OK\r\n>");
 }
 
 static void next_wifi_flush_pluses(NextWifi *wifi)
 {
     uint8_t pluses[3];
-    size_t count = wifi->transparent_pluses;
+    size_t count = wifi->transparent_exit_pending ? 3 : wifi->transparent_pluses;
     if (count == 0)
         return;
     memset(pluses, '+', count);
     wifi->transparent_pluses = 0;
+    wifi->transparent_exit_pending = false;
     next_wifi_send_bytes(wifi, 0, pluses, count);
 }
 
+static void next_wifi_transparent_exit(NextWifi *wifi)
+{
+    wifi->transparent = false;
+    wifi->transparent_pluses = 0;
+    wifi->transparent_exit_pending = false;
+    next_wifi_queue_text(wifi, "OK\r\n");
+}
+
+/* +++ guard timing: >20 ms before the first '+', <20 ms between the
+   three pluses, and >20 ms after the third before the exit takes
+   effect (otherwise the pluses are ordinary passthrough data). */
 static void next_wifi_process_transparent(NextWifi *wifi, uint8_t value)
 {
+    const uint64_t now = GetTickCount64();
     if (!wifi->connections[0].active)
     {
         wifi->transparent = false;
         wifi->transparent_pluses = 0;
+        wifi->transparent_exit_pending = false;
         next_wifi_queue_text(wifi, "\r\nCLOSED\r\n");
         return;
     }
     if (value == '+')
     {
-        if (wifi->transparent_pluses < 3)
-            ++wifi->transparent_pluses;
+        if (wifi->transparent_exit_pending)
+        {
+            if (now - wifi->transparent_exit_tick > 20)
+            {
+                next_wifi_transparent_exit(wifi);
+                next_wifi_process_tx_byte(wifi, value);
+                return;
+            }
+            next_wifi_flush_pluses(wifi);
+            wifi->transparent_pluses = 1;
+            wifi->transparent_plus_tick = now;
+            wifi->transparent_last_tick = now;
+            return;
+        }
+        if (wifi->transparent_pluses == 0)
+        {
+            if (wifi->transparent_last_tick != 0 &&
+                now - wifi->transparent_last_tick <= 20)
+            {
+                wifi->transparent_last_tick = now;
+                (void)next_wifi_send_bytes(wifi, 0, "+", 1);
+                return;
+            }
+            wifi->transparent_pluses = 1;
+            wifi->transparent_plus_tick = now;
+            wifi->transparent_last_tick = now;
+            return;
+        }
+        if (now - wifi->transparent_plus_tick > 20)
+        {
+            next_wifi_flush_pluses(wifi);
+            wifi->transparent_pluses = 1;
+            wifi->transparent_plus_tick = now;
+            wifi->transparent_last_tick = now;
+            return;
+        }
+        ++wifi->transparent_pluses;
+        wifi->transparent_plus_tick = now;
+        wifi->transparent_last_tick = now;
         if (wifi->transparent_pluses == 3)
         {
             wifi->transparent_pluses = 0;
-            wifi->transparent = false;
-            next_wifi_queue_text(wifi, "OK\r\n");
+            wifi->transparent_exit_pending = true;
+            wifi->transparent_exit_tick = now;
         }
         return;
     }
-    if (wifi->transparent_pluses != 0)
+    if (wifi->transparent_exit_pending)
+    {
+        if (now - wifi->transparent_exit_tick > 20)
+        {
+            next_wifi_transparent_exit(wifi);
+            next_wifi_process_tx_byte(wifi, value);
+            return;
+        }
         next_wifi_flush_pluses(wifi);
+    }
+    else if (wifi->transparent_pluses != 0)
+    {
+        next_wifi_flush_pluses(wifi);
+    }
     if (!wifi->transparent)
         return;
+    wifi->transparent_last_tick = now;
     if (!next_wifi_send_bytes(wifi, 0, &value, 1))
     {
         wifi->transparent = false;
         wifi->transparent_pluses = 0;
+        wifi->transparent_exit_pending = false;
+    }
+}
+
+static void next_wifi_poll_transparent(NextWifi *wifi)
+{
+    if (wifi->transparent && wifi->transparent_exit_pending &&
+        GetTickCount64() - wifi->transparent_exit_tick > 20)
+    {
+        next_wifi_transparent_exit(wifi);
     }
 }
 
@@ -1155,20 +1593,36 @@ static void next_wifi_report_status(NextWifi *wifi)
 }
 
 static bool next_wifi_resolve_host(NextWifi *wifi, const char *host, char *address,
-                                   size_t address_size)
+                                   size_t address_size, unsigned ip_network)
 {
     ADDRINFOEXW hints;
     ADDRINFOEXW *addresses = NULL;
+    ADDRINFOEXW *chosen = NULL;
     bool resolved = false;
 
     memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_INET;
+    hints.ai_family = ip_network == 2 ? AF_INET :
+                      ip_network == 3 ? AF_INET6 : AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
     addresses = next_wifi_lookup(wifi, host, NULL, &hints);
     if (addresses != NULL)
     {
-        resolved = getnameinfo(addresses->ai_addr,
-                               (socklen_t)addresses->ai_addrlen, address,
+        chosen = addresses;
+        if (ip_network == 1)
+        {
+            /* Compatible: prefer the first IPv4 result when present. */
+            for (ADDRINFOEXW *candidate = addresses; candidate != NULL;
+                 candidate = candidate->ai_next)
+            {
+                if (candidate->ai_family == AF_INET)
+                {
+                    chosen = candidate;
+                    break;
+                }
+            }
+        }
+        resolved = getnameinfo(chosen->ai_addr,
+                               (socklen_t)chosen->ai_addrlen, address,
                                (DWORD)address_size, NULL, 0,
                                NI_NUMERICHOST) == 0;
     }
@@ -1325,6 +1779,13 @@ static bool next_wifi_handle_system_command(NextWifi *wifi,
     {
         wifi->echo = command[3] == '1';
         next_wifi_queue_text(wifi, "OK\r\n");
+        return true;
+    }
+    if (strcmp(command, "AT+Z") == 0)
+    {
+        /* Hayes reset: same reboot path as AT+RST without factory reset. */
+        next_wifi_worker_reset(wifi);
+        next_wifi_queue_text(wifi, "OK\r\n\r\nready\r\n");
         return true;
     }
     if (strcmp(command, "AT+RST") == 0 ||
@@ -1552,8 +2013,81 @@ static bool next_wifi_handle_system_command(NextWifi *wifi,
         next_wifi_queue_text(wifi, "+RFVDD:0\r\nOK\r\n");
         return true;
     }
-    if (strcmp(command, "AT+CMD?") == 0 ||
-        strcmp(command, "AT+SYSMFG?") == 0)
+    if (strcmp(command, "AT+CMD?") == 0)
+    {
+        static const struct {
+            const char *name;
+            unsigned test, query, set, execute;
+        } commands[] = {
+            {"AT", 0, 0, 0, 1}, {"ATE", 0, 0, 1, 0}, {"AT+Z", 0, 0, 0, 1},
+            {"AT+RST", 0, 0, 0, 1}, {"AT+GMR", 0, 0, 0, 1},
+            {"AT+CMD", 0, 1, 0, 0}, {"AT+GSLP", 1, 0, 1, 0},
+            {"AT+RESTORE", 0, 0, 0, 1}, {"AT+UART", 1, 1, 1, 0},
+            {"AT+UART_CUR", 1, 1, 1, 0}, {"AT+UART_DEF", 1, 1, 1, 0},
+            {"AT+CIOBAUD", 0, 0, 1, 0}, {"AT+SLEEP", 1, 1, 1, 0},
+            {"AT+SYSRAM", 0, 1, 0, 0}, {"AT+SYSMSG", 1, 1, 1, 0},
+            {"AT+SYSSTORE", 1, 1, 1, 0}, {"AT+RFPOWER", 1, 1, 1, 0},
+            {"AT+SYSTIMESTAMP", 1, 1, 1, 0}, {"AT+SYSLOG", 1, 1, 1, 0},
+            {"AT+SLEEPWKCFG", 1, 1, 1, 0}, {"AT+SYSREG", 1, 0, 1, 0},
+            {"AT+SYSROLLBACK", 0, 0, 0, 1}, {"AT+ADC", 0, 1, 0, 0},
+            {"AT+CWMODE", 1, 1, 1, 0}, {"AT+CWMODE_CUR", 1, 1, 1, 0},
+            {"AT+CWMODE_DEF", 1, 1, 1, 0}, {"AT+CWSTATE", 0, 1, 0, 0},
+            {"AT+CWJAP", 1, 1, 1, 1}, {"AT+CWJAP_CUR", 1, 1, 1, 1},
+            {"AT+CWJAP_DEF", 1, 1, 1, 1}, {"AT+CWRECONNCFG", 1, 1, 1, 0},
+            {"AT+CWLAPOPT", 1, 1, 1, 0}, {"AT+CWLAP", 1, 0, 1, 1},
+            {"AT+CWQAP", 1, 0, 0, 1}, {"AT+CWSAP", 1, 1, 1, 0},
+            {"AT+CWSAP_CUR", 1, 1, 1, 0}, {"AT+CWSAP_DEF", 1, 1, 1, 0},
+            {"AT+CWLIF", 0, 0, 0, 1}, {"AT+CWQIF", 1, 0, 1, 1},
+            {"AT+CWDHCP", 1, 1, 1, 0}, {"AT+CWDHCP_CUR", 0, 1, 1, 0},
+            {"AT+CWDHCP_DEF", 0, 1, 1, 0}, {"AT+CWDHCPS", 1, 1, 1, 0},
+            {"AT+CWAUTOCONN", 1, 1, 1, 0}, {"AT+CWAPPROTO", 1, 1, 1, 0},
+            {"AT+CWSTAPROTO", 1, 1, 1, 0}, {"AT+CIPSTAMAC", 1, 1, 1, 0},
+            {"AT+CIPAPMAC", 1, 1, 1, 0}, {"AT+CIPSTA", 1, 1, 1, 0},
+            {"AT+CIPSTA_CUR", 0, 1, 1, 0}, {"AT+CIPSTA_DEF", 0, 1, 1, 0},
+            {"AT+CIPAP", 1, 1, 1, 0}, {"AT+CIPAP_CUR", 0, 1, 1, 0},
+            {"AT+CIPAP_DEF", 0, 1, 1, 0}, {"AT+CWSTARTSMART", 1, 0, 1, 1},
+            {"AT+CWSTOPSMART", 0, 0, 0, 1}, {"AT+WPS", 1, 1, 1, 0},
+            {"AT+MDNS", 1, 1, 1, 0}, {"AT+CWJEAP", 0, 0, 1, 0},
+            {"AT+CWHOSTNAME", 1, 1, 1, 0}, {"AT+CWCOUNTRY", 1, 1, 1, 0},
+            {"AT+CIPV6", 1, 1, 1, 0}, {"AT+CIPSTATE", 1, 1, 0, 0},
+            {"AT+CIPSTATUS", 0, 0, 0, 1}, {"AT+CIPDOMAIN", 1, 0, 1, 0},
+            {"AT+CIPSTART", 1, 0, 1, 0}, {"AT+CIPSTARTEX", 1, 0, 1, 0},
+            {"AT+CIPSEND", 1, 0, 1, 1}, {"AT+CIPSENDEX", 1, 0, 1, 0},
+            {"AT+CIPSENDBUF", 1, 0, 1, 0}, {"AT+CIPCLOSE", 1, 0, 1, 1},
+            {"AT+CIFSR", 1, 0, 0, 1}, {"AT+CIPMUX", 1, 1, 1, 0},
+            {"AT+CIPSERVER", 1, 1, 1, 0},
+            {"AT+CIPSERVERMAXCONN", 1, 1, 1, 0},
+            {"AT+CIPMODE", 1, 1, 1, 0}, {"AT+SAVETRANSLINK", 1, 0, 1, 0},
+            {"AT+CIPSTO", 1, 1, 1, 0}, {"AT+CIPSNTPCFG", 1, 1, 1, 0},
+            {"AT+CIPSNTPTIME", 0, 1, 0, 0}, {"AT+CIUPDATE", 1, 1, 1, 1},
+            {"AT+CIPDINFO", 1, 1, 1, 0}, {"AT+CIPSSLCCONF", 1, 1, 1, 0},
+            {"AT+CIPSSLCCN", 1, 1, 1, 0}, {"AT+CIPSSLCSNI", 1, 1, 1, 0},
+            {"AT+CIPSSLSNI", 1, 0, 1, 0}, {"AT+CIPSSLCALPN", 1, 1, 1, 0},
+            {"AT+CIPSSLCPSK", 1, 1, 1, 0}, {"AT+CIPSSLSIZE", 1, 1, 1, 0},
+            {"AT+CIPSSL", 1, 1, 1, 0}, {"AT+CIPRECONNINTV", 1, 1, 1, 0},
+            {"AT+CIPRECVMODE", 1, 1, 1, 0}, {"AT+CIPRECVCFG", 1, 1, 1, 0},
+            {"AT+CIPRECVDATA", 1, 0, 1, 0}, {"AT+CIPRECVLEN", 0, 1, 0, 0},
+            {"AT+PING", 1, 0, 1, 0}, {"AT+CIPDNS", 1, 1, 1, 0},
+            {"AT+CIPDNS_CUR", 0, 1, 1, 0}, {"AT+CIPDNS_DEF", 0, 1, 1, 0},
+            {"AT+CIPTCPOPT", 1, 1, 1, 0},
+            {"AT+CIPCLOSEMODE", 1, 1, 1, 0},
+            {"AT+CIPCHECKSEQ", 1, 1, 1, 0},
+            {"AT+CIPBUFSTATUS", 0, 1, 0, 0},
+            {"AT+CIPBUFRESET", 0, 0, 0, 1},
+            {"AT+CIPIOSET", 1, 1, 1, 0}, {"AT+CIPIOGET", 0, 0, 0, 1},
+        };
+        char response[96];
+        for (unsigned i = 0; i < sizeof(commands) / sizeof(commands[0]); ++i)
+        {
+            snprintf(response, sizeof(response), "+CMD:%u,%s,%u,%u,%u,%u\r\n",
+                     i + 1, commands[i].name, commands[i].test,
+                     commands[i].query, commands[i].set, commands[i].execute);
+            next_wifi_queue_text(wifi, response);
+        }
+        next_wifi_queue_text(wifi, "OK\r\n");
+        return true;
+    }
+    if (strcmp(command, "AT+SYSMFG?") == 0)
     {
         next_wifi_queue_text(wifi, "OK\r\n");
         return true;
@@ -1578,7 +2112,336 @@ static bool next_wifi_handle_system_command(NextWifi *wifi,
         next_wifi_queue_text(wifi, "OK\r\n");
         return true;
     }
+    if (strcmp(command, "AT+SYSTIMESTAMP?") == 0)
+    {
+        char response[64];
+        const uint32_t value = wifi->systimestamp_set ?
+                               wifi->systimestamp : (uint32_t)time(NULL);
+        snprintf(response, sizeof(response), "+SYSTIMESTAMP:%lu\r\nOK\r\n",
+                 (unsigned long)value);
+        next_wifi_queue_text(wifi, response);
+        return true;
+    }
+    if (next_wifi_starts_with(command, "AT+SYSTIMESTAMP="))
+    {
+        unsigned value;
+        if (next_wifi_parse_uint(command + strlen("AT+SYSTIMESTAMP="), &value))
+        {
+            wifi->systimestamp = value;
+            wifi->systimestamp_set = true;
+            next_wifi_queue_text(wifi, "OK\r\n");
+        }
+        else
+        {
+            next_wifi_queue_text(wifi, "ERROR\r\n");
+        }
+        return true;
+    }
+    if (strcmp(command, "AT+SYSLOG?") == 0)
+    {
+        char response[40];
+        snprintf(response, sizeof(response), "+SYSLOG:%u\r\nOK\r\n",
+                 wifi->syslog_enabled);
+        next_wifi_queue_text(wifi, response);
+        return true;
+    }
+    if (next_wifi_starts_with(command, "AT+SYSLOG="))
+    {
+        unsigned enabled;
+        if (next_wifi_parse_uint(command + strlen("AT+SYSLOG="), &enabled) &&
+            enabled <= 1)
+        {
+            wifi->syslog_enabled = enabled;
+            next_wifi_queue_text(wifi, "OK\r\n");
+        }
+        else
+        {
+            next_wifi_queue_text(wifi, "ERROR\r\n");
+        }
+        return true;
+    }
+    if (strcmp(command, "AT+SLEEPWKCFG?") == 0)
+    {
+        char response[80];
+        snprintf(response, sizeof(response), "+SLEEPWKCFG:%u,%u,%u\r\nOK\r\n",
+                 wifi->sleep_wake_source, wifi->sleep_wake_param1,
+                 wifi->sleep_wake_param2);
+        next_wifi_queue_text(wifi, response);
+        return true;
+    }
+    if (next_wifi_starts_with(command, "AT+SLEEPWKCFG="))
+    {
+        const char *cursor = strchr(command, '=') + 1;
+        char first[16];
+        char second[16];
+        char third[16];
+        unsigned values[3] = {0, 0, 0};
+        char *tokens[3] = {first, second, third};
+        bool ok = true;
+        for (unsigned i = 0; i < 3; ++i)
+        {
+            cursor = next_wifi_next_token(cursor, tokens[i], 16);
+            if (tokens[i][0] != '\0' && !next_wifi_parse_uint(tokens[i], &values[i]))
+                ok = false;
+        }
+        if (ok && first[0] != '\0' && second[0] != '\0' && values[0] <= 2)
+        {
+            wifi->sleep_wake_source = values[0];
+            wifi->sleep_wake_param1 = values[1];
+            wifi->sleep_wake_param2 = values[2];
+            next_wifi_queue_text(wifi, "OK\r\n");
+        }
+        else
+        {
+            next_wifi_queue_text(wifi, "ERROR\r\n");
+        }
+        return true;
+    }
+    if (next_wifi_starts_with(command, "AT+SYSREG="))
+    {
+        /* No ESP register space is exposed to the guest; reads return 0
+           and writes are acknowledged without effect (as on hardware
+           paths the Next does not wire to the Z80). */
+        const char *cursor = strchr(command, '=') + 1;
+        char direct_text[8];
+        char address_text[24];
+        char *end = NULL;
+        unsigned long direct;
+        cursor = next_wifi_next_token(cursor, direct_text, sizeof(direct_text));
+        next_wifi_next_token(cursor, address_text, sizeof(address_text));
+        direct = strtoul(direct_text, &end, 0);
+        if (end != direct_text && *end == '\0' && direct <= 1 &&
+            address_text[0] != '\0')
+        {
+            if (direct == 0)
+                next_wifi_queue_text(wifi, "+SYSREG:0\r\nOK\r\n");
+            else
+                next_wifi_queue_text(wifi, "OK\r\n");
+        }
+        else
+        {
+            next_wifi_queue_text(wifi, "ERROR\r\n");
+        }
+        return true;
+    }
+    if (strcmp(command, "AT+SYSROLLBACK") == 0)
+    {
+        /* No alternate firmware partition exists in the emulator. */
+        next_wifi_queue_text(wifi, "ERROR\r\n");
+        return true;
+    }
     return false;
+}
+
+/* ---- Host WLAN scan for AT+CWLAP (real neighbouring APs) ---- */
+typedef DWORD(WINAPI *NextWlanOpenHandleFn)(DWORD, PVOID, PDWORD, PHANDLE);
+typedef DWORD(WINAPI *NextWlanCloseHandleFn)(HANDLE, PVOID);
+typedef DWORD(WINAPI *NextWlanEnumInterfacesFn)(HANDLE, PVOID, PWLAN_INTERFACE_INFO_LIST *);
+typedef DWORD(WINAPI *NextWlanScanFn)(HANDLE, const GUID *, const DOT11_SSID *, const WLAN_RAW_DATA *, PVOID);
+typedef DWORD(WINAPI *NextWlanGetAvailableFn)(HANDLE, const GUID *, DWORD, PVOID, PWLAN_AVAILABLE_NETWORK_LIST *);
+typedef DWORD(WINAPI *NextWlanGetBssListFn)(HANDLE, const GUID *, const DOT11_SSID *, DOT11_BSS_TYPE, BOOL, PVOID, PWLAN_BSS_LIST *);
+typedef void(WINAPI *NextWlanFreeMemoryFn)(PVOID);
+
+typedef struct NextScanAp {
+    char ssid[33];
+    int ecn;
+    int rssi;
+    char mac[18];
+    unsigned channel;
+} NextScanAp;
+
+static int next_wifi_scan_compare(const void *left, const void *right)
+{
+    const NextScanAp *a = (const NextScanAp *)left;
+    const NextScanAp *b = (const NextScanAp *)right;
+    if (a->rssi != b->rssi)
+        return b->rssi - a->rssi;
+    return strcmp(a->ssid, b->ssid);
+}
+
+static unsigned next_wifi_channel_from_frequency(ULONG frequency_khz)
+{
+    const unsigned mhz = frequency_khz / 1000;
+    if (mhz >= 2412 && mhz <= 2472 && (mhz - 2412) % 5 == 0)
+        return (mhz - 2412) / 5 + 1;
+    if (mhz == 2484)
+        return 14;
+    if (mhz >= 5000 && (mhz - 5000) % 5 == 0)
+        return (mhz - 5000) / 5 + 36;
+    return 0;
+}
+
+static int next_wifi_ecn_from_auth(DOT11_AUTH_ALGORITHM auth)
+{
+    switch (auth)
+    {
+    case DOT11_AUTH_ALGO_80211_OPEN: return 0;
+    case DOT11_AUTH_ALGO_80211_SHARED_KEY: return 1;
+    case DOT11_AUTH_ALGO_WPA_PSK: return 2;
+    case DOT11_AUTH_ALGO_RSNA_PSK: return 3;
+    case DOT11_AUTH_ALGO_WPA: return 2;
+    case DOT11_AUTH_ALGO_RSNA: return 5;
+    case DOT11_AUTH_ALGO_WPA3_SAE: return 6;
+    case DOT11_AUTH_ALGO_WPA3: /* includes WPA3_ENT_192 */
+    case DOT11_AUTH_ALGO_WPA3_ENT: return 5;
+    default: return 0;
+    }
+}
+
+/* Returns true when a host WLAN scan completed (even with no APs);
+   false lets the caller fall back to the canned list. */
+static bool next_wifi_scan_aps(NextWifi *wifi, const char *filter_ssid)
+{
+    HMODULE library;
+    NextWlanOpenHandleFn open_handle;
+    NextWlanCloseHandleFn close_handle;
+    NextWlanEnumInterfacesFn enum_interfaces;
+    NextWlanScanFn scan;
+    NextWlanGetAvailableFn get_available;
+    NextWlanGetBssListFn get_bss_list;
+    NextWlanFreeMemoryFn free_memory;
+    HANDLE handle = NULL;
+    PWLAN_INTERFACE_INFO_LIST interfaces = NULL;
+    PWLAN_AVAILABLE_NETWORK_LIST available = NULL;
+    PWLAN_BSS_LIST bss_list = NULL;
+    const GUID *interface_guid = NULL;
+    NextScanAp found[64];
+    unsigned found_count = 0;
+    bool completed = false;
+
+    library = LoadLibraryA("wlanapi.dll");
+    if (library == NULL)
+        return false;
+    open_handle = (NextWlanOpenHandleFn)GetProcAddress(library, "WlanOpenHandle");
+    close_handle = (NextWlanCloseHandleFn)GetProcAddress(library, "WlanCloseHandle");
+    enum_interfaces = (NextWlanEnumInterfacesFn)GetProcAddress(library, "WlanEnumInterfaces");
+    scan = (NextWlanScanFn)GetProcAddress(library, "WlanScan");
+    get_available = (NextWlanGetAvailableFn)GetProcAddress(library, "WlanGetAvailableNetworkList");
+    get_bss_list = (NextWlanGetBssListFn)GetProcAddress(library, "WlanGetNetworkBssList");
+    free_memory = (NextWlanFreeMemoryFn)GetProcAddress(library, "WlanFreeMemory");
+    if (open_handle == NULL || close_handle == NULL || enum_interfaces == NULL ||
+        scan == NULL || get_available == NULL || get_bss_list == NULL ||
+        free_memory == NULL)
+        goto done;
+    if (open_handle(2, NULL, NULL, &handle) != ERROR_SUCCESS)
+        goto done;
+    if (enum_interfaces(handle, NULL, &interfaces) != ERROR_SUCCESS)
+        goto done;
+    for (DWORD i = 0; i < interfaces->dwNumberOfItems; ++i)
+    {
+        if (interfaces->InterfaceInfo[i].isState != wlan_interface_state_not_ready)
+        {
+            interface_guid = &interfaces->InterfaceInfo[i].InterfaceGuid;
+            break;
+        }
+    }
+    if (interface_guid == NULL)
+        goto done;
+    (void)scan(handle, interface_guid, NULL, NULL, NULL);
+    for (int attempt = 0; attempt < 25 && !next_wifi_stopping(wifi); ++attempt)
+    {
+        PWLAN_AVAILABLE_NETWORK_LIST current = NULL;
+        if (get_available(handle, interface_guid,
+                          WLAN_AVAILABLE_NETWORK_INCLUDE_ALL_ADHOC_PROFILES |
+                          WLAN_AVAILABLE_NETWORK_INCLUDE_ALL_MANUAL_HIDDEN_PROFILES,
+                          NULL, &current) == ERROR_SUCCESS)
+        {
+            if (available != NULL)
+                free_memory(available);
+            available = current;
+            if (available->dwNumberOfItems != 0)
+                break;
+        }
+        Sleep(100);
+    }
+    if (available == NULL)
+        goto done;
+    completed = true;
+    (void)get_bss_list(handle, interface_guid, NULL, (DOT11_BSS_TYPE)3, FALSE,
+                       NULL, &bss_list);
+    for (DWORD i = 0; i < available->dwNumberOfItems && found_count < 64; ++i)
+    {
+        const WLAN_AVAILABLE_NETWORK *network =
+            (const WLAN_AVAILABLE_NETWORK *)((const BYTE *)available->Network +
+                                             (size_t)i * sizeof(WLAN_AVAILABLE_NETWORK));
+        NextScanAp *ap = &found[found_count];
+        size_t length = network->dot11Ssid.uSSIDLength;
+        if (length > 32)
+            length = 32;
+        memset(ap, 0, sizeof(*ap));
+        for (size_t j = 0; j < length; ++j)
+        {
+            const unsigned char byte = network->dot11Ssid.ucSSID[j];
+            ap->ssid[j] = (byte >= 0x20 && byte < 0x7F && byte != '"' && byte != '\\') ?
+                          (char)byte : '?';
+        }
+        ap->ssid[length] = '\0';
+        if (filter_ssid[0] != '\0' &&
+            (strlen(filter_ssid) != length ||
+             memcmp(filter_ssid, network->dot11Ssid.ucSSID, length) != 0))
+            continue;
+        ap->ecn = next_wifi_ecn_from_auth(network->dot11DefaultAuthAlgorithm);
+        if (ap->ecn >= 0 && ap->ecn < 32 &&
+            (wifi->lapopt_auth_mask & (1u << ap->ecn)) == 0)
+            continue;
+        ap->rssi = -100 + (int)network->wlanSignalQuality / 2;
+        snprintf(ap->mac, sizeof(ap->mac), "%s", "00:00:00:00:00:00");
+        ap->channel = 1;
+        if (bss_list != NULL)
+        {
+            const WLAN_BSS_ENTRY *best = NULL;
+            size_t offset = offsetof(WLAN_BSS_LIST, wlanBssEntries);
+            for (DWORD j = 0; j < bss_list->dwNumberOfItems; ++j)
+            {
+                const WLAN_BSS_ENTRY *entry =
+                    (const WLAN_BSS_ENTRY *)((const BYTE *)bss_list + offset);
+                size_t next_offset = offset + entry->ulIeOffset + entry->ulIeSize;
+                if (entry->dot11Ssid.uSSIDLength == length &&
+                    memcmp(entry->dot11Ssid.ucSSID, network->dot11Ssid.ucSSID,
+                           length) == 0 &&
+                    (best == NULL || entry->lRssi > best->lRssi))
+                {
+                    best = entry;
+                }
+                if (next_offset <= offset || next_offset >= bss_list->dwTotalSize)
+                    break;
+                offset = next_offset;
+            }
+            if (best != NULL)
+            {
+                ap->rssi = best->lRssi;
+                snprintf(ap->mac, sizeof(ap->mac), "%02x:%02x:%02x:%02x:%02x:%02x",
+                         best->dot11Bssid[0], best->dot11Bssid[1],
+                         best->dot11Bssid[2], best->dot11Bssid[3],
+                         best->dot11Bssid[4], best->dot11Bssid[5]);
+                ap->channel = next_wifi_channel_from_frequency(best->ulChCenterFrequency);
+            }
+        }
+        if (ap->rssi < wifi->lapopt_rssi)
+            continue;
+        ++found_count;
+    }
+    qsort(found, found_count, sizeof(found[0]), next_wifi_scan_compare);
+    for (unsigned i = 0; i < found_count; ++i)
+    {
+        char response[160];
+        snprintf(response, sizeof(response), "+CWLAP:(%d,\"%s\",%d,\"%s\",%u)\r\n",
+                 found[i].ecn, found[i].ssid, found[i].rssi, found[i].mac,
+                 found[i].channel);
+        next_wifi_queue_text(wifi, response);
+    }
+
+done:
+    if (bss_list != NULL && free_memory != NULL)
+        free_memory(bss_list);
+    if (available != NULL && free_memory != NULL)
+        free_memory(available);
+    if (interfaces != NULL && free_memory != NULL)
+        free_memory(interfaces);
+    if (handle != NULL && close_handle != NULL)
+        close_handle(handle, NULL);
+    FreeLibrary(library);
+    return completed;
 }
 
 static bool next_wifi_handle_wifi_command(NextWifi *wifi,
@@ -1599,7 +2462,7 @@ static bool next_wifi_handle_wifi_command(NextWifi *wifi,
         strcmp(command, "AT+CWMODE_CUR=?") == 0 ||
         strcmp(command, "AT+CWMODE_DEF=?") == 0)
     {
-        next_wifi_queue_text(wifi, "+CWMODE:(1-3)\r\nOK\r\n");
+        next_wifi_queue_text(wifi, "+CWMODE:(0-3)\r\nOK\r\n");
         return true;
     }
     if (next_wifi_starts_with(command, "AT+CWMODE=") ||
@@ -1607,10 +2470,64 @@ static bool next_wifi_handle_wifi_command(NextWifi *wifi,
         next_wifi_starts_with(command, "AT+CWMODE_DEF="))
     {
         unsigned mode;
+        char mode_text[16];
         const char *arguments = strchr(command, '=') + 1;
-        if (next_wifi_parse_uint(arguments, &mode) && mode >= 1 && mode <= 3)
+        next_wifi_next_token(arguments, mode_text, sizeof(mode_text));
+        if (next_wifi_parse_uint(mode_text, &mode) && mode <= 3)
         {
             wifi->wifi_mode = (uint8_t)mode;
+            if (mode == 0)
+                wifi->station_connected = false;
+            next_wifi_queue_text(wifi, "OK\r\n");
+        }
+        else
+        {
+            next_wifi_queue_text(wifi, "ERROR\r\n");
+        }
+        return true;
+    }
+    if (strcmp(command, "AT+CWSTATE?") == 0)
+    {
+        char response[128];
+        unsigned state;
+        if (wifi->station_connected)
+            state = 2;
+        else if ((wifi->wifi_mode & 1) == 0)
+            state = 0;
+        else
+            state = 4;
+        snprintf(response, sizeof(response), "+CWSTATE:%u,\"%s\"\r\nOK\r\n",
+                 state, wifi->station_connected ? wifi->station_ssid : "");
+        next_wifi_queue_text(wifi, response);
+        return true;
+    }
+    if (strcmp(command, "AT+CWRECONNCFG?") == 0)
+    {
+        char response[64];
+        snprintf(response, sizeof(response), "+CWRECONNCFG:%u,%u\r\nOK\r\n",
+                 wifi->wifi_reconn_interval, wifi->wifi_reconn_repeat);
+        next_wifi_queue_text(wifi, response);
+        return true;
+    }
+    if (strcmp(command, "AT+CWRECONNCFG=?") == 0)
+    {
+        next_wifi_queue_text(wifi, "+CWRECONNCFG:(0-7200),(0-1000)\r\nOK\r\n");
+        return true;
+    }
+    if (next_wifi_starts_with(command, "AT+CWRECONNCFG="))
+    {
+        const char *cursor = strchr(command, '=') + 1;
+        char interval[16];
+        char repeat[16];
+        unsigned parsed_interval, parsed_repeat;
+        cursor = next_wifi_next_token(cursor, interval, sizeof(interval));
+        next_wifi_next_token(cursor, repeat, sizeof(repeat));
+        if (next_wifi_parse_uint(interval, &parsed_interval) &&
+            parsed_interval <= 7200 &&
+            next_wifi_parse_uint(repeat, &parsed_repeat) && parsed_repeat <= 1000)
+        {
+            wifi->wifi_reconn_interval = parsed_interval;
+            wifi->wifi_reconn_repeat = parsed_repeat;
             next_wifi_queue_text(wifi, "OK\r\n");
         }
         else
@@ -1643,6 +2560,23 @@ static bool next_wifi_handle_wifi_command(NextWifi *wifi,
         next_wifi_queue_text(wifi, "+CWJAP:(SSID,password)\r\nOK\r\n");
         return true;
     }
+    if (strcmp(command, "AT+CWJAP") == 0 ||
+        strcmp(command, "AT+CWJAP_CUR") == 0 ||
+        strcmp(command, "AT+CWJAP_DEF") == 0)
+    {
+        /* Execute form: reconnect with the last configuration. */
+        if (wifi->station_ssid[0] != '\0')
+        {
+            wifi->station_connected = true;
+            next_wifi_queue_text(
+                wifi, "WIFI CONNECTED\r\nWIFI GOT IP\r\n\r\nOK\r\n");
+        }
+        else
+        {
+            next_wifi_queue_text(wifi, "+CWJAP:3\r\nERROR\r\n");
+        }
+        return true;
+    }
     if (next_wifi_starts_with(command, "AT+CWJAP=") ||
         next_wifi_starts_with(command, "AT+CWJAP_CUR=") ||
         next_wifi_starts_with(command, "AT+CWJAP_DEF="))
@@ -1668,15 +2602,70 @@ static bool next_wifi_handle_wifi_command(NextWifi *wifi,
     if (strcmp(command, "AT+CWLAP") == 0 ||
         next_wifi_starts_with(command, "AT+CWLAP="))
     {
-        next_wifi_queue_text(
-            wifi,
-            "+CWLAP:(3,\"HOST NETWORK\",-30,\"00:00:00:00:00:00\",1)\r\n"
-            "+CWLAP:(2,\"HOST GUEST\",-58,\"02:00:00:00:00:01\",6)\r\nOK\r\n");
+        char filter[33] = {0};
+        if (command[strlen("AT+CWLAP")] == '=')
+        {
+            next_wifi_next_token(command + strlen("AT+CWLAP="), filter,
+                                 sizeof(filter));
+        }
+        if (!next_wifi_scan_aps(wifi, filter))
+        {
+            /* No host WLAN adapter: keep the deterministic fallback. */
+            if (filter[0] == '\0' || strcmp(filter, "HOST NETWORK") == 0)
+            {
+                next_wifi_queue_text(
+                    wifi, "+CWLAP:(3,\"HOST NETWORK\",-30,\"00:00:00:00:00:00\",1)\r\n");
+            }
+            if (filter[0] == '\0' || strcmp(filter, "HOST GUEST") == 0)
+            {
+                next_wifi_queue_text(
+                    wifi, "+CWLAP:(2,\"HOST GUEST\",-58,\"02:00:00:00:00:01\",6)\r\n");
+            }
+        }
+        next_wifi_queue_text(wifi, "OK\r\n");
+        return true;
+    }
+    if (strcmp(command, "AT+CWLAPOPT?") == 0)
+    {
+        char response[96];
+        snprintf(response, sizeof(response), "+CWLAPOPT:%u,%u,%d,%u\r\nOK\r\n",
+                 wifi->lapopt_reserved, wifi->lapopt_print_mask,
+                 wifi->lapopt_rssi, wifi->lapopt_auth_mask);
+        next_wifi_queue_text(wifi, response);
         return true;
     }
     if (next_wifi_starts_with(command, "AT+CWLAPOPT="))
     {
-        next_wifi_queue_text(wifi, "OK\r\n");
+        const char *cursor = strchr(command, '=') + 1;
+        char reserved[16];
+        char print_mask[16];
+        char rssi[16];
+        char auth_mask[24];
+        unsigned parsed;
+        cursor = next_wifi_next_token(cursor, reserved, sizeof(reserved));
+        cursor = next_wifi_next_token(cursor, print_mask, sizeof(print_mask));
+        cursor = next_wifi_next_token(cursor, rssi, sizeof(rssi));
+        next_wifi_next_token(cursor, auth_mask, sizeof(auth_mask));
+        if (next_wifi_parse_uint(reserved, &parsed))
+        {
+            wifi->lapopt_reserved = parsed;
+            if (next_wifi_parse_uint(print_mask, &parsed))
+                wifi->lapopt_print_mask = parsed;
+            if (rssi[0] != '\0')
+            {
+                char *end = NULL;
+                long value = strtol(rssi, &end, 10);
+                if (end != rssi && value >= -100 && value <= 40)
+                    wifi->lapopt_rssi = (int)value;
+            }
+            if (next_wifi_parse_uint(auth_mask, &parsed))
+                wifi->lapopt_auth_mask = parsed;
+            next_wifi_queue_text(wifi, "OK\r\n");
+        }
+        else
+        {
+            next_wifi_queue_text(wifi, "ERROR\r\n");
+        }
         return true;
     }
     if (strcmp(command, "AT+CWLIF") == 0)
@@ -1692,6 +2681,13 @@ static bool next_wifi_handle_wifi_command(NextWifi *wifi,
         {
             next_wifi_queue_text(wifi, "OK\r\n");
         }
+        return true;
+    }
+    if (strcmp(command, "AT+CWQIF") == 0 ||
+        next_wifi_starts_with(command, "AT+CWQIF="))
+    {
+        /* No host stations are attached to the emulated SoftAP. */
+        next_wifi_queue_text(wifi, "OK\r\n");
         return true;
     }
     if (strcmp(command, "AT+CIFSR") == 0)
@@ -2073,6 +3069,89 @@ static bool next_wifi_handle_wifi_command(NextWifi *wifi,
         next_wifi_queue_text(wifi, "OK\r\n");
         return true;
     }
+    if (strcmp(command, "AT+CWDHCPS?") == 0)
+    {
+        char response[128];
+        snprintf(response, sizeof(response), "+CWDHCPS:%u,\"%s\",\"%s\"\r\nOK\r\n",
+                 wifi->dhcp_ap_lease,
+                 wifi->dhcp_ap_custom ? wifi->dhcp_ap_start : "192.168.4.2",
+                 wifi->dhcp_ap_custom ? wifi->dhcp_ap_end : "192.168.4.15");
+        next_wifi_queue_text(wifi, response);
+        return true;
+    }
+    if (strcmp(command, "AT+CWDHCPS=?") == 0)
+    {
+        next_wifi_queue_text(wifi, "+CWDHCPS:(enable,lease time,start IP,end IP)\r\nOK\r\n");
+        return true;
+    }
+    if (next_wifi_starts_with(command, "AT+CWDHCPS="))
+    {
+        const char *cursor = strchr(command, '=') + 1;
+        char enable_text[8];
+        char lease_text[16];
+        char start_ip[16];
+        char end_ip[16];
+        unsigned enable, lease;
+        cursor = next_wifi_next_token(cursor, enable_text, sizeof(enable_text));
+        if (!next_wifi_parse_uint(enable_text, &enable) || enable > 1)
+        {
+            next_wifi_queue_text(wifi, "ERROR\r\n");
+            return true;
+        }
+        if (enable == 0)
+        {
+            wifi->dhcp_ap_custom = false;
+            next_wifi_queue_text(wifi, "OK\r\n");
+            return true;
+        }
+        cursor = next_wifi_next_token(cursor, lease_text, sizeof(lease_text));
+        cursor = next_wifi_next_token(cursor, start_ip, sizeof(start_ip));
+        next_wifi_next_token(cursor, end_ip, sizeof(end_ip));
+        if (next_wifi_parse_uint(lease_text, &lease) &&
+            lease >= 1 && lease <= 2880 && start_ip[0] != '\0' && end_ip[0] != '\0')
+        {
+            wifi->dhcp_ap_lease = lease;
+            snprintf(wifi->dhcp_ap_start, sizeof(wifi->dhcp_ap_start), "%s", start_ip);
+            snprintf(wifi->dhcp_ap_end, sizeof(wifi->dhcp_ap_end), "%s", end_ip);
+            wifi->dhcp_ap_custom = true;
+            next_wifi_queue_text(wifi, "OK\r\n");
+        }
+        else
+        {
+            next_wifi_queue_text(wifi, "ERROR\r\n");
+        }
+        return true;
+    }
+    if (strcmp(command, "AT+CWAPPROTO?") == 0 ||
+        strcmp(command, "AT+CWSTAPROTO?") == 0)
+    {
+        const bool ap = strcmp(command, "AT+CWAPPROTO?") == 0;
+        char response[48];
+        snprintf(response, sizeof(response), "+%s:%u\r\nOK\r\n",
+                 ap ? "CWAPPROTO" : "CWSTAPROTO",
+                 ap ? wifi->ap_proto : wifi->station_proto);
+        next_wifi_queue_text(wifi, response);
+        return true;
+    }
+    if (next_wifi_starts_with(command, "AT+CWAPPROTO=") ||
+        next_wifi_starts_with(command, "AT+CWSTAPROTO="))
+    {
+        unsigned value;
+        const bool ap = next_wifi_starts_with(command, "AT+CWAPPROTO=");
+        if (next_wifi_parse_uint(strchr(command, '=') + 1, &value) && value <= 7)
+        {
+            if (ap)
+                wifi->ap_proto = value;
+            else
+                wifi->station_proto = value;
+            next_wifi_queue_text(wifi, "OK\r\n");
+        }
+        else
+        {
+            next_wifi_queue_text(wifi, "ERROR\r\n");
+        }
+        return true;
+    }
     if (next_wifi_starts_with(command, "AT+CWJEAP="))
     {
         next_wifi_queue_text(wifi, "OK\r\n");
@@ -2193,9 +3272,24 @@ static bool next_wifi_handle_wifi_command(NextWifi *wifi,
         next_wifi_queue_text(wifi, response);
         return true;
     }
-    if (strcmp(command, "AT+CWLAPOPT?") == 0)
+    if (next_wifi_starts_with(command, "AT+CWSTARTSMART="))
     {
-        next_wifi_queue_text(wifi, "+CWLAPOPT:127,0\r\nOK\r\n");
+        const char *cursor = strchr(command, '=') + 1;
+        char type[8];
+        char floor_text[8];
+        unsigned parsed;
+        cursor = next_wifi_next_token(cursor, type, sizeof(type));
+        next_wifi_next_token(cursor, floor_text, sizeof(floor_text));
+        if (next_wifi_parse_uint(type, &parsed) && parsed >= 1 && parsed <= 3)
+        {
+            wifi->smart_type = parsed;
+            wifi->wps_enabled = true;
+            next_wifi_queue_text(wifi, "OK\r\n");
+        }
+        else
+        {
+            next_wifi_queue_text(wifi, "ERROR\r\n");
+        }
         return true;
     }
     if (strcmp(command, "AT+CWSTARTSMART") == 0 ||
@@ -2506,12 +3600,15 @@ static bool next_wifi_handle_connection_command(NextWifi *wifi,
     {
         int id;
         unsigned port;
+        unsigned local_port;
+        unsigned extra;
         char type[8];
         char host[256];
         bool has_slot = true;
         if (!next_wifi_parse_cipstart(command + strlen("AT+CIPSTART="),
                                       wifi->multiplex, &id, type, sizeof(type),
-                                      host, sizeof(host), &port))
+                                      host, sizeof(host), &port, &local_port,
+                                      &extra))
         {
             next_wifi_queue_text(wifi, "ERROR\r\n");
             return true;
@@ -2530,7 +3627,11 @@ static bool next_wifi_handle_connection_command(NextWifi *wifi,
                                  "ALREADY CONNECTED\r\nERROR\r\n");
             return true;
         }
-        if (next_wifi_open_connection(wifi, id, type, host, port))
+        if (next_wifi_open_connection_ex(wifi, id, type, host, port, local_port,
+                                         strcmp(type, "UDP") == 0 ||
+                                         strcmp(type, "UDPv6") == 0 ? 0 : extra,
+                                         strcmp(type, "UDP") == 0 ||
+                                         strcmp(type, "UDPv6") == 0 ? extra : 0))
         {
             next_wifi_connection_notice(wifi, id, "CONNECT");
             next_wifi_queue_text(wifi, "OK\r\n");
@@ -2556,17 +3657,17 @@ static bool next_wifi_handle_connection_command(NextWifi *wifi,
     }
     if (next_wifi_starts_with(command, "AT+CIPSEND="))
     {
-        next_wifi_begin_send(wifi, command + strlen("AT+CIPSEND="));
+        next_wifi_begin_send(wifi, command + strlen("AT+CIPSEND="), false);
         return true;
     }
     if (next_wifi_starts_with(command, "AT+CIPSENDEX="))
     {
-        next_wifi_begin_send(wifi, command + strlen("AT+CIPSENDEX="));
+        next_wifi_begin_send(wifi, command + strlen("AT+CIPSENDEX="), true);
         return true;
     }
     if (next_wifi_starts_with(command, "AT+CIPSENDBUF="))
     {
-        next_wifi_begin_send(wifi, command + strlen("AT+CIPSENDBUF="));
+        next_wifi_begin_send(wifi, command + strlen("AT+CIPSENDBUF="), false);
         return true;
     }
     if (strcmp(command, "AT+CIPCLOSE") == 0 ||
@@ -2603,12 +3704,32 @@ static bool next_wifi_handle_connection_command(NextWifi *wifi,
     {
         char host[256];
         char address[64];
+        char network_text[8] = {0};
+        unsigned ip_network = 1;
         const char *arguments = command + strlen("AT+CIPDOMAIN=");
+        const char *cursor = next_wifi_trim_quotes(arguments);
         char response[96];
-        next_wifi_copy_unquoted(host, sizeof(host),
-                                next_wifi_trim_quotes(arguments));
+        next_wifi_copy_unquoted(host, sizeof(host), cursor);
+        while (*cursor != '\0' && *cursor != '"')
+            ++cursor;
+        if (*cursor == '"')
+            ++cursor;
+        next_wifi_next_token(cursor, network_text, sizeof(network_text));
+        if (network_text[0] != '\0' &&
+            (!next_wifi_parse_uint(network_text, &ip_network) ||
+             ip_network < 1 || ip_network > 3))
+        {
+            next_wifi_queue_text(wifi, "ERROR\r\n");
+            return true;
+        }
+        if (!wifi->ipv6 && ip_network == 3)
+        {
+            next_wifi_queue_text(wifi, "ERROR\r\n");
+            return true;
+        }
         if (wifi->station_connected && host[0] != '\0' &&
-            next_wifi_resolve_host(wifi, host, address, sizeof(address)))
+            next_wifi_resolve_host(wifi, host, address, sizeof(address),
+                                   ip_network))
         {
             snprintf(response, sizeof(response), "+CIPDOMAIN:%s\r\nOK\r\n",
                      address);
@@ -2634,11 +3755,14 @@ static bool next_wifi_handle_connection_command(NextWifi *wifi,
     {
         int id;
         unsigned port;
+        unsigned local_port;
+        unsigned extra;
         char type[8];
         char host[256];
         if (!next_wifi_parse_cipstart(command + strlen("AT+CIPSTARTEX="),
                                       false, &id, type, sizeof(type),
-                                      host, sizeof(host), &port))
+                                      host, sizeof(host), &port, &local_port,
+                                      &extra))
         {
             next_wifi_queue_text(wifi, "ERROR\r\n");
             return true;
@@ -2649,7 +3773,11 @@ static bool next_wifi_handle_connection_command(NextWifi *wifi,
                 ++id;
         }
         if (id >= NEXT_WIFI_MAX_CONNECTIONS || wifi->connections[id].active ||
-            !next_wifi_open_connection(wifi, id, type, host, port))
+            !next_wifi_open_connection_ex(wifi, id, type, host, port, local_port,
+                                          strcmp(type, "UDP") == 0 ||
+                                          strcmp(type, "UDPv6") == 0 ? 0 : extra,
+                                          strcmp(type, "UDP") == 0 ||
+                                          strcmp(type, "UDPv6") == 0 ? extra : 0))
         {
             next_wifi_queue_text(wifi, "ERROR\r\n");
             return true;
@@ -2667,11 +3795,12 @@ static bool next_wifi_handle_connection_command(NextWifi *wifi,
             if (!connection->active)
                 continue;
             snprintf(response, sizeof(response),
-                     "+CIPSTATE:%u,\"%s\",\"%s\",%u,%u,0\r\n", i,
+                     "+CIPSTATE:%u,\"%s\",\"%s\",%u,%u,%d\r\n", i,
                      connection->type,
                      connection->peer_host[0] != '\0' ? connection->peer_host
                                                      : connection->host,
-                     connection->remote_port, connection->local_port);
+                     connection->remote_port, connection->local_port,
+                     connection->server ? 1 : 0);
             next_wifi_queue_text(wifi, response);
         }
         next_wifi_queue_text(wifi, "OK\r\n");
@@ -2830,6 +3959,309 @@ static bool next_wifi_handle_connection_command(NextWifi *wifi,
         next_wifi_queue_text(wifi, "OK\r\n");
         return true;
     }
+    if (strcmp(command, "AT+CIPSSLCCONF?") == 0)
+    {
+        char response[64];
+        const unsigned count = wifi->multiplex ? NEXT_WIFI_MAX_CONNECTIONS : 1;
+        for (unsigned i = 0; i < count; ++i)
+        {
+            snprintf(response, sizeof(response), "+CIPSSLCCONF:%u,%u,%u,%u\r\n",
+                     i, wifi->ssl_auth[i], wifi->ssl_pki[i], wifi->ssl_ca[i]);
+            next_wifi_queue_text(wifi, response);
+        }
+        next_wifi_queue_text(wifi, "OK\r\n");
+        return true;
+    }
+    if (next_wifi_starts_with(command, "AT+CIPSSLCCONF="))
+    {
+        const char *cursor = strchr(command, '=') + 1;
+        char tokens[4][16];
+        unsigned values[4] = {0, 0, 0, 0};
+        unsigned base = 0;
+        bool ok = true;
+        for (unsigned i = 0; i < 4; ++i)
+        {
+            cursor = next_wifi_next_token(cursor, tokens[i], sizeof(tokens[i]));
+            if (tokens[i][0] == '\0')
+                break;
+            if (!next_wifi_parse_uint(tokens[i], &values[i]))
+                ok = false;
+        }
+        if (wifi->multiplex)
+            base = 1;
+        {
+            const unsigned id = base ? values[0] : 0;
+            const unsigned auth = values[base];
+            const unsigned pki = values[base + 1];
+            const unsigned ca = values[base + 2];
+            const unsigned last = id == NEXT_WIFI_MAX_CONNECTIONS ?
+                                  NEXT_WIFI_MAX_CONNECTIONS - 1 : id;
+            if (!ok || id > NEXT_WIFI_MAX_CONNECTIONS || auth > 3 ||
+                pki > 255 || ca > 255)
+            {
+                next_wifi_queue_text(wifi, "ERROR\r\n");
+                return true;
+            }
+            for (unsigned i = id; i <= last; ++i)
+            {
+                if (wifi->connections[i].active)
+                {
+                    next_wifi_queue_text(wifi, "ERROR\r\n");
+                    return true;
+                }
+            }
+            for (unsigned i = id; i <= last; ++i)
+            {
+                wifi->ssl_auth[i] = (uint8_t)auth;
+                wifi->ssl_pki[i] = (uint8_t)pki;
+                wifi->ssl_ca[i] = (uint8_t)ca;
+            }
+        }
+        next_wifi_queue_text(wifi, "OK\r\n");
+        return true;
+    }
+    if (strcmp(command, "AT+CIPSSLCCN?") == 0)
+    {
+        char response[96];
+        const unsigned count = wifi->multiplex ? NEXT_WIFI_MAX_CONNECTIONS : 1;
+        for (unsigned i = 0; i < count; ++i)
+        {
+            snprintf(response, sizeof(response), "+CIPSSLCCN:%u,\"%s\"\r\n",
+                     i, wifi->ssl_cn[i]);
+            next_wifi_queue_text(wifi, response);
+        }
+        next_wifi_queue_text(wifi, "OK\r\n");
+        return true;
+    }
+    if (next_wifi_starts_with(command, "AT+CIPSSLCCN="))
+    {
+        const char *cursor = strchr(command, '=') + 1;
+        char name[65];
+        unsigned id = 0;
+        unsigned parsed;
+        if (wifi->multiplex)
+        {
+            char id_text[8];
+            cursor = next_wifi_next_token(cursor, id_text, sizeof(id_text));
+            if (!next_wifi_parse_uint(id_text, &id))
+            {
+                next_wifi_queue_text(wifi, "ERROR\r\n");
+                return true;
+            }
+        }
+        next_wifi_next_token(cursor, name, sizeof(name));
+        {
+            const unsigned last = id == NEXT_WIFI_MAX_CONNECTIONS ?
+                                  NEXT_WIFI_MAX_CONNECTIONS - 1 : id;
+            if (id > NEXT_WIFI_MAX_CONNECTIONS || name[0] == '\0')
+            {
+                next_wifi_queue_text(wifi, "ERROR\r\n");
+                return true;
+            }
+            for (unsigned i = id; i <= last; ++i)
+            {
+                if (wifi->connections[i].active)
+                {
+                    next_wifi_queue_text(wifi, "ERROR\r\n");
+                    return true;
+                }
+            }
+            for (unsigned i = id; i <= last; ++i)
+                snprintf(wifi->ssl_cn[i], sizeof(wifi->ssl_cn[i]), "%s", name);
+            (void)parsed;
+        }
+        next_wifi_queue_text(wifi, "OK\r\n");
+        return true;
+    }
+    if (strcmp(command, "AT+CIPSSLCSNI?") == 0)
+    {
+        char response[320];
+        const unsigned count = wifi->multiplex ? NEXT_WIFI_MAX_CONNECTIONS : 1;
+        for (unsigned i = 0; i < count; ++i)
+        {
+            snprintf(response, sizeof(response), "+CIPSSLCSNI:%u,\"%s\"\r\n",
+                     i, wifi->tls_server_name[i]);
+            next_wifi_queue_text(wifi, response);
+        }
+        next_wifi_queue_text(wifi, "OK\r\n");
+        return true;
+    }
+    if (next_wifi_starts_with(command, "AT+CIPSSLCSNI="))
+    {
+        const char *cursor = strchr(command, '=') + 1;
+        char name[256];
+        unsigned id = 0;
+        if (wifi->multiplex)
+        {
+            char id_text[8];
+            cursor = next_wifi_next_token(cursor, id_text, sizeof(id_text));
+            if (!next_wifi_parse_uint(id_text, &id))
+            {
+                next_wifi_queue_text(wifi, "ERROR\r\n");
+                return true;
+            }
+        }
+        next_wifi_next_token(cursor, name, sizeof(name));
+        if (id >= NEXT_WIFI_MAX_CONNECTIONS || name[0] == '\0' ||
+            wifi->connections[id].active)
+        {
+            next_wifi_queue_text(wifi, "ERROR\r\n");
+            return true;
+        }
+        snprintf(wifi->tls_server_name[id], sizeof(wifi->tls_server_name[id]),
+                 "%s", name);
+        next_wifi_queue_text(wifi, "OK\r\n");
+        return true;
+    }
+    if (strcmp(command, "AT+CIPSSLCALPN?") == 0)
+    {
+        char response[384];
+        const unsigned count = wifi->multiplex ? NEXT_WIFI_MAX_CONNECTIONS : 1;
+        for (unsigned i = 0; i < count; ++i)
+        {
+            size_t position = (size_t)snprintf(response, sizeof(response),
+                                              "+CIPSSLCALPN:%u", i);
+            for (unsigned j = 0; j < wifi->ssl_alpn_count[i]; ++j)
+            {
+                const int written = snprintf(response + position,
+                                             sizeof(response) - position,
+                                             ",\"%s\"", wifi->ssl_alpn[i][j]);
+                if (written < 0 || (size_t)written >= sizeof(response) - position)
+                    break;
+                position += (size_t)written;
+            }
+            snprintf(response + position, sizeof(response) - position, "\r\n");
+            next_wifi_queue_text(wifi, response);
+        }
+        next_wifi_queue_text(wifi, "OK\r\n");
+        return true;
+    }
+    if (next_wifi_starts_with(command, "AT+CIPSSLCALPN="))
+    {
+        const char *cursor = strchr(command, '=') + 1;
+        char count_text[8];
+        unsigned id = 0;
+        unsigned alpn_count = 0;
+        if (wifi->multiplex)
+        {
+            cursor = next_wifi_next_token(cursor, count_text, sizeof(count_text));
+            if (!next_wifi_parse_uint(count_text, &id) ||
+                id >= NEXT_WIFI_MAX_CONNECTIONS)
+            {
+                next_wifi_queue_text(wifi, "ERROR\r\n");
+                return true;
+            }
+        }
+        cursor = next_wifi_next_token(cursor, count_text, sizeof(count_text));
+        if (!next_wifi_parse_uint(count_text, &alpn_count) || alpn_count > 5 ||
+            wifi->connections[id].active)
+        {
+            next_wifi_queue_text(wifi, "ERROR\r\n");
+            return true;
+        }
+        wifi->ssl_alpn_count[id] = 0;
+        for (unsigned i = 0; i < alpn_count; ++i)
+        {
+            char alpn[64];
+            cursor = next_wifi_next_token(cursor, alpn, sizeof(alpn));
+            if (alpn[0] == '\0')
+                break;
+            snprintf(wifi->ssl_alpn[id][i], sizeof(wifi->ssl_alpn[id][i]),
+                     "%s", alpn);
+            wifi->ssl_alpn_count[id] = i + 1;
+        }
+        next_wifi_queue_text(wifi, "OK\r\n");
+        return true;
+    }
+    if (strcmp(command, "AT+CIPSSLCPSK?") == 0)
+    {
+        char response[160];
+        const unsigned count = wifi->multiplex ? NEXT_WIFI_MAX_CONNECTIONS : 1;
+        for (unsigned i = 0; i < count; ++i)
+        {
+            snprintf(response, sizeof(response), "+CIPSSLCPSK:%u,\"%s\",\"%s\"\r\n",
+                     i, wifi->ssl_psk[i], wifi->ssl_psk_hint[i]);
+            next_wifi_queue_text(wifi, response);
+        }
+        next_wifi_queue_text(wifi, "OK\r\n");
+        return true;
+    }
+    if (next_wifi_starts_with(command, "AT+CIPSSLCPSK="))
+    {
+        const char *cursor = strchr(command, '=') + 1;
+        char psk[33];
+        char hint[33];
+        unsigned id = 0;
+        if (wifi->multiplex)
+        {
+            char id_text[8];
+            cursor = next_wifi_next_token(cursor, id_text, sizeof(id_text));
+            if (!next_wifi_parse_uint(id_text, &id) ||
+                id >= NEXT_WIFI_MAX_CONNECTIONS)
+            {
+                next_wifi_queue_text(wifi, "ERROR\r\n");
+                return true;
+            }
+        }
+        cursor = next_wifi_next_token(cursor, psk, sizeof(psk));
+        next_wifi_next_token(cursor, hint, sizeof(hint));
+        if (psk[0] == '\0' || wifi->connections[id].active)
+        {
+            next_wifi_queue_text(wifi, "ERROR\r\n");
+            return true;
+        }
+        snprintf(wifi->ssl_psk[id], sizeof(wifi->ssl_psk[id]), "%s", psk);
+        snprintf(wifi->ssl_psk_hint[id], sizeof(wifi->ssl_psk_hint[id]),
+                 "%s", hint);
+        next_wifi_queue_text(wifi, "OK\r\n");
+        return true;
+    }
+    if (strcmp(command, "AT+CIPSSLSIZE?") == 0)
+    {
+        char response[48];
+        snprintf(response, sizeof(response), "+CIPSSLSIZE:%u\r\nOK\r\n",
+                 wifi->ssl_buffer_size);
+        next_wifi_queue_text(wifi, response);
+        return true;
+    }
+    if (next_wifi_starts_with(command, "AT+CIPSSLSIZE="))
+    {
+        unsigned size;
+        if (next_wifi_parse_uint(command + strlen("AT+CIPSSLSIZE="), &size) &&
+            size >= 512 && size <= 4096)
+        {
+            wifi->ssl_buffer_size = size;
+            next_wifi_queue_text(wifi, "OK\r\n");
+        }
+        else
+        {
+            next_wifi_queue_text(wifi, "ERROR\r\n");
+        }
+        return true;
+    }
+    if (strcmp(command, "AT+CIPSSL?") == 0)
+    {
+        char response[40];
+        snprintf(response, sizeof(response), "+CIPSSL:%u\r\nOK\r\n",
+                 wifi->ssl_enabled);
+        next_wifi_queue_text(wifi, response);
+        return true;
+    }
+    if (next_wifi_starts_with(command, "AT+CIPSSL="))
+    {
+        unsigned enabled;
+        if (next_wifi_parse_uint(command + strlen("AT+CIPSSL="), &enabled) &&
+            enabled <= 1)
+        {
+            wifi->ssl_enabled = enabled;
+            next_wifi_queue_text(wifi, "OK\r\n");
+        }
+        else
+        {
+            next_wifi_queue_text(wifi, "ERROR\r\n");
+        }
+        return true;
+    }
     if (next_wifi_starts_with(command, "AT+CIPSSL"))
     {
         next_wifi_queue_text(wifi, "ERROR\r\n");
@@ -2837,6 +4269,52 @@ static bool next_wifi_handle_connection_command(NextWifi *wifi,
     }
     if (next_wifi_starts_with(command, "AT+SAVETRANSLINK="))
     {
+        const char *cursor = strchr(command, '=') + 1;
+        char mode_text[8];
+        char host[256];
+        char port_text[16];
+        char type_text[8];
+        char aux_text[16];
+        unsigned mode, port, aux = 0;
+        cursor = next_wifi_next_token(cursor, mode_text, sizeof(mode_text));
+        if (!next_wifi_parse_uint(mode_text, &mode) || mode > 1)
+        {
+            next_wifi_queue_text(wifi, "ERROR\r\n");
+            return true;
+        }
+        if (mode == 0)
+        {
+            wifi->saved_translink = false;
+            next_wifi_queue_text(wifi, "OK\r\n");
+            return true;
+        }
+        cursor = next_wifi_next_token(cursor, host, sizeof(host));
+        cursor = next_wifi_next_token(cursor, port_text, sizeof(port_text));
+        cursor = next_wifi_next_token(cursor, type_text, sizeof(type_text));
+        next_wifi_next_token(cursor, aux_text, sizeof(aux_text));
+        if (type_text[0] == '\0')
+            snprintf(type_text, sizeof(type_text), "%s", "TCP");
+        for (char *p = type_text; *p != '\0'; ++p)
+            *p = (char)toupper((unsigned char)*p);
+        if (aux_text[0] != '\0' && !next_wifi_parse_uint(aux_text, &aux))
+            aux = 0;
+        if (host[0] == '\0' ||
+            !next_wifi_parse_uint(port_text, &port) || port == 0 || port > 65535 ||
+            (strcmp(type_text, "TCP") != 0 && strcmp(type_text, "UDP") != 0 &&
+             strcmp(type_text, "SSL") != 0 && strcmp(type_text, "TCPv6") != 0 &&
+             strcmp(type_text, "UDPv6") != 0 && strcmp(type_text, "SSLv6") != 0) ||
+            aux > 65535)
+        {
+            next_wifi_queue_text(wifi, "ERROR\r\n");
+            return true;
+        }
+        snprintf(wifi->saved_translink_host,
+                 sizeof(wifi->saved_translink_host), "%s", host);
+        snprintf(wifi->saved_translink_type,
+                 sizeof(wifi->saved_translink_type), "%s", type_text);
+        wifi->saved_translink_port = port;
+        wifi->saved_translink_aux = aux;
+        wifi->saved_translink = true;
         next_wifi_queue_text(wifi, "OK\r\n");
         return true;
     }
@@ -2867,6 +4345,8 @@ static void next_wifi_command(NextWifi *wifi, char *command)
     {
         return;
     }
+    if (wifi->syslog_enabled)
+        next_wifi_queue_text(wifi, "ERR CODE:0x01090000\r\n");
     next_wifi_queue_text(wifi, "ERROR\r\n");
 }
 
@@ -2874,6 +4354,25 @@ static void next_wifi_process_tx_byte(NextWifi *wifi, uint8_t value)
 {
     if (wifi->send_payload != NULL)
     {
+        if (wifi->send_expanded)
+        {
+            if (wifi->send_escaped)
+            {
+                wifi->send_escaped = false;
+                if (value == '0')
+                {
+                    /* \0 trigger: send what has been accumulated. */
+                    wifi->send_length = wifi->send_received;
+                    next_wifi_finish_send(wifi);
+                    return;
+                }
+            }
+            else if (value == '\\')
+            {
+                wifi->send_escaped = true;
+                return;
+            }
+        }
         wifi->send_payload[wifi->send_received++] = value;
         if (wifi->send_received == wifi->send_length)
             next_wifi_finish_send(wifi);
@@ -3121,6 +4620,7 @@ static DWORD WINAPI next_wifi_thread(void *parameter)
             next_wifi_poll_listener(wifi);
             for (int i = 0; i < NEXT_WIFI_MAX_CONNECTIONS; ++i)
                 next_wifi_poll_connection(wifi, i);
+            next_wifi_poll_transparent(wifi);
         }
         WaitForSingleObject(wifi->wake_event, count != 0 ? 0 : 5);
     }
@@ -3137,18 +4637,22 @@ NextWifi *next_wifi_create(void)
     InitializeCriticalSection(&wifi->lock);
     wifi->wake_event = CreateEventA(NULL, FALSE, FALSE, NULL);
     wifi->stop_event = CreateEventA(NULL, TRUE, FALSE, NULL);
+    wifi->rx_space_event = CreateEventA(NULL, FALSE, FALSE, NULL);
     wifi->winsock_ready = WSAStartup(MAKEWORD(2, 2), &data) == 0;
     wifi->listener = INVALID_SOCKET;
     wifi->pi.listener = INVALID_SOCKET;
     wifi->pi.peer = INVALID_SOCKET;
     for (unsigned i = 0; i < NEXT_WIFI_MAX_CONNECTIONS; ++i)
         wifi->connections[i].socket = INVALID_SOCKET;
-    if (wifi->wake_event == NULL || wifi->stop_event == NULL)
+    if (wifi->wake_event == NULL || wifi->stop_event == NULL ||
+        wifi->rx_space_event == NULL)
     {
         if (wifi->wake_event != NULL)
             CloseHandle(wifi->wake_event);
         if (wifi->stop_event != NULL)
             CloseHandle(wifi->stop_event);
+        if (wifi->rx_space_event != NULL)
+            CloseHandle(wifi->rx_space_event);
         if (wifi->winsock_ready)
             WSACleanup();
         DeleteCriticalSection(&wifi->lock);
@@ -3161,6 +4665,7 @@ NextWifi *next_wifi_create(void)
     wifi->thread = CreateThread(NULL, 0, next_wifi_thread, wifi, 0, NULL);
     if (wifi->thread == NULL)
     {
+        CloseHandle(wifi->rx_space_event);
         CloseHandle(wifi->stop_event);
         CloseHandle(wifi->wake_event);
         if (wifi->winsock_ready)
@@ -3180,6 +4685,7 @@ void next_wifi_destroy(NextWifi *wifi)
     SetEvent(wifi->wake_event);
     WaitForSingleObject(wifi->thread, INFINITE);
     CloseHandle(wifi->thread);
+    CloseHandle(wifi->rx_space_event);
     CloseHandle(wifi->stop_event);
     CloseHandle(wifi->wake_event);
     next_wifi_set_pi_listener(wifi, false, 0);
@@ -3653,6 +5159,7 @@ void next_wifi_advance(NextWifi *wifi, uint64_t ticks, uint32_t system_clock_hz)
     }
     const bool transmitted = wifi->to_esp.count != queued;
     LeaveCriticalSection(&wifi->lock);
+    SetEvent(wifi->rx_space_event);
     if (transmitted)
         SetEvent(wifi->wake_event);
 }
@@ -3834,6 +5341,7 @@ uint8_t next_wifi_read_rx(NextWifi *wifi)
         --wifi->rx_count;
     }
     LeaveCriticalSection(&wifi->lock);
+    SetEvent(wifi->rx_space_event);
     SetEvent(wifi->wake_event);
     return value;
 }
