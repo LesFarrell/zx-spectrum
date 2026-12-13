@@ -223,9 +223,9 @@ static void next_dma_finish_block(NextDma *dma) {
     if (dma->auto_restart) {
         next_dma_load_addresses(dma);
         dma->counter = next_dma_counter_init(dma);
-    } else {
-        dma->at_least_one = false;
     }
+    /* at_least_one (status T bit) survives end-of-block; it is cleared
+       only by the $8B/$C3/$83 reinitialisation commands. */
 }
 
 /* Bytes left in the block from the current counter position. */
@@ -237,6 +237,8 @@ static uint32_t next_dma_block_bytes(const NextDma *dma) {
             return 1;
         return (uint32_t)width * height;
     }
+    if (dma->block_len == 0)
+        return 65536;
     return dma->counter < dma->block_len ? (uint32_t)dma->block_len - dma->counter :
            dma->counter == 0xFFFF ? (uint32_t)dma->block_len + 1 : 1;
 }
@@ -313,6 +315,11 @@ static void next_dma_apply_pending(NextMachine *machine, NextDma *dma, uint8_t o
         break;
     case NEXT_DMA_OP_A_TIMING:
         dma->a_cycle_len = next_dma_cycle_len(value);
+        if (value & 0x20) {
+            /* A following byte is consumed but discarded (dma.vhd
+               R1_BYTE_1); unlike Port B it does not set a prescaler. */
+            next_dma_push(dma, NEXT_DMA_OP_IGNORE);
+        }
         break;
     case NEXT_DMA_OP_B_TIMING:
         dma->b_cycle_len = next_dma_cycle_len(value);
@@ -347,13 +354,15 @@ static void next_dma_apply_pending(NextMachine *machine, NextDma *dma, uint8_t o
         dma->ddma_geometry[(dma->ddma_command - 0xE3) >> 2] = value;
         break;
     case NEXT_DMA_OP_DDMA_HIGH:
-        dma->ddma_geometry[(dma->ddma_command - 0xE3) >> 2] |= (uint16_t)value << 8;
+        dma->ddma_geometry[(dma->ddma_command - 0xE3) >> 2] =
+            (uint16_t)((dma->ddma_geometry[(dma->ddma_command - 0xE3) >> 2] & 0xFFu) |
+                       ((uint16_t)value << 8));
         break;
     case NEXT_DMA_OP_DDMA_X_LOW:
         dma->ddma_x = value;
         break;
     case NEXT_DMA_OP_DDMA_X_HIGH:
-        dma->ddma_x |= (uint16_t)(value & 1) << 8;
+        dma->ddma_x = (uint16_t)((dma->ddma_x & 0xFFu) | ((uint16_t)(value & 1) << 8));
         break;
     case NEXT_DMA_OP_DDMA_Y: {
         const bool columns = (machine->nextregs[0x70] & 0x30) != 0;
@@ -376,6 +385,7 @@ static void next_dma_command(NextMachine *machine, NextDma *dma, uint8_t value) 
     switch (value) {
     case 0xC3:
         next_dma_clear_extension(dma);
+        dma->pending_count = 0;
         dma->in_transfer = false;
         dma->active_burst = false;
         dma->hold_cpu = false;
@@ -420,6 +430,8 @@ static void next_dma_command(NextMachine *machine, NextDma *dma, uint8_t value) 
         next_dma_trigger(machine, dma);
         break;
     case 0xC7:
+        /* Only the Port A timing byte resets (to 01); the prescaler is
+           untouched (dma.vhd). */
         dma->a_cycle_len = NEXT_DMA_RESET_CYCLE_LEN;
         break;
     case 0xCB:
@@ -525,6 +537,12 @@ static void next_dma_decode_base(NextMachine *machine, NextDma *dma, uint8_t val
 void next_dma_write_command(NextMachine *machine, uint8_t value) {
     NextDma *dma = &machine->dma;
     if (dma->wedged) {
+        /* DMA_RESET is the one command accepted while wedged. */
+        if (value == 0xC3)
+        {
+            dma->wedged = false;
+            next_dma_command(machine, dma, value);
+        }
         return;
     }
     if (dma->pending_count > 0) {

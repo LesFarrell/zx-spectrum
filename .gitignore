@@ -12,7 +12,6 @@ src/Scintilla.dll
 /bin/
 /build/
 /redist/
-src/roms/plus3.rom
-src/roms/plus2.rom
-src/roms/plus2a.rom
+*.pdb
+.z80emu-zexall/
 games

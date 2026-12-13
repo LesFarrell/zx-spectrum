@@ -186,7 +186,8 @@ typedef void (*ay38910_out_t)(int port_id, uint8_t data, void* user_data);
 typedef enum {
     AY38910_TYPE_8910 = 0,
     AY38910_TYPE_8912,
-    AY38910_TYPE_8913
+    AY38910_TYPE_8913,
+    AY38910_TYPE_YM2149
 } ay38910_type_t;
 
 // setup parameters for ay38910_init() call
@@ -220,11 +221,14 @@ typedef struct {
 // the envelope generator
 typedef struct {
     uint16_t period;
-    uint16_t counter;
+    /* Counts master ticks up to period*16, which exceeds uint16_t for
+       periods >= 4096; a 16-bit counter would wrap and never step. */
+    uint32_t counter;
     bool shape_holding;
     bool shape_hold;
     uint8_t shape_counter;
     uint8_t shape_state;
+    uint8_t shape_sub;      /* YM2149: second half of the current level */
 } ay38910_env_t;
 
 // AY-3-8910 state
@@ -265,6 +269,8 @@ typedef struct {
     int sample_period;
     int sample_counter;
     int sample_step;
+    float sample_sum;
+    uint32_t sample_count;
     float mag;
     float sample;
     float dcadj_sum;
@@ -291,6 +297,8 @@ uint64_t ay38910_iorq(ay38910_t* ay, uint64_t pins);
 bool ay38910_tick(ay38910_t* ay);
 // helper functions to directly write register values and update dependent state, not intended for regular operation!
 void ay38910_set_register(ay38910_t* ay, uint8_t addr, uint8_t data);
+/* Switch chip flavour (AY vs YM2149 envelope behaviour) at runtime. */
+void ay38910_set_type(ay38910_t* ay, ay38910_type_t type);
 void ay38910_set_addr_latch(ay38910_t* ay, uint8_t addr);
 // prepare ay38910_t snapshot for saving
 void ay38910_snapshot_onsave(ay38910_t* snapshot);
@@ -347,6 +355,19 @@ static const float _ay38910_volumes[16] = {
   0.635324635691f,
   0.805584802014f,
   1.0f
+};
+
+/* YM2149 32-step volume table (also from ayumi). Fixed amplitudes use the
+   odd entries; the envelope sweeps all 32. */
+static const float _ay38910_ym_volumes[32] = {
+    0.0f, 0.0f, 0.00465400167849f, 0.00772106507973f,
+    0.0109559777218f, 0.0139620050355f, 0.0169985503929f, 0.0200198367285f,
+    0.024368657969f, 0.029694056611f, 0.0350652323186f, 0.0403906309606f,
+    0.0485389486534f, 0.0583352407111f, 0.0680552376593f, 0.0777752346075f,
+    0.0925154497597f, 0.111085679408f, 0.129747463188f, 0.148485542077f,
+    0.17666895552f, 0.211551079576f, 0.246387426566f, 0.281101701381f,
+    0.333730067903f, 0.400427252613f, 0.467383840696f, 0.53443198291f,
+    0.635172045472f, 0.75800717174f, 0.879926756695f, 1.0f
 };
 
 // canned envelope generator shapes
@@ -414,17 +435,33 @@ static void _ay38910_update_values(ay38910_t* ay) {
     if (ay->noise.period == 0) {
         ay->noise.period = 1;
     }
-    // envelope generator values
+    // envelope generator values (period 0 is kept: on hardware it steps
+    // at half the period-1 rate, unlike tone/noise where 0 means 1)
     ay->env.period = (ay->period_env_coarse<<8)|ay->period_env_fine;
-    if (ay->env.period == 0) {
-        ay->env.period = 1;
+}
+
+/* Current envelope output level index: 0..15 for AY types, the expanded
+   0..31 for the YM2149, whose envelope runs at twice the step rate. */
+static uint8_t _ay38910_env_level(const ay38910_t* ay) {
+    const uint8_t level = _ay38910_shapes[ay->env_shape_cycle & 0x0F][ay->env.shape_counter & 0x1F];
+    if (ay->type != AY38910_TYPE_YM2149) {
+        return level;
     }
+    const int attack = (ay->env_shape_cycle & AY38910_ENV_ATTACK) != 0;
+    return (uint8_t)(level * 2 + (attack ? ay->env.shape_sub : 1 - ay->env.shape_sub));
 }
 
 // reset the env shape generator, only called when env-shape register is updated
 static void _ay38910_restart_env_shape(ay38910_t* ay) {
     ay->env.shape_holding = false;
     ay->env.shape_counter = 0;
+    ay->env.shape_sub = 0;
+    ay->env.counter = 0;
+    /* The output level follows the generator position, which has just
+       been rewound: a decay shape must jump straight back to its first
+       level (15) instead of staying at the old level until the envelope
+       period expires. */
+    ay->env.shape_state = _ay38910_env_level(ay);
     if (!(ay->env_shape_cycle & AY38910_ENV_CONTINUE) || (ay->env_shape_cycle & AY38910_ENV_HOLD)) {
         ay->env.shape_hold = true;
     }
@@ -466,6 +503,18 @@ void ay38910_reset(ay38910_t* ay) {
     for (int i = 0; i < AY38910_NUM_REGISTERS; i++) {
         ay->reg[i] = 0;
     }
+    /* A reset also returns the generators to their power-on state:
+       snapshot loads reset-then-reprogram registers and must not inherit
+       the tone phase, noise sequence position or envelope level. */
+    for (int i = 0; i < AY38910_NUM_CHANNELS; i++) {
+        ay->tone[i].counter = 0;
+        ay->tone[i].bit = 0;
+    }
+    ay->noise.counter = 0;
+    ay->noise.bit = 0;
+    ay->noise.rng = 1;
+    ay->sample_sum = 0.0f;
+    ay->sample_count = 0;
     _ay38910_update_values(ay);
     _ay38910_restart_env_shape(ay);
 }
@@ -498,47 +547,88 @@ bool ay38910_tick(ay38910_t* ay) {
         }
     }
 
-    // tick the envelope generator
-    if ((ay->tick & 15) == 0) {
-        if (++ay->env.counter >= ay->env.period) {
+    // tick the envelope generator: AY steps every 16 ticks per period
+    // count (period 0 steps every 8); the YM2149 steps twice as often
+    // (8 ticks, period 0 every 4) through its 32 output levels.
+    {
+        const bool ym = ay->type == AY38910_TYPE_YM2149;
+        const uint32_t step_ticks = ay->env.period == 0
+            ? (ym ? 4u : 8u)
+            : (uint32_t)ay->env.period * (ym ? 8u : 16u);
+        if (++ay->env.counter >= step_ticks) {
             ay->env.counter = 0;
             if (!ay->env.shape_holding) {
-                ay->env.shape_counter = (ay->env.shape_counter + 1) & 0x1F;
-                if (ay->env.shape_hold && (0x1F == ay->env.shape_counter)) {
-                    ay->env.shape_holding = true;
+                if (ym)
+                {
+                    ay->env.shape_sub ^= 1;
+                    if (ay->env.shape_sub == 0)
+                    {
+                        ay->env.shape_counter = (ay->env.shape_counter + 1) & 0x1F;
+                    }
+                    if (ay->env.shape_hold && ay->env.shape_sub == 1 &&
+                        (0x1F == ay->env.shape_counter))
+                    {
+                        ay->env.shape_holding = true;
+                    }
+                }
+                else
+                {
+                    ay->env.shape_counter = (ay->env.shape_counter + 1) & 0x1F;
+                    if (ay->env.shape_hold && (0x1F == ay->env.shape_counter)) {
+                        ay->env.shape_holding = true;
+                    }
                 }
             }
-            ay->env.shape_state = _ay38910_shapes[ay->env_shape_cycle][ay->env.shape_counter];
+            ay->env.shape_state = _ay38910_env_level(ay);
         }
+    }
+
+    /* Accumulate the instantaneous output level every tick and average
+       it over the host sample window below. Point-sampling the tone
+       gates at the host rate aliases period-1 tones (110 kHz) and the
+       AY sample-playback tricks built on them into full-range beats;
+       the hardware DAC/speaker low-pass removes them instead. */
+    {
+        float instant = 0.0f;
+        const bool ym = ay->type == AY38910_TYPE_YM2149;
+        for (int i = 0; i < AY38910_NUM_CHANNELS; i++) {
+            const ay38910_tone_t* chn = &ay->tone[i];
+            float vol;
+            if (0 == (ay->reg[AY38910_REG_AMP_A+i] & (1<<4))) {
+                // fixed amplitude
+                vol = ym ? _ay38910_ym_volumes[(ay->reg[AY38910_REG_AMP_A+i] & 0x0F) * 2 + 1]
+                         : _ay38910_volumes[ay->reg[AY38910_REG_AMP_A+i] & 0x0F];
+            }
+            else {
+                // envelope control
+                vol = ym ? _ay38910_ym_volumes[ay->env.shape_state & 0x1F]
+                         : _ay38910_volumes[ay->env.shape_state & 0x0F];
+            }
+            int vol_enable = (chn->bit|chn->tone_disable) & ((ay->noise.rng&1)|(chn->noise_disable));
+            if (vol_enable) {
+                instant += vol;
+            }
+        }
+        ay->sample_sum += instant;
+        ay->sample_count++;
     }
 
     // generate new sample?
     ay->sample_counter -= ay->sample_step;
     if (ay->sample_counter <= 0) {
         ay->sample_counter += ay->sample_period;
-        float sm = 0.0f;
-        for (int i = 0; i < AY38910_NUM_CHANNELS; i++) {
-            const ay38910_tone_t* chn = &ay->tone[i];
-            float vol;
-            if (0 == (ay->reg[AY38910_REG_AMP_A+i] & (1<<4))) {
-                // fixed amplitude
-                vol = _ay38910_volumes[ay->reg[AY38910_REG_AMP_A+i] & 0x0F];
-            }
-            else {
-                // envelope control
-                vol = _ay38910_volumes[ay->env.shape_state];
-            }
-            int vol_enable = (chn->bit|chn->tone_disable) & ((ay->noise.rng&1)|(chn->noise_disable));
-            if (vol_enable) {
-                sm += vol;
-            }
-        }
+        const float sm = ay->sample_count > 0
+            ? ay->sample_sum / (float)ay->sample_count : 0.0f;
+        ay->sample_sum = 0.0f;
+        ay->sample_count = 0;
         ay->sample = _ay38910_dcadjust(ay, sm) * ay->mag;
         return true; // new sample is ready
     }
     // fallthrough: no new sample ready yet
     return false;
 }
+
+static void _ay38910_notify_port_direction(ay38910_t* ay, uint8_t old_enable);
 
 uint64_t ay38910_iorq(ay38910_t* ay, uint64_t pins) {
     if (pins & AY38910_BDIR) {
@@ -557,8 +647,12 @@ uint64_t ay38910_iorq(ay38910_t* ay, uint64_t pins) {
             */
             if (ay->addr < AY38910_NUM_REGISTERS) {
                 // write register content, and update dependent values
+                const uint8_t old_enable = ay->enable;
                 ay->reg[ay->addr] = data & _ay38910_reg_mask[ay->addr];
                 _ay38910_update_values(ay);
+                if (ay->addr == AY38910_REG_ENABLE) {
+                    _ay38910_notify_port_direction(ay, old_enable);
+                }
                 if (ay->addr == AY38910_REG_ENV_SHAPE_CYCLE) {
                     _ay38910_restart_env_shape(ay);
                 }
@@ -642,11 +736,36 @@ uint64_t ay38910_iorq(ay38910_t* ay, uint64_t pins) {
     return pins;
 }
 
+/* Switching an IO port from input to output drives its latched value
+   immediately; notify the outside world (register writes to the port
+   itself already do). */
+static void _ay38910_notify_port_direction(ay38910_t* ay, uint8_t old_enable) {
+    if (ay->out_cb == NULL) {
+        return;
+    }
+    if ((old_enable & 0x40) == 0 && (ay->enable & 0x40) != 0) {
+        ay->out_cb(AY38910_PORT_A, ay->port_a, ay->user_data);
+    }
+    if ((old_enable & 0x80) == 0 && (ay->enable & 0x80) != 0) {
+        ay->out_cb(AY38910_PORT_B, ay->port_b, ay->user_data);
+    }
+}
+
+void ay38910_set_type(ay38910_t* ay, ay38910_type_t type) {
+    CHIPS_ASSERT(ay);
+    ay->type = type;
+    _ay38910_restart_env_shape(ay);
+}
+
 void ay38910_set_register(ay38910_t* ay, uint8_t addr, uint8_t data) {
     CHIPS_ASSERT(ay);
     if (addr < AY38910_NUM_REGISTERS) {
+        const uint8_t old_enable = ay->enable;
         ay->reg[addr] = data & _ay38910_reg_mask[addr];
         _ay38910_update_values(ay);
+        if (addr == AY38910_REG_ENABLE) {
+            _ay38910_notify_port_direction(ay, old_enable);
+        }
         if (addr == AY38910_REG_ENV_SHAPE_CYCLE) {
             _ay38910_restart_env_shape(ay);
         }

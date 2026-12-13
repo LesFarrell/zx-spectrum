@@ -60,6 +60,9 @@ typedef struct TapePlayer {
     size_t next_block_index;
     size_t play_index;
     uint64_t segment_end_tick;
+    uint64_t last_tick;
+    uint64_t paused_remaining;
+    bool paused_remaining_valid;
     uint32_t tick_hz;
     TapeAutoloadTarget autoload_target;
     bool stop_in_48k_mode;

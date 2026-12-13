@@ -24,6 +24,7 @@
     - chips/z80.h
     - chips/beeper.h
     - chips/ay38910.h
+    - chips/sp0256.h
     - chips/mem.h
     - chips/kbd.h
     - chips/clk.h
@@ -62,13 +63,15 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdalign.h>
+#include <math.h>
+#include "chips/sp0256.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 // bump this whenever the zx_t struct layout changes
-#define ZX_SNAPSHOT_VERSION (0x0010)
+#define ZX_SNAPSHOT_VERSION (0x0013)
 
 #define ZX_MAX_AUDIO_SAMPLES (1024)      // max number of audio samples in internal sample buffer
 #define ZX_DEFAULT_AUDIO_SAMPLES (128)   // default number of samples in internal sample buffer
@@ -176,6 +179,7 @@ typedef void (*zx_expansion_memory_write_callback_t)(void *user_data, uint16_t a
 
 // config parameters for zx_init()
 typedef struct {
+    bool pentagon;                     // Pentagon 128 timing with the 128K memory map
     zx_type_t type;                     // default is ZX_TYPE_48K
     zx_ula_timing_t ula_timing;         // standard, early, or late fetch phase
     zx_joystick_type_t joystick_type;   // what joystick to emulate, default is ZX_JOYSTICK_NONE
@@ -246,6 +250,10 @@ typedef struct {
         zx_expansion_memory_read_callback_t opus_memory_read;
         zx_expansion_memory_write_callback_t opus_memory_write;
         void *opus_user_data;
+        bool uspeech_enabled;            // Currah uSpeech (SP0256-AL2) attached
+        chips_range_t uspeech_rom;       // 2 KB BIOS ROM (copied if >= 0x800)
+        zx_printer_write_callback_t printer_write; // +3 Centronics strobe output
+        void *printer_user_data;
     } expansion;
     // ROM images
     struct {
@@ -267,6 +275,7 @@ typedef struct {
     z80_t cpu;
     beeper_t beeper;
     ay38910_t ay;
+    bool pentagon;                     // Pentagon 128 timing with the 128K memory map
     zx_type_t type;
     zx_ula_timing_t ula_timing;
     zx_joystick_type_t joystick_type;
@@ -297,6 +306,19 @@ typedef struct {
     bool covox_enabled;
     uint8_t specdrum_value;
     uint8_t covox_value;
+    zx_printer_write_callback_t printer_write;
+    void *printer_user_data;
+    uint8_t printer_data_byte;
+    bool printer_strobe;
+    /* Currah uSpeech: SP0256-AL2 speech processor behind a 2 KB BIOS ROM
+       toggled by any access to 0038h. */
+    bool uspeech_enabled;
+    bool uspeech_paged;
+    uint8_t uspeech_rom[0x800];
+    sp0256_t speech;
+    uint32_t speech_step_accum;
+    float speech_level_sum;
+    uint32_t speech_level_count;
     uint32_t tick_count;
     uint8_t asic_bus_latch;
     uint32_t frame_tstate;
@@ -508,6 +530,8 @@ void zx_mouse(zx_t* sys, uint8_t x, uint8_t y, uint8_t buttons);
 void zx_amx_mouse_move(zx_t* sys, int delta_x, int delta_y);
 // configure optional audio peripherals
 void zx_set_expansion_audio(zx_t* sys, bool fuller_audio, bool specdrum, bool covox);
+// attach or detach the Currah uSpeech speech synthesiser (SP0256-AL2)
+void zx_set_uspeech_enabled(zx_t* sys, bool enabled);
 // enable/disable an already configured Multiface and press its red NMI button
 void zx_set_multiface_enabled(zx_t* sys, bool enabled);
 // page out the Multiface and Interface 1 ROMs (used before restoring a snapshot)
@@ -569,6 +593,9 @@ static void _zx_didaktik_page(zx_t* sys);
 static void _zx_didaktik_unpage(zx_t* sys);
 static void _zx_opus_page(zx_t* sys);
 static void _zx_opus_unpage(zx_t* sys);
+static void _zx_update_memory_map_plus3(zx_t* sys);
+static void _zx_reapply_paged_overlays(zx_t* sys);
+static void _zx_uspeech_page(zx_t* sys);
 
 #define _ZX_DEFAULT(val,def) (((val) != 0) ? (val) : (def))
 
@@ -802,13 +829,18 @@ void zx_init(zx_t* sys, const zx_desc_t* desc) {
     memset(sys, 0, sizeof(zx_t));
     sys->valid = true;
     sys->type = desc->type;
+    sys->pentagon = desc->pentagon && sys->type == ZX_TYPE_128;
     sys->ula_timing = desc->ula_timing <= ZX_ULA_TIMING_LATE
         ? desc->ula_timing : ZX_ULA_TIMING_STANDARD;
     sys->joystick_type = desc->joystick_type;
-    sys->freq_hz = (sys->type == ZX_TYPE_48K) ? _ZX_48K_FREQUENCY : _ZX_128_FREQUENCY;
+    sys->freq_hz = (sys->type == ZX_TYPE_48K || sys->pentagon) ? _ZX_48K_FREQUENCY : _ZX_128_FREQUENCY;
     sys->audio.callback = desc->audio.callback;
-    sys->audio.num_samples = _ZX_DEFAULT(desc->audio.num_samples, ZX_DEFAULT_AUDIO_SAMPLES);
-    CHIPS_ASSERT(sys->audio.num_samples <= ZX_MAX_AUDIO_SAMPLES);
+    /* Clamp rather than assert: in release builds the assert is compiled
+       out and an out-of-range count would overrun sample_buffer. */
+    sys->audio.num_samples = desc->audio.num_samples;
+    if (sys->audio.num_samples < 1 || sys->audio.num_samples > ZX_MAX_AUDIO_SAMPLES) {
+        sys->audio.num_samples = ZX_DEFAULT_AUDIO_SAMPLES;
+    }
     sys->debug = desc->debug;
     sys->tape_callback = desc->tape.callback;
     sys->tape_load_trap = desc->tape.load_trap;
@@ -898,6 +930,17 @@ void zx_init(zx_t* sys, const zx_desc_t* desc) {
         sys->opus_memory_write = desc->expansion.opus_memory_write;
         sys->opus_user_data = desc->expansion.opus_user_data;
     }
+    sys->uspeech_enabled = desc->expansion.uspeech_enabled;
+    sys->uspeech_paged = false;
+    memset(sys->uspeech_rom, 0, sizeof(sys->uspeech_rom));
+    if (desc->expansion.uspeech_rom.ptr != NULL && desc->expansion.uspeech_rom.size >= 0x800) {
+        memcpy(sys->uspeech_rom, desc->expansion.uspeech_rom.ptr, 0x800);
+    }
+    sp0256_init(&sys->speech);
+    sys->printer_write = desc->expansion.printer_write;
+    sys->printer_user_data = desc->expansion.printer_user_data;
+    sys->printer_data_byte = 0;
+    sys->printer_strobe = false;
     sys->asic_bus_latch = 0xFF;
     sys->specdrum_value = 0;
     sys->covox_value = 0x80;
@@ -925,9 +968,9 @@ void zx_init(zx_t* sys, const zx_desc_t* desc) {
         memcpy(sys->rom[0], desc->roms.zx128_0.ptr, 0x4000);
         memcpy(sys->rom[1], desc->roms.zx128_1.ptr, 0x4000);
         sys->display_ram_bank = 5;
-        sys->frame_scan_lines = 311;
-        sys->top_border_scanlines = 63;
-        sys->scanline_period = 228;
+        sys->frame_scan_lines = sys->pentagon ? 320 : 311;
+        sys->top_border_scanlines = sys->pentagon ? 80 : 63;
+        sys->scanline_period = sys->pentagon ? 224 : 228;
     }
     else if (ZX_TYPE_PLUS2A == sys->type || ZX_TYPE_PLUS3 == sys->type) {
         CHIPS_ASSERT(desc->roms.zxplus3_0.ptr && (desc->roms.zxplus3_0.size == 0x4000));
@@ -993,6 +1036,11 @@ void zx_reset(zx_t* sys) {
     sys->asic_bus_latch = 0xFF;
     sys->specdrum_value = 0;
     sys->covox_value = 0x80;
+    sys->uspeech_paged = false;
+    sp0256_reset(&sys->speech);
+    sys->speech_step_accum = 0;
+    sys->speech_level_sum = 0.0f;
+    sys->speech_level_count = 0;
     sys->multiface_paged = false;
     sys->multiface_software_lockout = false;
     sys->multiface_nmi_ticks = 0;
@@ -1067,15 +1115,17 @@ static void _zx_render_scanline(zx_t* sys, uint16_t y, bool live) {
         uint8_t border_ulaplus = _zx_border_index(border_mode, border_color, true);
         uint8_t* dst = &sys->fb[y * ZX_FRAMEBUFFER_WIDTH];
 
-        if (video_mode != 1 && video_mode != 2 && video_mode != 6) {
-            video_mode = 0;
-        }
-        const bool hires_border = video_mode == 6;
+        /* The SCLD mode bits decode combinationally: bit 0 selects the
+           second display file, bit 1 the 8x1 hi-colour attributes from
+           it, bit 2 the 512-wide hi-res fetch. Modes 3/4/5/7 are the
+           reserved combinations of those bits and compose the same way
+           (hi-res paper is black, not complementary, outside mode 6). */
+        const bool hires_border = (video_mode & 4) != 0;
         hires = hires_border;
         if (live && !hires) {
             for (unsigned column = 0; column < 32; ++column) {
                 if ((sys->line_bitmap_valid & (UINT32_C(1) << column)) &&
-                    (sys->line_video_mode[column] & 7) == 6) {
+                    (sys->line_video_mode[column] & 4) != 0) {
                     hires = true;
                     break;
                 }
@@ -1094,12 +1144,14 @@ static void _zx_render_scanline(zx_t* sys, uint16_t y, bool live) {
         sys->ulaplus_scanline_enabled[y] = resolved_color_line;
         /* Without ULAplus on this line every pixel is its standard index, so
            the per-pixel palette event handling below can be skipped. */
+        /* Pentagon paper begins 68 clocks into the current line. */
+        const int paper_clock = sys->pentagon ? 68 : 0;
         const bool plain_line =
             !resolved_color_line && event_count == 0;
 
 #define _ZX_APPLY_ULAPLUS_EVENTS(tstate_) do { \
             while ((event_index < event_count) && \
-                   (sys->ulaplus_line_events[event_index].tstate <= (tstate_))) { \
+                   (sys->ulaplus_line_events[event_index].tstate <= paper_clock + (tstate_))) { \
                 const uint8_t event_register = \
                     sys->ulaplus_line_events[event_index].register_index; \
                 const uint8_t event_value = \
@@ -1131,6 +1183,11 @@ static void _zx_render_scanline(zx_t* sys, uint16_t y, bool live) {
 
         if (live) {
             for (int x = 0; x < border_width; x++) {
+                if (sys->pentagon) {
+                    _ZX_APPLY_ULAPLUS_EVENTS((hires ? x >> 2 : x >> 1) - 16);
+                    *dst++ = _ZX_RESOLVE_PIXEL(border_standard, border_ulaplus);
+                    continue;
+                }
                 const uint16_t sample = sys->line_left_border[hires ? x >> 2 : x >> 1];
                 *dst++ = (uint8_t)(resolved_color_line ? sample >> 8 : sample);
             }
@@ -1169,18 +1226,18 @@ static void _zx_render_scanline(zx_t* sys, uint16_t y, bool live) {
                 const uint8_t mode_register = latched
                     ? sys->line_video_mode[x] : sys->timex_video_mode;
                 const unsigned mode = mode_register & 7;
-                const unsigned screen_base = mode == 1 ? 0x2000 : 0;
+                const unsigned screen_base = (mode & 1) != 0 && (mode & 4) == 0 ? 0x2000 : 0;
                 const unsigned bitmap_addr = screen_base + y_offset + x;
-                const unsigned second_addr = mode == 2 || mode == 6
+                const unsigned second_addr = (mode & 2) != 0 || (mode & 4) != 0
                     ? 0x2000u + y_offset + x
                     : screen_base + 0x1800u + (((yy & ~7u) << 2) | x);
                 const uint8_t bitmap = latched ? sys->line_bitmap[x] : vidmem_bank[bitmap_addr];
                 const uint8_t second = live && (sys->line_attributes_valid & mask)
                     ? sys->line_attributes[x] : vidmem_bank[second_addr];
 
-                if (mode == 6) {
+                if ((mode & 4) != 0) {
                     const uint8_t ink = (mode_register >> 3) & 7;
-                    const uint8_t paper = (uint8_t)(7 - ink);
+                    const uint8_t paper = mode == 6 ? (uint8_t)(7 - ink) : 0;
                     const uint16_t pixels = (uint16_t)((bitmap << 8) | second);
                     for (unsigned pixel = 0; pixel < 16; ++pixel) {
                         _ZX_APPLY_ULAPLUS_EVENTS((uint16_t)(4 * x + (pixel >> 2)));
@@ -1250,6 +1307,50 @@ static bool _zx_decode_scanline(zx_t* sys) {
     }
 }
 
+/* The Currah uSpeech ROM (2 KB) is toggled by any access to 0038h: the
+   Spectrum's frame interrupt handler fetches there, so the uSpeech BIOS
+   runs in place of the normal handler and toggles back out on its final
+   fetch of 0038h. While paged, the BIOS replaces 0000h-07FFh only. */
+static void _zx_uspeech_page(zx_t* sys) {
+    if (!sys->uspeech_enabled) {
+        return;
+    }
+    sys->uspeech_paged = true;
+    mem_map_rom(&sys->mem, 0, 0x0000, 0x0800, sys->uspeech_rom);
+}
+
+static void _zx_uspeech_unpage(zx_t* sys) {
+    sys->uspeech_paged = false;
+    if (sys->type == ZX_TYPE_PLUS2A || sys->type == ZX_TYPE_PLUS3) {
+        _zx_update_memory_map_plus3(sys);
+    }
+    else if (sys->type == ZX_TYPE_128) {
+        mem_map_rom(&sys->mem, 0, 0x0000, 0x4000,
+                    sys->rom[(sys->last_mem_config >> 4) & 1]);
+    }
+    else {
+        mem_map_rom(&sys->mem, 0, 0x0000, 0x4000, sys->rom[0]);
+    }
+    if (sys->multiface_paged) {
+        _zx_multiface_page(sys);
+    }
+    if (sys->interface1_paged) {
+        _zx_interface1_page(sys);
+    }
+}
+
+static void _zx_uspeech_toggle(zx_t* sys) {
+    if (!sys->uspeech_enabled) {
+        return;
+    }
+    if (sys->uspeech_paged) {
+        _zx_uspeech_unpage(sys);
+    }
+    else {
+        _zx_uspeech_page(sys);
+    }
+}
+
 static void _zx_multiface_page(zx_t* sys) {
     if (!sys->multiface_enabled) {
         return;
@@ -1296,15 +1397,7 @@ static void _zx_update_memory_map_zx128(zx_t* sys, uint8_t data) {
         */
         sys->memory_paging_disabled = true;
     }
-    if (sys->interface1_paged) {
-        _zx_interface1_page(sys);
-    }
-    if (sys->beta_paged) {
-        mem_map_rom(&sys->mem, 0, 0x0000, 0x4000, sys->beta_rom);
-    }
-    if (sys->multiface_paged) {
-        _zx_multiface_page(sys);
-    }
+    _zx_reapply_paged_overlays(sys);
 }
 
 /* Applies the +3's normal four-ROM layout or one of its four all-RAM maps
@@ -1342,9 +1435,7 @@ static void _zx_update_memory_map_plus3(zx_t* sys) {
             0x4000,
             sys->ram[sys->last_mem_config & 0x7]);
     }
-    if (sys->multiface_paged) {
-        _zx_multiface_page(sys);
-    }
+    _zx_reapply_paged_overlays(sys);
 }
 
 static void _zx_multiface_unpage(zx_t* sys) {
@@ -1362,12 +1453,19 @@ static void _zx_multiface_unpage(zx_t* sys) {
     else {
         mem_map_rom(&sys->mem, 0, 0x0000, 0x4000, sys->rom[0]);
     }
-    if (sys->interface1_paged) {
-        _zx_interface1_page(sys);
-    }
+    _zx_reapply_paged_overlays(sys);
 }
 
 static void _zx_write_memory_control_plus3(zx_t* sys, uint16_t addr, uint8_t data) {
+    /* Centronics strobe (1FFD bit 4) works even while paging is locked:
+       the printer driver runs with the lock set. Fire on the rising edge. */
+    if ((addr & 0xF002) == 0x1000) {
+        const bool strobe = (data & 0x10) != 0;
+        if (strobe && !sys->printer_strobe && sys->printer_write != NULL) {
+            sys->printer_write(sys->printer_user_data, sys->printer_data_byte);
+        }
+        sys->printer_strobe = strobe;
+    }
     if (sys->memory_paging_disabled) {
         return;
     }
@@ -2154,6 +2252,10 @@ static void _zx_interface1_unpage(zx_t* sys) {
         return;
     }
     sys->interface1_paged = false;
+    if (sys->type == ZX_TYPE_PLUS2A || sys->type == ZX_TYPE_PLUS3) {
+        _zx_update_memory_map_plus3(sys);
+        return;
+    }
     if (sys->type == ZX_TYPE_128) {
         const uint8_t rom_index = (sys->last_mem_config >> 4) & 1;
         mem_map_rom(&sys->mem, 0, 0x0000, 0x4000, sys->rom[rom_index]);
@@ -2161,6 +2263,7 @@ static void _zx_interface1_unpage(zx_t* sys) {
     else {
         mem_map_rom(&sys->mem, 0, 0x0000, 0x4000, sys->rom[0]);
     }
+    _zx_reapply_paged_overlays(sys);
 }
 
 static uint8_t _zx_interface1_data_in(zx_t* sys) {
@@ -2314,6 +2417,7 @@ static void _zx_interface1_port_out(zx_t* sys, uint16_t port, uint8_t value) {
 /* Returns the contention delay at an arbitrary frame T-state. The +2A/+3
    gate array has a different phase and a seven-state maximum delay. */
 static uint8_t _zx_contention_delay_at(const zx_t* sys, uint32_t tstate) {
+    if (sys->pentagon) return 0;
     static const uint8_t ula_pattern[8] = { 6, 5, 4, 3, 2, 1, 0, 0 };
     static const uint8_t plus3_pattern[8] = { 1, 0, 7, 6, 5, 4, 3, 2 };
     uint32_t start;
@@ -2376,7 +2480,7 @@ static bool _zx_has_gate_array(const zx_t* sys) {
 }
 
 static bool _zx_display_fetch(const zx_t* sys, uint8_t* data, unsigned* column, bool* attribute) {
-    const uint32_t line_period = sys->type == ZX_TYPE_48K ? 224u : 228u;
+    const uint32_t line_period = sys->type == ZX_TYPE_48K || sys->pentagon ? 224u : 228u;
     uint32_t display_start = sys->type == ZX_TYPE_48K ? 14338u : 14364u;
     if (_zx_has_gate_array(sys)) {
         display_start = 14367u;
@@ -2389,7 +2493,9 @@ static bool _zx_display_fetch(const zx_t* sys, uint8_t* data, unsigned* column, 
     uint16_t x;
     uint16_t address;
 
-    if (sys->ula_timing == ZX_ULA_TIMING_EARLY)
+    if (sys->pentagon)
+        display_start = 17988u;
+    else if (sys->ula_timing == ZX_ULA_TIMING_EARLY)
         display_start--;
     else if (sys->ula_timing == ZX_ULA_TIMING_LATE)
         display_start++;
@@ -2424,7 +2530,7 @@ static bool _zx_display_fetch(const zx_t* sys, uint8_t* data, unsigned* column, 
 
 static uint8_t _zx_floating_bus_value(const zx_t* sys) {
     uint8_t data;
-    return !_zx_has_gate_array(sys) && _zx_display_fetch(sys, &data, NULL, NULL) ? data : 0xFF;
+    return !sys->pentagon && !_zx_has_gate_array(sys) && _zx_display_fetch(sys, &data, NULL, NULL) ? data : 0xFF;
 }
 
 /* Computes the total clock-stretching required by a complete four-T-state
@@ -2473,6 +2579,7 @@ static uint8_t _zx_io_contention_delay(const zx_t* sys, uint16_t port) {
 /* Reports whether the supplied address currently maps to a RAM page that is
    contended on the active machine model. */
 static bool _zx_is_contended_addr(zx_t* sys, uint16_t addr) {
+    if (sys->pentagon) return false;
     if (sys->type == ZX_TYPE_48K) {
         return addr >= 0x4000 && addr < 0x8000;
     }
@@ -2518,8 +2625,12 @@ static bool _zx_is_contended_addr(zx_t* sys, uint16_t addr) {
 }
 
 /* Ferranti ULA machines stall accesses to contended RAM while fetching the
-   active display. */
+   active display. The +2A/+3 gate array only contends real RD/WR cycles,
+   so a refresh cycle (whose address is I:R) must not be stalled there. */
 static bool _zx_should_apply_memory_contention(zx_t* sys, uint64_t pins) {
+    if (_zx_has_gate_array(sys) && (pins & Z80_RFSH)) {
+        return false;
+    }
     return (pins & Z80_MREQ) && _zx_is_contended_addr(sys, Z80_GET_ADDR(pins));
 }
 
@@ -2604,7 +2715,10 @@ static _ZX_FORCE_INLINE uint64_t _zx_tick(zx_t* sys, uint64_t pins) {
     if (!cpu_stalled) {
         pins = z80_tick(&sys->cpu, pins);
     }
-    if (sys->multiface_nmi_ticks > 0 && --sys->multiface_nmi_ticks == 0) {
+    /* Only count the NMI pulse down on ticks the CPU actually advances:
+       during a contention/IF1 stall the pin must stay asserted until
+       the Z80 has had a tick to sample it. */
+    if (!cpu_stalled && sys->multiface_nmi_ticks > 0 && --sys->multiface_nmi_ticks == 0) {
         pins &= ~Z80_NMI;
     }
     const bool interrupt_acknowledge =
@@ -2657,8 +2771,12 @@ static _ZX_FORCE_INLINE uint64_t _zx_tick(zx_t* sys, uint64_t pins) {
         // decode next video scanline
         if (_zx_decode_scanline(sys)) {
             // request vblank interrupt
-            // hold the INT pin for 32 ticks
-            sys->int_counter = 32;
+            // 128K, grey +2 and Pentagon use a longer interrupt pulse.
+            /* SCLD port FF bit 6 disables the frame interrupt (only on
+               machines that have an SCLD). */
+            sys->int_counter = (!gate_array && !sys->pentagon &&
+                                (sys->timex_video_mode & 0x40) != 0)
+                ? 0 : (sys->type == ZX_TYPE_128 ? 36 : 32);
             new_frame = true;
         }
     }
@@ -2682,7 +2800,16 @@ static _ZX_FORCE_INLINE uint64_t _zx_tick(zx_t* sys, uint64_t pins) {
         const uint16_t addr = Z80_GET_ADDR(pins);
         if (pins & Z80_RD) {
             bool handled = false;
-            if (sys->opus_enabled && sys->opus_paged && addr >= 0x2800 && addr < 0x3800 &&
+            /* Any access to 0038h toggles the uSpeech BIOS in or out
+               before the byte is taken, opcode fetches included. */
+            if (sys->uspeech_enabled && addr == 0x0038) {
+                _zx_uspeech_toggle(sys);
+            }
+            if (sys->uspeech_paged && (addr & 0xF000) == 0x1000) {
+                Z80_SET_DATA(pins, sp0256_busy(&sys->speech) ? 1 : 0);
+                handled = true;
+            }
+            if (!handled && sys->opus_enabled && sys->opus_paged && addr >= 0x2800 && addr < 0x3800 &&
                 sys->opus_memory_read != NULL) {
                 const uint8_t value = sys->opus_memory_read(sys->opus_user_data, addr, &handled);
                 if (handled) Z80_SET_DATA(pins, value);
@@ -2711,7 +2838,19 @@ static _ZX_FORCE_INLINE uint64_t _zx_tick(zx_t* sys, uint64_t pins) {
         }
         else if (pins & Z80_WR) {
             bool handled = false;
-            if (sys->opus_enabled && sys->opus_paged && addr >= 0x2800 && addr < 0x3800 &&
+            if (sys->uspeech_enabled && addr == 0x0038) {
+                _zx_uspeech_toggle(sys);
+            }
+            else if (sys->uspeech_paged && (addr & 0xF000) == 0x1000) {
+                sp0256_set_allophone(&sys->speech, Z80_GET_DATA(pins));
+                handled = true;
+            }
+            else if (sys->uspeech_paged && (addr & 0xF000) == 0x3000) {
+                /* Intonation: only A0 is decoded (even = low, odd = high). */
+                sp0256_set_intonation(&sys->speech, (addr & 1) != 0);
+                handled = true;
+            }
+            if (!handled && sys->opus_enabled && sys->opus_paged && addr >= 0x2800 && addr < 0x3800 &&
                 sys->opus_memory_write != NULL) {
                 sys->opus_memory_write(sys->opus_user_data, addr, Z80_GET_DATA(pins), &handled);
             }
@@ -2723,7 +2862,29 @@ static _ZX_FORCE_INLINE uint64_t _zx_tick(zx_t* sys, uint64_t pins) {
     }
     else if (!cpu_stalled && (pins & Z80_IORQ) && !(pins & Z80_M1)) {
         const uint16_t io_addr = Z80_GET_ADDR(pins);
-        if (sys->didaktik_enabled &&
+        if (sys->uspeech_enabled && io_addr == 0x0038) {
+            _zx_uspeech_toggle(sys);
+            if (pins & Z80_RD) {
+                Z80_SET_DATA(pins, 0xFF);
+            }
+        }
+        else if (sys->uspeech_paged && (io_addr & 0xF000) == 0x1000) {
+            if (pins & Z80_RD) {
+                Z80_SET_DATA(pins, sp0256_busy(&sys->speech) ? 1 : 0);
+            }
+            else if (pins & Z80_WR) {
+                sp0256_set_allophone(&sys->speech, Z80_GET_DATA(pins));
+            }
+        }
+        else if (sys->uspeech_paged && (io_addr & 0xF000) == 0x3000) {
+            if (pins & Z80_WR) {
+                sp0256_set_intonation(&sys->speech, (io_addr & 1) != 0);
+            }
+            else if (pins & Z80_RD) {
+                Z80_SET_DATA(pins, 0xFF);
+            }
+        }
+        else if (sys->didaktik_enabled &&
             ((io_addr & 0xFF) == 0x81 || (io_addr & 0xFF) == 0x83 ||
              (io_addr & 0xFF) == 0x85 || (io_addr & 0xFF) == 0x87 ||
              (io_addr & 0xFF) == 0x89 || (io_addr & 0xFF) == 0x91)) {
@@ -2850,7 +3011,10 @@ static _ZX_FORCE_INLINE uint64_t _zx_tick(zx_t* sys, uint64_t pins) {
                 _zx_ulaplus_write_data(sys, Z80_GET_DATA(pins));
             }
         }
-        else if ((uint8_t)io_addr == 0xFF) {
+        else if ((uint8_t)io_addr == 0xFF && !gate_array && !sys->pentagon) {
+            /* The SCLD video-mode register exists only on the Ferranti
+               ULA machines; the gate-array/Pentagon models have no such
+               port and IN/OUT FF falls through to the floating bus. */
             if (pins & Z80_RD) {
                 Z80_SET_DATA(pins, sys->timex_video_mode != 0
                     ? sys->timex_video_mode
@@ -2862,6 +3026,22 @@ static _ZX_FORCE_INLINE uint64_t _zx_tick(zx_t* sys, uint64_t pins) {
                     sys->timex_video_mode = value;
                     _zx_ulaplus_record_event(sys, ZX_ULAPLUS_PALETTE_SIZE + 2, value);
                 }
+            }
+        }
+        else if ((sys->type == ZX_TYPE_PLUS2A || sys->type == ZX_TYPE_PLUS3) &&
+                 !sys->memory_paging_disabled &&
+                 (io_addr & 0xFF02) == 0x0F00) {
+            /* +3 Centronics printer data port (0FFDh): writes latch the
+               byte (strobed out via 1FFD bit 4); reads return the ASIC
+               bus latch with bit 0 = busy (the busy pin floats high
+               when no printer callback is registered, and reads ready
+               once a printer is attached so +3DOS LPRINT does not hang). */
+            if (pins & Z80_RD) {
+                Z80_SET_DATA(pins, (uint8_t)((sys->asic_bus_latch & 0xFE) |
+                                             (sys->printer_write != NULL ? 0 : 1)));
+            }
+            else if (pins & Z80_WR) {
+                sys->printer_data_byte = Z80_GET_DATA(pins);
             }
         }
         else if (sys->amx_mouse_enabled && (pins & Z80_RD) &&
@@ -2886,11 +3066,12 @@ static _ZX_FORCE_INLINE uint64_t _zx_tick(zx_t* sys, uint64_t pins) {
             if (sys->mouse_buttons & ZX_MOUSE_LEFT) {
                 buttons &= (uint8_t)~0x80;
             }
+            /* AMX layout: bit7 left, bit6 middle, bit5 right (active-low). */
             if (sys->mouse_buttons & ZX_MOUSE_RIGHT) {
-                buttons &= (uint8_t)~0x40;
+                buttons &= (uint8_t)~0x20;
             }
             if (sys->mouse_buttons & ZX_MOUSE_MIDDLE) {
-                buttons &= (uint8_t)~0x20;
+                buttons &= (uint8_t)~0x40;
             }
             Z80_SET_DATA(pins, buttons);
         }
@@ -2952,23 +3133,29 @@ static _ZX_FORCE_INLINE uint64_t _zx_tick(zx_t* sys, uint64_t pins) {
             _zx_update_memory_map_zx128(sys, Z80_GET_DATA(pins));
         }
         else if (sys->kempston_mouse_enabled && (pins & Z80_RD) &&
-                 (io_addr & 0x15FF) == 0x10DF) {
-            // Kempston mouse buttons are active-low; upper bits are idle-high.
-            Z80_SET_DATA(pins, (uint8_t)(0xFFu ^ (sys->mouse_buttons & 0x07u)));
-        }
-        else if (sys->kempston_mouse_enabled && (pins & Z80_RD) &&
-                 (io_addr & 0x15FF) == 0x11DF) {
-            Z80_SET_DATA(pins, sys->mouse_x);
-        }
-        else if (sys->kempston_mouse_enabled && (pins & Z80_RD) &&
-                 (io_addr & 0x15FF) == 0x15DF) {
-            Z80_SET_DATA(pins, sys->mouse_y);
+                 (io_addr & 0x00FF) == 0xDF && (io_addr & 0x0200) != 0) {
+            /* Kempston mouse partial decode: low byte DF with A9=1;
+               A10/A8 select buttons (00), X (01) and Y (11). */
+            const uint16_t select = (uint16_t)((io_addr >> 8) & 0x05);
+            if (select == 0x00) {
+                // Buttons are active-low; upper bits are idle-high.
+                Z80_SET_DATA(pins, (uint8_t)(0xFFu ^ (sys->mouse_buttons & 0x07u)));
+            }
+            else if (select == 0x01) {
+                Z80_SET_DATA(pins, sys->mouse_x);
+            }
+            else if (select == 0x05) {
+                Z80_SET_DATA(pins, sys->mouse_y);
+            }
+            else {
+                Z80_SET_DATA(pins, 0xFF);
+            }
         }
         else if (sys->type == ZX_TYPE_48K && sys->fuller_audio_enabled &&
                  (uint8_t)io_addr == 0x3F && (pins & Z80_WR)) {
             /* The Fuller Box supplies the AY chip absent from a stock 48K:
                3Fh selects a register and 5Fh transfers register data. */
-            ay38910_set_addr_latch(&sys->ay, Z80_GET_DATA(pins));
+            ay38910_set_addr_latch(&sys->ay, (uint8_t)(Z80_GET_DATA(pins) & 0x0F));
         }
         else if (sys->type == ZX_TYPE_48K && sys->fuller_audio_enabled &&
                  (uint8_t)io_addr == 0x5F) {
@@ -2998,6 +3185,8 @@ static _ZX_FORCE_INLINE uint64_t _zx_tick(zx_t* sys, uint64_t pins) {
             if (pins & Z80_A14) { pins |= AY38910_BC1; }
             if (pins & Z80_WR) { pins |= AY38910_BDIR; }
             pins = ay38910_iorq(&sys->ay, pins) & Z80_PIN_MASK;
+            /* A discrete AY-3-8912 latches only DA0-DA3. */
+            sys->ay.addr &= 0x0F;
         }
         else if (sys->joystick_type == ZX_JOYSTICKTYPE_FULLER &&
                  (pins & Z80_RD) && (uint8_t)io_addr == 0x7F) {
@@ -3023,6 +3212,18 @@ static _ZX_FORCE_INLINE uint64_t _zx_tick(zx_t* sys, uint64_t pins) {
         ay38910_tick(&sys->ay);
     }
 
+    /* The SP0256 runs from its own crystal: step it at 10 kHz of CPU
+       ticks (contention stalls included) and average the samples that
+       fall between two host samples into the mix below. */
+    if (sys->uspeech_enabled) {
+        sys->speech_step_accum += (uint32_t)SP0256_SAMPLE_HZ;
+        while (sys->speech_step_accum >= sys->freq_hz) {
+            sys->speech_step_accum -= (uint32_t)sys->freq_hz;
+            sys->speech_level_sum += sp0256_tick(&sys->speech);
+            sys->speech_level_count++;
+        }
+    }
+
     // tick the beeper
     if (beeper_tick(&sys->beeper)) {
         // new sample ready (if this is not a ZX128, sys->ay.sample will be 0)
@@ -3035,6 +3236,20 @@ static _ZX_FORCE_INLINE uint64_t _zx_tick(zx_t* sys, uint64_t pins) {
         }
         if (sys->covox_enabled) {
             sample += ((float)(int)sys->covox_value - 128.0f) / 128.0f * 0.20f;
+        }
+        if (sys->uspeech_enabled && sys->speech_level_count > 0) {
+            sample += (sys->speech_level_sum / (float)sys->speech_level_count) * 0.5f;
+        }
+        sys->speech_level_sum = 0.0f;
+        sys->speech_level_count = 0;
+        /* Soft-limit the summed mix (same curve as the Next core) so
+           full-stack peaks bend instead of hard-clipping at the host. */
+        {
+            const float magnitude = sample < 0.0f ? -sample : sample;
+            if (magnitude > 0.8f) {
+                const float limited = 0.8f + 0.2f * tanhf((magnitude - 0.8f) / 0.2f);
+                sample = sample < 0.0f ? -limited : limited;
+            }
         }
         sys->audio.sample_buffer[sys->audio.sample_pos++] = sample;
         if (sys->audio.sample_pos == sys->audio.num_samples) {
@@ -3228,6 +3443,22 @@ void zx_set_expansion_audio(zx_t* sys, bool fuller_audio, bool specdrum, bool co
     sys->covox_enabled = covox;
 }
 
+void zx_set_uspeech_enabled(zx_t* sys, bool enabled) {
+    CHIPS_ASSERT(sys && sys->valid);
+    if (sys->uspeech_enabled == enabled) {
+        return;
+    }
+    sys->uspeech_enabled = enabled;
+    if (!enabled) {
+        if (sys->uspeech_paged) {
+            _zx_uspeech_unpage(sys);
+        }
+        sp0256_reset(&sys->speech);
+        sys->speech_level_sum = 0.0f;
+        sys->speech_level_count = 0;
+    }
+}
+
 void zx_unpage_peripherals(zx_t* sys) {
     CHIPS_ASSERT(sys && sys->valid);
     sys->multiface_nmi_ticks = 0;
@@ -3239,6 +3470,19 @@ void zx_unpage_peripherals(zx_t* sys) {
         _zx_interface1_unpage(sys);
     }
     _zx_beta_unpage(sys);
+    if (sys->plusd_paged) {
+        _zx_plusd_unpage(sys);
+    }
+    if (sys->disciple_paged) {
+        _zx_disciple_unpage(sys);
+    }
+    if (sys->didaktik_paged) {
+        _zx_didaktik_unpage(sys);
+    }
+    /* Opus stays paged whenever enabled (it has no unpage operation). */
+    if (sys->uspeech_paged) {
+        _zx_uspeech_unpage(sys);
+    }
 }
 
 void zx_set_multiface_enabled(zx_t* sys, bool enabled) {
@@ -3298,6 +3542,41 @@ void zx_notify_disk_changed(zx_t* sys) {
     memset(&sys->plus3_fdc, 0, sizeof(sys->plus3_fdc));
 }
 
+/* Re-apply every currently paged peripheral overlay on top of a freshly
+   built base map, in a fixed priority order. Every map rebuild (base
+   mapper writes, device page/unpage) goes through this so paging one
+   device in or out never silently drops another device's mapping. */
+static void _zx_reapply_paged_overlays(zx_t* sys) {
+    if (sys->plusd_enabled && sys->plusd_paged) {
+        mem_map_rom(&sys->mem, 0, 0x0000, 0x2000, sys->plusd_rom);
+        mem_map_ram(&sys->mem, 0, 0x2000, 0x2000, sys->plusd_ram);
+    }
+    if (sys->disciple_enabled && sys->disciple_paged) {
+        mem_map_rom(&sys->mem, 0, 0x0000, 0x2000, sys->disciple_rom);
+        mem_map_ram(&sys->mem, 0, 0x2000, 0x2000, sys->disciple_ram);
+    }
+    if (sys->didaktik_enabled && sys->didaktik_paged) {
+        mem_map_rom(&sys->mem, 0, 0x0000, 0x3800, sys->didaktik_rom);
+        mem_map_ram(&sys->mem, 0, 0x3800, 0x0800, sys->didaktik_ram);
+    }
+    if (sys->opus_enabled && sys->opus_paged) {
+        mem_map_rom(&sys->mem, 0, 0x0000, 0x2000, sys->opus_rom);
+        mem_map_ram(&sys->mem, 0, 0x2000, 0x0800, sys->opus_ram);
+    }
+    if (sys->interface1_paged) {
+        _zx_interface1_page(sys);
+    }
+    if (sys->beta_enabled && sys->beta_paged) {
+        mem_map_rom(&sys->mem, 0, 0x0000, 0x4000, sys->beta_rom);
+    }
+    if (sys->multiface_paged) {
+        _zx_multiface_page(sys);
+    }
+    if (sys->uspeech_paged) {
+        _zx_uspeech_page(sys);
+    }
+}
+
 static void _zx_init_memory_map(zx_t* sys) {
     mem_init(&sys->mem);
     if (sys->type == ZX_TYPE_128 ||
@@ -3317,25 +3596,7 @@ static void _zx_init_memory_map(zx_t* sys) {
         mem_map_ram(&sys->mem, 0, 0xC000, 0x4000, sys->ram[2]);
         mem_map_rom(&sys->mem, 0, 0x0000, 0x4000, sys->rom[0]);
     }
-    if (sys->plusd_enabled && sys->plusd_paged) {
-        mem_map_rom(&sys->mem, 0, 0x0000, 0x2000, sys->plusd_rom);
-        mem_map_ram(&sys->mem, 0, 0x2000, 0x2000, sys->plusd_ram);
-    }
-    if (sys->disciple_enabled && sys->disciple_paged) {
-        mem_map_rom(&sys->mem, 0, 0x0000, 0x2000, sys->disciple_rom);
-        mem_map_ram(&sys->mem, 0, 0x2000, 0x2000, sys->disciple_ram);
-    }
-    if (sys->beta_enabled && sys->beta_paged) {
-        mem_map_rom(&sys->mem, 0, 0x0000, 0x4000, sys->beta_rom);
-    }
-    if (sys->didaktik_enabled && sys->didaktik_paged) {
-        mem_map_rom(&sys->mem, 0, 0x0000, 0x3800, sys->didaktik_rom);
-        mem_map_ram(&sys->mem, 0, 0x3800, 0x0800, sys->didaktik_ram);
-    }
-    if (sys->opus_enabled && sys->opus_paged) {
-        mem_map_rom(&sys->mem, 0, 0x0000, 0x2000, sys->opus_rom);
-        mem_map_ram(&sys->mem, 0, 0x2000, 0x0800, sys->opus_ram);
-    }
+    _zx_reapply_paged_overlays(sys);
 }
 
 static void _zx_plusd_page(zx_t* sys) {
@@ -3538,7 +3799,7 @@ static _zx_z80_machine_type _zx_z80_machine(
     }
     else if (ext_hdr_len >= 54) {
         if (hw_mode == 0 || hw_mode == 1 || hw_mode == 3) machine = _ZX_Z80_MACHINE_48K;
-        else if (hw_mode >= 4 && hw_mode <= 6) machine = _ZX_Z80_MACHINE_128K;
+        else if ((hw_mode >= 4 && hw_mode <= 6) || hw_mode == 9) machine = _ZX_Z80_MACHINE_128K;
     }
     if (hw_mode == 7 || hw_mode == 8) machine = _ZX_Z80_MACHINE_PLUS3;
     else if (hw_mode == 12) machine = _ZX_Z80_MACHINE_PLUS2;
@@ -3645,6 +3906,14 @@ bool zx_quickload(zx_t* sys, chips_range_t data) {
             return false;
         }
     }
+    /* IM 3 does not exist; reject before any pages are decoded into RAM
+       (the interrupt accept path has no IM3 case). */
+    if (ext_hdr != NULL && hdr->flags1 != 0xFF && (hdr->flags1 & 3) == 3) {
+        return false;
+    }
+    /* A snapshot load starts from the plain machine map: drop any
+       peripheral ROM/RAM left paged by the previous session. */
+    zx_unpage_peripherals(sys);
     if (is_version1) {
         const size_t src_len = (size_t)(end_ptr - ptr);
         if (flags0 & (1<<5)) {
@@ -3708,7 +3977,7 @@ bool zx_quickload(zx_t* sys, chips_range_t data) {
             for (uint8_t i = 0; i < AY38910_NUM_REGISTERS; i++) {
                 ay38910_set_register(&sys->ay, i, ext_hdr->audio[i]);
             }
-            ay38910_set_addr_latch(&sys->ay, ext_hdr->out_fffd);
+            ay38910_set_addr_latch(&sys->ay, (uint8_t)(ext_hdr->out_fffd & 0x0F));
             sys->memory_paging_disabled = false;
             if (sys->type == ZX_TYPE_128) {
                 _zx_update_memory_map_zx128(sys, ext_hdr->out_7ffd);
@@ -3794,10 +4063,57 @@ uint32_t zx_save_snapshot(zx_t* sys, zx_t* dst) {
     dst->microdrive_raw_flags = 0;
     dst->microdrive_raw_write = 0;
     dst->disk_user_data = 0;
+    dst->microdrive_ready = 0;
+    dst->microdrive_write_protected = 0;
+    dst->microdrive_length = 0;
+    dst->microdrive_read = 0;
+    dst->microdrive_write = 0;
+    dst->microdrive_user_data = 0;
+    dst->plusd_port_in = 0;
+    dst->plusd_port_out = 0;
+    dst->plusd_user_data = 0;
+    dst->plusd_printer_write = 0;
+    dst->disciple_port_in = 0;
+    dst->disciple_port_out = 0;
+    dst->disciple_user_data = 0;
+    dst->disciple_printer_write = 0;
+    dst->beta_port_in = 0;
+    dst->beta_port_out = 0;
+    dst->beta_user_data = 0;
+    dst->didaktik_port_in = 0;
+    dst->didaktik_port_out = 0;
+    dst->didaktik_user_data = 0;
+    dst->opus_memory_read = 0;
+    dst->opus_memory_write = 0;
+    dst->opus_user_data = 0;
+    dst->printer_write = 0;
+    dst->printer_user_data = 0;
+    /* External ROM/RAM devices (PlusD, Disciple, Beta, Didaktik, Opus)
+       point into frontend-owned buffers outside this struct, so their
+       memory pages cannot be serialised as offsets. Drop them from the
+       saved copy and rebuild its map from internal pages only; the live
+       machine keeps its configuration (restored again on load). */
+    dst->plusd_paged = false;
+    dst->disciple_paged = false;
+    dst->beta_paged = false;
+    dst->didaktik_paged = false;
+    dst->opus_paged = false;
+    dst->plusd_rom = 0;
+    dst->plusd_ram = 0;
+    dst->disciple_rom = 0;
+    dst->disciple_ram = 0;
+    dst->beta_rom = 0;
+    dst->didaktik_rom = 0;
+    dst->didaktik_ram = 0;
+    dst->opus_rom = 0;
+    dst->opus_ram = 0;
+    _zx_init_memory_map(dst);
     chips_debug_snapshot_onsave(&dst->debug);
     chips_audio_callback_snapshot_onsave(&dst->audio.callback);
     ay38910_snapshot_onsave(&dst->ay);
-    mem_snapshot_onsave(&dst->mem, sys);
+    /* The map was just rebuilt inside dst, so its page pointers are
+       relative to dst, not to the live machine. */
+    mem_snapshot_onsave(&dst->mem, dst);
     return ZX_SNAPSHOT_VERSION;
 }
 
@@ -3823,6 +4139,47 @@ bool zx_load_snapshot(zx_t* sys, uint32_t version, zx_t* src) {
     im.microdrive_raw_flags = sys->microdrive_raw_flags;
     im.microdrive_raw_write = sys->microdrive_raw_write;
     im.disk_user_data = sys->disk_user_data;
+    im.microdrive_ready = sys->microdrive_ready;
+    im.microdrive_write_protected = sys->microdrive_write_protected;
+    im.microdrive_length = sys->microdrive_length;
+    im.microdrive_read = sys->microdrive_read;
+    im.microdrive_write = sys->microdrive_write;
+    im.microdrive_user_data = sys->microdrive_user_data;
+    im.plusd_port_in = sys->plusd_port_in;
+    im.plusd_port_out = sys->plusd_port_out;
+    im.plusd_user_data = sys->plusd_user_data;
+    im.plusd_printer_write = sys->plusd_printer_write;
+    im.disciple_port_in = sys->disciple_port_in;
+    im.disciple_port_out = sys->disciple_port_out;
+    im.disciple_user_data = sys->disciple_user_data;
+    im.disciple_printer_write = sys->disciple_printer_write;
+    im.beta_port_in = sys->beta_port_in;
+    im.beta_port_out = sys->beta_port_out;
+    im.beta_user_data = sys->beta_user_data;
+    im.didaktik_port_in = sys->didaktik_port_in;
+    im.didaktik_port_out = sys->didaktik_port_out;
+    im.didaktik_user_data = sys->didaktik_user_data;
+    im.opus_memory_read = sys->opus_memory_read;
+    im.opus_memory_write = sys->opus_memory_write;
+    im.opus_user_data = sys->opus_user_data;
+    im.printer_write = sys->printer_write;
+    im.printer_user_data = sys->printer_user_data;
+    /* External device configuration stays with the live machine; only
+       its paged state (cleared on save) comes from the snapshot. */
+    im.plusd_enabled = sys->plusd_enabled;
+    im.disciple_enabled = sys->disciple_enabled;
+    im.beta_enabled = sys->beta_enabled;
+    im.didaktik_enabled = sys->didaktik_enabled;
+    im.opus_enabled = sys->opus_enabled;
+    im.plusd_rom = sys->plusd_rom;
+    im.plusd_ram = sys->plusd_ram;
+    im.disciple_rom = sys->disciple_rom;
+    im.disciple_ram = sys->disciple_ram;
+    im.beta_rom = sys->beta_rom;
+    im.didaktik_rom = sys->didaktik_rom;
+    im.didaktik_ram = sys->didaktik_ram;
+    im.opus_rom = sys->opus_rom;
+    im.opus_ram = sys->opus_ram;
     chips_debug_snapshot_onload(&im.debug, &sys->debug);
     chips_audio_callback_snapshot_onload(&im.audio.callback, &sys->audio.callback);
     ay38910_snapshot_onload(&im.ay, &sys->ay);

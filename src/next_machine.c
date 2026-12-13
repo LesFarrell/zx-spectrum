@@ -1,6 +1,8 @@
 #include "next_machine.h"
 
 #include <math.h>
+
+static bool next_port_enabled(const NextMachine *machine, unsigned bit);
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -57,7 +59,10 @@ static const uint32_t next_system_clocks[] = {
     31000000, 32000000, 33000000, 27000000
 };
 
-enum { NEXT_UPPER_SRAM_SIZE = 0x200000 };
+enum {
+    NEXT_UPPER_SRAM_SIZE = 0x200000,
+    NEXT_RUNTIME_BYTES = NEXT_RAM_SIZE + NEXT_UPPER_SRAM_SIZE + 3 * NEXT_MMU_SLOT_SIZE
+};
 
 static unsigned next_ula_timing(const NextMachine *machine)
 {
@@ -202,7 +207,7 @@ static void next_init_audio(
     for (unsigned chip = 0; chip < 3; ++chip)
     {
         ay38910_init(&machine->ay[chip], &(ay38910_desc_t){
-                                             .type = AY38910_TYPE_8912,
+                                             .type = AY38910_TYPE_YM2149,
                                              .tick_hz = clock / 2,
                                              .sound_hz = sample_rate,
                                              .magnitude = ay_volume,
@@ -237,10 +242,15 @@ static void next_ay_accumulate(NextMachine *machine, unsigned chip, bool ym)
     {
         const ay38910_tone_t *tone = &ay->tone[i];
         const uint8_t amp = ay->reg[AY38910_REG_AMP_A + i];
-        const unsigned step = (amp & 0x10) != 0 ? ay->env.shape_state : (unsigned)(amp & 0x0F);
+        const bool envelope = (amp & 0x10) != 0;
+        const unsigned step = envelope ? ay->env.shape_state : (unsigned)(amp & 0x0F);
         const bool audible = ((tone->bit | tone->tone_disable) &
                               ((ay->noise.rng & 1) | tone->noise_disable)) != 0;
-        level[i] = audible ? (ym ? next_ym_volumes[step * 2 + 1] : next_ay_volumes[step]) : 0.0f;
+        /* YM2149: fixed amplitudes use the odd table entries, the
+           envelope sweeps all 32 (its generator runs at twice the AY
+           step rate in the shared core). */
+        level[i] = audible ? (ym ? next_ym_volumes[envelope ? (step & 0x1F) : step * 2 + 1]
+                                  : next_ay_volumes[step & 0x0F]) : 0.0f;
     }
     if ((machine->nextregs[0x09] & (0x20 << chip)) != 0)
     {
@@ -297,7 +307,7 @@ static float next_audio_soft_limit(float sample)
     return sample < 0.0f ? -limited : limited;
 }
 
-/* Runs at 3.5 MHz regardless of CPU turbo: the AYs tick at 1.75 MHz and are
+/* Runs at Fsys/8 regardless of CPU turbo. The AYs tick at Fsys/16 and are
    averaged between output samples, which the beeper paces at the host rate. */
 static void next_machine_sync_uart(NextMachine *machine);
 
@@ -323,8 +333,10 @@ static void next_audio_tick(NextMachine *machine)
             }
             if (changed)
             {
+                /* NR$06 modes 0 and 2 both drive the YM2149 cores in the
+                   FPGA (it only looks at bit 0); mode 1 is AY. */
                 next_ay_update_levels(machine,
-                                      (machine->nextregs[0x06] & 0x03) == 0x00,
+                                      (machine->nextregs[0x06] & 0x01) == 0,
                                       turbosound);
             }
             machine->audio_ay_left += machine->audio_ay_level_left;
@@ -336,9 +348,10 @@ static void next_audio_tick(NextMachine *machine)
     {
         float left = 0.0f;
         float right = 0.0f;
-        const bool beeper_muted =
-            (machine->nextregs[0x06] & 0x40) != 0 &&
-            (machine->nextregs[0x08] & 0x10) != 0;
+        /* NR$06 bit 6 diverts the beeper exclusively to the internal
+           speaker, so it never appears in the main mix (with the
+           speaker disabled by NR$08 bit 4 it is silent everywhere). */
+        const bool beeper_muted = (machine->nextregs[0x06] & 0x40) != 0;
 
         if (!beeper_muted)
         {
@@ -440,7 +453,7 @@ void next_machine_press_nmi(NextMachine *machine)
 void next_machine_press_drive(NextMachine *machine)
 {
     machine->drive_button_until = machine->tape_ticks + 35000;
-    if ((machine->nextregs[0x06] & 0x10) != 0 && (machine->nextregs[0x83] & 1) != 0)
+    if ((machine->nextregs[0x06] & 0x10) != 0 && next_port_enabled(machine, 8))
         next_request_nmi(machine, true);
 }
 
@@ -586,6 +599,48 @@ static void next_ctc_write(NextMachine *machine, unsigned index, uint8_t value)
     }
 }
 
+static bool next_pi_redirected(const NextMachine *machine)
+{
+    return (machine->nextregs[0x0B] & 0xA1) == 0xA1;
+}
+
+static void next_update_pi_inputs(NextMachine *machine)
+{
+    const uint8_t mode = next_pi_redirected(machine) ? 0 : machine->nextregs[0xA0];
+    const uint32_t rx = 1u << ((mode & 0x10) ? 14 : 15);
+    const uint32_t driven = (mode & 0x20) ? machine->pi_gpio_driven : 0;
+    next_wifi_pi_input(machine->wifi, (driven & ~machine->pi_gpio_inputs & rx) != 0,
+                       (driven & machine->pi_gpio_inputs & (1u << 17)) != 0);
+}
+
+static void next_reset_gpio(NextMachine *machine)
+{
+    memset(&machine->nextregs[0x90], 0, 4);
+    memset(&machine->nextregs[0x98], 0, 4);
+    machine->nextregs[0x98] = 0xFF;
+    machine->nextregs[0x99] = 1;
+    machine->nextregs[0x0B] = 1;
+    next_wifi_redirect_esp(machine->wifi, false);
+    machine->nextregs[0xA0] = 0;
+    machine->pi_spi_mosi = 1;
+    machine->nextregs[0xA8] = 0;
+    machine->nextregs[0xA9] = 5;
+    next_update_pi_inputs(machine);
+    next_wifi_route_pi_uart(machine->wifi, false);
+}
+
+void next_machine_set_pi_inputs(NextMachine *machine, uint32_t mask, uint32_t levels)
+{
+    if (!machine || !machine->initialized) return;
+    next_machine_sync_uart(machine);
+    mask &= 0x0FFFFFFF;
+    machine->pi_gpio_driven |= mask;
+    machine->pi_gpio_inputs = (machine->pi_gpio_inputs & ~mask) | (levels & mask);
+    next_update_pi_inputs(machine);
+}
+
+static void next_set_cpu_speed(NextMachine *machine, uint8_t value);
+
 static void next_soft_reset(NextMachine *machine)
 {
     const uint16_t af = machine->cpu.af;
@@ -600,11 +655,67 @@ static void next_soft_reset(NextMachine *machine)
     const uint16_t ix = machine->cpu.ix;
     const uint16_t iy = machine->cpu.iy;
 
+    /* Documented soft-reset defaults (nextreg.txt): CPU speed 3.5 MHz,
+       Layer 2 banks 8/11, display control cleared, contention back on,
+       DMA and Copper stopped, and the port-decoding enables reset to
+       all-ones when their bit 31 selects soft reset. */
+    /* Resetting the enables must not destroy the reset-type selector
+       in bit 7 (the FPGA keeps it in a separate signal). */
+    if ((machine->nextregs[0x85] & 0x80) != 0)
+    {
+        machine->nextregs[0x82] = 0xFF;
+        machine->nextregs[0x83] = 0xFF;
+        machine->nextregs[0x84] = 0xFF;
+        machine->nextregs[0x85] = 0x8F;
+    }
+    if ((machine->nextregs[0x89] & 0x80) == 0)
+    {
+        machine->nextregs[0x86] = 0xFF;
+        machine->nextregs[0x87] = 0xFF;
+        machine->nextregs[0x88] = 0xFF;
+        machine->nextregs[0x89] = 0x0F;
+    }
+    next_set_cpu_speed(machine, 0);
+    /* $80 bits 7:4 take the soft-reset defaults programmed in bits 3:0. */
+    machine->nextregs[0x80] = (uint8_t)((machine->nextregs[0x80] & 0x0F) * 0x11);
+    machine->nextregs[0x12] = 8;
+    machine->nextregs[0x13] = 11;
+    machine->nextregs[0x64] = 0; /* no copper vertical line offset */
+    machine->sprite_clip[0] = 0x00; machine->sprite_clip[1] = 0xFF;
+    machine->sprite_clip[2] = 0x00; machine->sprite_clip[3] = 0xBF;
+    machine->sprite_clip_index = 0;
+    next_sprite_set_clip(&machine->sprites, 0x00, 0xFF, 0x00, 0xBF);
+    machine->layer2_clip[0] = 0x00; machine->layer2_clip[1] = 0xFF;
+    machine->layer2_clip[2] = 0x00; machine->layer2_clip[3] = 0xBF;
+    machine->layer2_clip_index = 0;
+    machine->ula_clip[0] = 0x00; machine->ula_clip[1] = 0xFF;
+    machine->ula_clip[2] = 0x00; machine->ula_clip[3] = 0xBF;
+    machine->ula_clip_index = 0;
+    machine->tilemap_clip[0] = 0x00; machine->tilemap_clip[1] = 0x9F;
+    machine->tilemap_clip[2] = 0x00; machine->tilemap_clip[3] = 0xFF;
+    machine->tilemap_clip_index = 0;
+    machine->nextregs[0x08] &= (uint8_t)~0x40;
+    machine->ula_contention_disabled = false;
+    machine->nextregs[0x15] = 0;
+    next_sprite_set_enabled(&machine->sprites, false);
+    next_sprite_set_zero_on_top(&machine->sprites, false);
+    next_sprite_set_over_border(&machine->sprites, false);
+    next_sprite_set_border_clip(&machine->sprites, false);
+    next_dma_reset(&machine->dma);
+    next_copper_reset(&machine->copper_state);
+
     machine->initial_pc = 0;
     machine->initial_sp = 0;
     machine->contention_wait = 0;
-    machine->nextregs[0xA0] = 0;
-    next_wifi_route_pi_uart(machine->wifi, false);
+    next_reset_gpio(machine);
+    machine->nextregs[0xC6] = machine->nextregs[0xCA] = 0;
+    memset(machine->dac, 0x80, sizeof(machine->dac));
+    machine->nextregs[0x2C] = 0x80;
+    machine->nextregs[0x2D] = 0x80;
+    machine->nextregs[0x2E] = 0x80;
+    machine->nextregs[0x7F] = 0xFF;
+    machine->uart_int_levels = machine->uart_int_pending = 0;
+    machine->uart_int_until = 0;
     machine->int_counter = 0;
     machine->rom_bank = 0;
     machine->port_7ffd = 0;
@@ -898,8 +1009,7 @@ bool next_machine_init(
     }
 
     memset(machine, 0, sizeof(*machine));
-    machine->ram = (uint8_t *)calloc(1, NEXT_RAM_SIZE + NEXT_UPPER_SRAM_SIZE +
-                                        3 * NEXT_MMU_SLOT_SIZE);
+    machine->ram = (uint8_t *)calloc(1, NEXT_RUNTIME_BYTES);
     if (machine->ram == NULL)
     {
         next_set_error(error_buffer, error_buffer_size, "Unable to allocate 2 MB of Next RAM.");
@@ -937,6 +1047,11 @@ bool next_machine_init(
     machine->audio_num_samples = NEXT_DEFAULT_AUDIO_SAMPLES;
     next_init_audio(machine, NEXT_DEFAULT_SAMPLE_RATE, 0.35f, 0.20f);
     next_init_keyboard(machine);
+    /* FPGA declaration init: every port-enable bit set, both reset-type
+       bits 1 (read back as 0x8F in $85/$89). */
+    memset(&machine->nextregs[0x82], 0xFF, 8);
+    machine->nextregs[0x85] = 0x8F;
+    machine->nextregs[0x89] = 0x8F;
     next_machine_reset(machine);
     return true;
 }
@@ -959,7 +1074,37 @@ void next_machine_configure_audio(
         num_samples = NEXT_AUDIO_MAX_SAMPLES / 2;
     machine->audio_callback = callback;
     machine->audio_num_samples = num_samples;
-    next_init_audio(machine, sample_rate, beeper_volume, ay_volume);
+    /* next_init_audio resets the chips; preserve the guest-visible AY
+       register banks, DAC levels and panning so reconfiguring a running
+       machine does not audibly reset it. */
+    {
+        uint8_t saved_regs[3][AY38910_NUM_REGISTERS];
+        uint8_t saved_addr[3];
+        uint8_t saved_dac[4];
+        uint8_t saved_pan[3];
+        const uint8_t saved_selected = machine->selected_ay;
+        for (unsigned chip = 0; chip < 3; ++chip)
+        {
+            memcpy(saved_regs[chip], machine->ay[chip].reg, sizeof(saved_regs[chip]));
+            saved_addr[chip] = machine->ay[chip].addr;
+        }
+        memcpy(saved_dac, machine->dac, sizeof(saved_dac));
+        memcpy(saved_pan, machine->ay_pan, sizeof(saved_pan));
+        next_init_audio(machine, sample_rate, beeper_volume, ay_volume);
+        for (unsigned chip = 0; chip < 3; ++chip)
+        {
+            for (unsigned reg = 0; reg < AY38910_NUM_REGISTERS; ++reg)
+                ay38910_set_register(&machine->ay[chip], (uint8_t)reg, saved_regs[chip][reg]);
+            ay38910_set_addr_latch(&machine->ay[chip], saved_addr[chip]);
+            ay38910_set_type(&machine->ay[chip],
+                             (machine->nextregs[0x06] & 0x01) != 0
+                                 ? AY38910_TYPE_8912 : AY38910_TYPE_YM2149);
+        }
+        memcpy(machine->dac, saved_dac, sizeof(machine->dac));
+        memcpy(machine->ay_pan, saved_pan, sizeof(machine->ay_pan));
+        machine->selected_ay = saved_selected;
+        machine->audio_ay_dirty = true;
+    }
 }
 
 void next_machine_discard(NextMachine *machine)
@@ -998,8 +1143,31 @@ void next_machine_reset(NextMachine *machine)
     if (machine == NULL || !machine->initialized)
         return;
     next_wifi_reset(machine->wifi);
-    next_wifi_route_pi_uart(machine->wifi, false);
-    memset(machine->nextregs, 0, sizeof(machine->nextregs));
+    {
+        /* Port-decoding enables: internal ($82-$85) reset to all-ones on
+           hard reset when bit 31 is clear, otherwise preserved;
+           expansion ($86-$89) the opposite way round. */
+        const bool internal_hard_reset = (machine->nextregs[0x85] & 0x80) == 0;
+        const bool expansion_hard_reset = (machine->nextregs[0x89] & 0x80) != 0;
+        uint8_t saved_internal[4] = {0};
+        uint8_t saved_expansion[4] = {0};
+        for (unsigned i = 0; i < 4; ++i)
+        {
+            saved_internal[i] = machine->nextregs[0x82 + i];
+            saved_expansion[i] = machine->nextregs[0x86 + i];
+        }
+        memset(machine->nextregs, 0, sizeof(machine->nextregs));
+        for (unsigned i = 0; i < 4; ++i)
+        {
+            machine->nextregs[0x82 + i] = internal_hard_reset ? 0xFF : saved_internal[i];
+            machine->nextregs[0x86 + i] = expansion_hard_reset ? 0xFF : saved_expansion[i];
+        }
+        /* Preserve the reset-type selectors (bit 7) across the reset. */
+        if (internal_hard_reset)
+            machine->nextregs[0x85] = (uint8_t)((saved_internal[3] & 0x80) | 0x0F);
+        if (expansion_hard_reset)
+            machine->nextregs[0x89] = (uint8_t)((saved_expansion[3] & 0x80) | 0x0F);
+    }
     memcpy(machine->mmu, default_mmu, sizeof(machine->mmu));
     machine->selected_nextreg = 0;
     machine->nextregs[NEXT_REG_MACHINE_ID] = NEXT_MACHINE_ID;
@@ -1022,9 +1190,11 @@ void next_machine_reset(NextMachine *machine)
     machine->contention_wait = 0;
     machine->ula_bus_latch = 0xFF;
     machine->nextregs[0x0A] = 0x11;
-    machine->nextregs[0x82] = 0xFF;
-    machine->nextregs[0x83] = 0xFF;
-    machine->nextregs[0x85] = 0xFF;
+    /* $82-$89 enables were restored above per their bit-31 reset rules. */
+    machine->nextregs[0x2C] = 0x80;
+    machine->nextregs[0x2D] = 0x80;
+    machine->nextregs[0x2E] = 0x80;
+    machine->nextregs[0x7F] = 0xFF;
     machine->m1_button_until = 0;
     machine->drive_button_until = 0;
     machine->nextregs[0x0E] = 0x03;
@@ -1040,8 +1210,9 @@ void next_machine_reset(NextMachine *machine)
     machine->nextregs[0x4C] = 0x0F;
     machine->nextregs[0x6E] = 0x2C;
     machine->nextregs[0x6F] = 0x0C;
-    machine->nextregs[0x98] = 0xFF;
-    machine->nextregs[0x99] = 0x01;
+    machine->pi_gpio_inputs = 0x1FF;
+    machine->pi_gpio_driven = 0;
+    next_reset_gpio(machine);
     machine->nextregs[0xB8] = 0x83;
     machine->nextregs[0xBB] = 0xCD;
     machine->nextregs[0xC4] = 0x81;
@@ -1283,7 +1454,17 @@ uint8_t next_machine_read_memory(const NextMachine *machine, uint16_t address)
     }
     if (page == 0xFF && slot < 2 && machine->rom_loaded)
     {
-        return machine->rom[(size_t)machine->rom_bank * NEXT_NEX_BANK_SIZE + address];
+        unsigned bank = machine->rom_bank;
+        const uint8_t alt = machine->nextregs[NEXT_REG_ALT_ROM];
+        if ((alt & 0xC0) != 0x80 && (alt & 0xC0) != 0xC0)
+        {
+            /* With alt-ROM disabled the lock bits pin the normal ROM
+               bank to 1..3 regardless of the $7FFD/$1FFD selection. */
+            const unsigned lock = (alt >> 4) & 3;
+            if (lock != 0)
+                bank = lock;
+        }
+        return machine->rom[(size_t)bank * NEXT_NEX_BANK_SIZE + address];
     }
     return next_runtime_ram_page_const(machine, page)[offset];
 }
@@ -1459,16 +1640,78 @@ static void next_set_rom_bank(NextMachine *machine, uint8_t bank)
     machine->rom_bank = bank;
 }
 
+static bool next_pi_spi_selected(const NextMachine *machine)
+{
+    return (machine->nextregs[0xA0] & 1) && (machine->sd_chip_select & 3) == 3 &&
+           (machine->sd_chip_select & 12) != 12;
+}
+
+static uint8_t next_pi_spi_transfer(NextMachine *machine, uint8_t data)
+{
+    machine->pi_spi_mosi = data & 1;
+    const unsigned chip = (machine->sd_chip_select >> 2) & 1;
+    if (machine->pi_spi_exchange)
+        return machine->pi_spi_exchange(machine->pi_spi_user_data, chip, data);
+    /* An unconnected MISO line floats high. */
+    return (machine->pi_gpio_driven & ~machine->pi_gpio_inputs & (1u << 9)) ? 0 : 255;
+}
+
+static uint8_t next_pi_gpio(const NextMachine *machine, uint8_t reg)
+{
+    const unsigned bank = reg - 0x98;
+    const uint8_t oe = machine->nextregs[0x90 + bank];
+    const uint8_t inputs = (uint8_t)(machine->pi_gpio_inputs >> (bank * 8));
+    uint8_t pins = (machine->nextregs[reg] & oe) | (inputs & ~oe);
+    const uint8_t peripheral = machine->nextregs[0xA0];
+    if ((peripheral & 8) && bank == 0)
+    {
+        const uint8_t bus = (next_rtc_read_sda(&machine->rtc) ? 4 : 0) | (machine->rtc.scl ? 8 : 0);
+        pins = (pins & ~0x0C) | (inputs & bus);
+    }
+    if (peripheral & 1)
+    {
+        /* CE1, CE0, MISO, MOSI, SCLK on pins 7..11. SCLK idles low. */
+        if (bank == 0)
+            pins = (pins & 0x7F) | ((machine->sd_chip_select & 8) << 4);
+        if (bank == 1)
+        {
+            const uint8_t miso = (machine->pi_gpio_driven & (1u << 9)) ? inputs & 2 : 2;
+            pins = (pins & 0xF0) | ((machine->sd_chip_select >> 2) & 1) |
+                   miso | (machine->pi_spi_mosi << 2);
+        }
+    }
+    if ((peripheral & 0x20) && !next_pi_redirected(machine))
+    {
+        const uint8_t uart = next_wifi_pi_pins(machine->wifi, !(peripheral & 0x10));
+        if (bank == 1)
+            pins = (uint8_t)((pins & 0x3F) | (uart << 6));
+        if (bank == 2 && (uart & 0x10))
+            pins = (pins & ~3) | ((uart >> 2) & 3);
+    }
+    return pins;
+}
+
 uint8_t next_machine_read_nextreg(const NextMachine *machine, uint8_t reg)
 {
+    if (reg >= 0x98 && reg <= 0x9B)
+        return next_pi_gpio(machine, reg);
+    if (reg == 0xA9)
+        return (machine->nextregs[0xA8] & 1) ? machine->nextregs[reg] : 5;
+    if (reg == NEXT_REG_MACHINE_TYPE)
+        return (uint8_t)((machine->nextregs[reg] & 0x7F) | (machine->palette_second_write ? 0x80 : 0));
     if (reg == 0x10)
         return (uint8_t)((machine->tape_ticks < machine->drive_button_until ? 2 : 0) |
                          (machine->tape_ticks < machine->m1_button_until ? 1 : 0));
     if (reg == 0xB2)
     {
+        /* FPGA readback is JOY(10:8) & JOY(11) per pad: X,Z,Y,MODE in
+           bits 7:4 (right) and 3:0 (left). The internal mask keeps the
+           JOY vector order (bit11=MODE, 10=X, 9=Z, 8=Y), so rotate. */
         const uint8_t left = (uint8_t)(machine->joystick_mask[0] >> 8);
         const uint8_t right = (uint8_t)(machine->joystick_mask[1] >> 8);
-        return (uint8_t)((right << 4) | (left & 0x0F));
+        const uint8_t reorder = (uint8_t)(((left & 0x07) << 1) | ((left >> 3) & 1));
+        const uint8_t reorder_right = (uint8_t)(((right & 0x07) << 1) | ((right >> 3) & 1));
+        return (uint8_t)((reorder_right << 4) | reorder);
     }
     if (reg == 0xC0)
         return (uint8_t)((machine->nextregs[reg] & 0xE9) | (machine->cpu.im << 1));
@@ -1501,8 +1744,61 @@ uint8_t next_machine_read_nextreg(const NextMachine *machine, uint8_t reg)
     {
         const unsigned palette =
             (machine->nextregs[NEXT_REG_PALETTE_CONTROL] >> 4) & 7;
-        return (uint8_t)(machine->hw_palette[palette][machine->palette_index] & 1);
+        /* Second-byte readback: priority bits 7-6 over colour bit 0. */
+        return (uint8_t)(((machine->hw_palette_priority[palette][machine->palette_index] & 3) << 6) |
+                         (machine->hw_palette[palette][machine->palette_index] & 1));
     }
+    if (reg == NEXT_REG_CPU_SPEED)
+    {
+        /* Bits 5-4 read back the actual running speed (after any
+           expansion-bus cap); bits 7:6 and 3:2 are reserved. */
+        const unsigned actual = machine->cpu_speed_multiplier >= 8 ? 3 :
+                                machine->cpu_speed_multiplier >= 4 ? 2 :
+                                machine->cpu_speed_multiplier >= 2 ? 1 : 0;
+        return (uint8_t)((machine->nextregs[reg] & 0x03) | (actual << 4));
+    }
+    if (reg == 0x22)
+    {
+        /* Bit 7 is the live ULA line-interrupt status; bits 6-3 are
+           reserved and read zero. */
+        return (uint8_t)((machine->nextregs[reg] & 0x07) |
+                         (machine->line_int_pending ? 0x80 : 0));
+    }
+    if (reg == 0xB0 || reg == 0xB1)
+    {
+        /* Extended keys are derived from the host keyboard state (the
+           Next's extra membrane keys have no classic-matrix equivalent
+           for INV/TRUE VIDEO, CAPS LOCK and EXTEND, which read clear).
+           Key codes are the shared spectrum_key_down codes. */
+        bool pressed[256] = {false};
+        for (unsigned i = 0; i < KBD_MAX_PRESSED_KEYS; ++i)
+        {
+            const key_state_t *key = &machine->keyboard.key_buffer[i];
+            if (key->mask != 0 && key->key >= 0 && key->key < KBD_MAX_KEYS)
+                pressed[key->key] = true;
+        }
+        if (reg == 0xB0)
+        {
+            return (uint8_t)((pressed[';'] ? 0x80 : 0) | (pressed['"'] ? 0x40 : 0) |
+                             (pressed[','] ? 0x20 : 0) | (pressed['.'] ? 0x10 : 0) |
+                             (pressed[0x0B] ? 0x08 : 0) | (pressed[0x0A] ? 0x04 : 0) |
+                             (pressed[0x08] ? 0x02 : 0) | (pressed[0x09] ? 0x01 : 0));
+        }
+        return (uint8_t)((pressed[0x0C] ? 0x80 : 0) | (pressed[0x07] ? 0x40 : 0) |
+                         ((pressed[1] && pressed[' ']) ? 0x20 : 0) |
+                         ((pressed[2] && pressed['9']) ? 0x04 : 0));
+    }
+    if (reg == 0x85 || reg == 0x89)
+        /* Bit 7 reset-type selector, bits 6:4 read 0, low nibble enables. */
+        return (uint8_t)(machine->nextregs[reg] & 0x8F);
+    if (reg == 0x81)
+        /* Bit 7 is live ROMCS_n (no peripheral asserts it here), bit 2
+           reads 0 and the speed bits are forced to 00 by the FPGA. */
+        return (uint8_t)(0x80 | (machine->nextregs[reg] & 0x78));
+    if (reg == 0x2F)
+        return (uint8_t)(machine->nextregs[reg] & 0x03);
+    if (reg == 0x6E || reg == 0x6F)
+        return (uint8_t)(machine->nextregs[reg] & 0x3F);
     if (reg >= NEXT_REG_MMU0 && reg <= NEXT_REG_MMU7)
     {
         return machine->mmu[reg - NEXT_REG_MMU0];
@@ -1515,11 +1811,15 @@ uint8_t next_machine_read_nextreg(const NextMachine *machine, uint8_t reg)
     }
     if (reg == NEXT_REG_ROM_MAPPING)
     {
+        /* Bit 0 is $1FFD.1 in all-RAM mode, $7FFD.4 otherwise. */
+        const unsigned bit0 = (machine->port_1ffd & 1) != 0
+            ? (machine->port_1ffd >> 1) & 1
+            : (machine->port_7ffd >> 4) & 1;
         return (uint8_t)(((machine->port_dffd & 1) << 7) |
                          ((machine->port_7ffd & 7) << 4) | 0x08 |
                          ((machine->port_1ffd & 1) << 2) |
                          ((machine->port_1ffd & 4) >> 1) |
-                         ((machine->port_7ffd & 0x10) >> 4));
+                         bit0);
     }
     if (reg == NEXT_REG_COPPER_CURSOR_LOW)
     {
@@ -1574,7 +1874,12 @@ static void next_set_cpu_speed(NextMachine *machine, uint8_t value)
         machine->cpu_speed_multiplier > 0
             ? (uint32_t)machine->cpu_speed_multiplier
             : 1u;
-    const uint32_t new_multiplier = 1u << (value & 0x03);
+    const uint32_t programmed = 1u << (value & 0x03);
+    /* The expansion bus caps the CPU at 3.5 MHz while it is enabled
+       ($80 bit 7). $81 bit 4 only propagates the clock to the bus; the
+       FPGA fixes the bus speed at 00 regardless of $81 bits 1:0. */
+    const uint32_t cap = (machine->nextregs[0x80] & 0x80) != 0 ? 1u : 8u;
+    const uint32_t new_multiplier = programmed < cap ? programmed : cap;
 
     if (new_multiplier != old_multiplier)
     {
@@ -1620,8 +1925,15 @@ static void next_write_nextreg(NextMachine *machine, uint8_t reg, uint8_t value)
        protecting the version it subsequently checks. */
     if (reg == 0x00 || reg == 0x01 || reg == 0x0E || reg == 0x0F)
         return;
+    /* $05 joystick modes are stored verbatim per stick (mode 111 is the
+       user-defined-keys type); pin I/O mode is $0B, not $05. In Pentagon
+       timing the FPGA forces the 50/60 Hz bit to 0 on store. */
+    if (reg == 0x05 && (((machine->nextregs[0x03] >> 4) & 7) >= 4))
+        value &= (uint8_t)~0x04;
+    if (reg == 0x0A)
+        value &= (uint8_t)~0x04; /* reserved bit reads back 0 */
     if (reg == 0x0A && !machine->config_mode)
-        value = (uint8_t)((value & ~0x20) | (machine->nextregs[reg] & 0x20));
+        value = (uint8_t)((value & ~0xE0) | (machine->nextregs[reg] & 0xE0));
     if (reg == 0x11)
     {
         if (!machine->config_mode) return;
@@ -1653,7 +1965,7 @@ static void next_write_nextreg(NextMachine *machine, uint8_t reg, uint8_t value)
     }
     if (reg == 0xC5)
     {
-        machine->nextregs[reg] = value & 0x0F;
+        machine->nextregs[reg] = value;
         return;
     }
     if (reg == 0xC0 && ((value ^ machine->nextregs[reg]) & 1) != 0)
@@ -1670,10 +1982,35 @@ static void next_write_nextreg(NextMachine *machine, uint8_t reg, uint8_t value)
     if (reg == 0xCA || reg == 0xC9)
     {
         machine->nextregs[reg] &= (uint8_t)~value;
+        if (reg == 0xC9)
+        {
+            /* Clearing a channel also drops its in-service bit so the
+               readback (pending | in-service) does not resurrect it. */
+            for (unsigned channel = 0; channel < 4; ++channel)
+            {
+                if ((value & (1u << channel)) != 0)
+                    machine->im2_in_service &= (uint16_t)~(1u << (3 + channel));
+            }
+            machine->ctc_pending &= (uint8_t)~value;
+        }
         return;
     }
+    if (reg == 0x90) value &= 0xFC;
+    if (reg == 0x0B) value &= 0xB1; /* enable, mode bits 5:4, parameter */
+    if (reg == 0x93 || reg == 0x9B) value &= 0x0F;
+    if (reg == 0xA0) value &= 0x39;
+    if (reg == 0xA8) value &= 1;
+    if (reg == 0xA9) value = (value & 1) | 4;
+    if (reg == 0xA0 || reg == 0x0B)
+        next_machine_sync_uart(machine);
     if (reg == NEXT_REG_RESET)
     {
+        if (!(value & 2))
+        {
+            next_machine_sync_uart(machine);
+            next_wifi_esp_reset(machine->wifi, (value & 0x80) != 0,
+                                !(next_machine_read_nextreg(machine, 0xA9) & 1));
+        }
         if ((value & 0x02) != 0)
         {
             next_machine_reset(machine);
@@ -1708,7 +2045,7 @@ static void next_write_nextreg(NextMachine *machine, uint8_t reg, uint8_t value)
             if ((value & 0x08) != 0 && next_request_nmi(machine, false))
                 nmi_flags = 0x08;
             else if ((value & 0x04) != 0 && (machine->nextregs[0x06] & 0x10) != 0 &&
-                     (machine->nextregs[0x83] & 1) != 0 && next_request_nmi(machine, true))
+                     next_port_enabled(machine, 8) && next_request_nmi(machine, true))
                 nmi_flags = 0x04;
             machine->nextregs[reg] =
                 (uint8_t)((value & 0x80) | nmi_flags | (machine->reset_type & 0x03));
@@ -1718,31 +2055,26 @@ static void next_write_nextreg(NextMachine *machine, uint8_t reg, uint8_t value)
     if (reg == NEXT_REG_MACHINE_TYPE)
     {
         const uint8_t previous = machine->nextregs[reg];
-        if ((value & 0x80) == 0)
-            value = (uint8_t)((value & 0x0F) | (previous & 0x70));
-        value &= 0x7F;
-        const uint8_t type = value & 7;
-        machine->loader_active = false;
-        if (type == 7)
+        const uint8_t type = machine->config_mode ? value & 7 : previous & 7;
+        const uint8_t timing = (value & 0x80) && !(previous & 8) ? value & 0x70 : previous & 0x70;
+        const uint8_t lock = (previous ^ value) & 8;
+        if (machine->config_mode)
         {
-            machine->config_mode = true;
+            machine->loader_active = false;
+            machine->config_mode = type == 0 || type == 7;
         }
-        else if (type != 0 && machine->config_mode)
-        {
-            machine->config_mode = false;
-        }
-        if (type == 0)
-        {
-            value = (uint8_t)((value & 0xF8) |
-                              (machine->nextregs[NEXT_REG_MACHINE_TYPE] & 7));
-        }
+        value = (uint8_t)(timing | lock | type);
     }
     machine->nextregs[reg] = value;
     if (reg == 0x0A)
         next_select_sd(machine, machine->sd_chip_select);
     if (reg == 0xA0 || reg == 0x0B)
-        next_wifi_route_pi_uart(machine->wifi, (machine->nextregs[0xA0] & 0x30) == 0x30 &&
-                                              (machine->nextregs[0x0B] & 0xB0) != 0xB0);
+    {
+        next_update_pi_inputs(machine);
+        next_wifi_redirect_esp(machine->wifi, (machine->nextregs[0x0B] & 0xA1) == 0xA0);
+        next_wifi_route_pi_uart(machine->wifi, (machine->nextregs[0xA0] & 0x20) &&
+                                              !next_pi_redirected(machine));
+    }
     if ((reg == 0x03 || reg == 0x05 || reg == 0x11) && machine->frame_tstate == 0)
     {
         next_update_raster(machine);
@@ -1750,10 +2082,30 @@ static void next_write_nextreg(NextMachine *machine, uint8_t reg, uint8_t value)
     }
     if (reg == 0x06 || reg == 0x08 || reg == 0x09)
         machine->audio_ay_dirty = true;
+    if (reg == 0x09 && (value & 0x08) != 0)
+    {
+        /* Bit 3 is a write-only pulse: reset the divMMC mapram bit. */
+        machine->divmmc_control &= (uint8_t)~0x40;
+        machine->nextregs[reg] &= (uint8_t)~0x08;
+    }
+    if (reg == 0x80 || reg == 0x81)
+    {
+        /* Re-apply the expansion-bus speed cap with the new values. */
+        next_set_cpu_speed(machine, machine->nextregs[NEXT_REG_CPU_SPEED]);
+    }
     if (reg == 0x06)
     {
         if ((value & 0x03) == 0x03)
             next_reset_ay(machine);
+        else
+        {
+            /* Keep the shared AY cores' envelope behaviour in step with
+               the selected flavour (bit 0: 0 = YM2149, 1 = AY). */
+            const ay38910_type_t type = (value & 0x01) != 0
+                ? AY38910_TYPE_8912 : AY38910_TYPE_YM2149;
+            for (unsigned chip = 0; chip < 3; ++chip)
+                ay38910_set_type(&machine->ay[chip], type);
+        }
     }
     else if (reg == 0x08)
     {
@@ -1764,8 +2116,16 @@ static void next_write_nextreg(NextMachine *machine, uint8_t reg, uint8_t value)
             machine->paging_locked = false;
             machine->port_7ffd &= (uint8_t)~0x20;
         }
+        /* Clearing the DAC enable bit asserts the soundrive reset:
+           every channel (and our mirrors) return to 0x80, so a later
+           re-enable does not resurrect stale samples. */
         if ((value & 0x08) == 0)
+        {
             memset(machine->dac, 0x80, sizeof(machine->dac));
+            machine->nextregs[0x2C] = 0x80;
+            machine->nextregs[0x2D] = 0x80;
+            machine->nextregs[0x2E] = 0x80;
+        }
     }
     else if ((machine->nextregs[0x08] & 0x08) != 0)
     {
@@ -1848,14 +2208,17 @@ static void next_write_nextreg(NextMachine *machine, uint8_t reg, uint8_t value)
     if (reg == NEXT_REG_ROM_MAPPING)
     {
         next_set_rom_bank(machine, value & 3);
+        /* Bit 0 drives $1FFD.1 only in all-RAM mode (bit 2 set); in
+           normal mode it drives $7FFD.4 instead (below). */
         machine->port_1ffd = (uint8_t)((machine->port_1ffd & 0xF8) |
-                                       ((value & 2) << 1) | ((value & 1) << 1) | ((value & 4) >> 2));
+                                       ((value & 2) << 1) | ((value & 5) == 5 ? 0x02 : 0) |
+                                       ((value & 4) >> 2));
         if ((value & 4) == 0)
         {
             machine->port_7ffd = (uint8_t)((machine->port_7ffd & 0xEF) |
                                            ((value & 1) << 4));
         }
-        if ((value & 0x08) != 0)
+        if ((value & 0x08) != 0 && (value & 4) == 0)
         {
             const uint8_t bank = (uint8_t)(((value >> 4) & 7) |
                                            ((value & 0x80) != 0 ? 8 : 0));
@@ -1875,6 +2238,10 @@ static void next_write_nextreg(NextMachine *machine, uint8_t reg, uint8_t value)
     if (reg == NEXT_REG_COPPER_DATA)
     {
         next_copper_write_data(&machine->copper_state, value);
+    }
+    else if (reg == 0x63)
+    {
+        next_copper_write_data16(&machine->copper_state, value);
     }
     else if (reg == NEXT_REG_COPPER_CURSOR_LOW)
     {
@@ -1986,6 +2353,23 @@ static bool next_is_ay_data_port(uint16_t port)
     return (port & 0xC007) == 0x8005;
 }
 
+/* Internal port-decoding enables ($82-$85, bit = device) ANDed with the
+   expansion-bus enables ($86-$89) while the expansion bus is enabled
+   ($80 bit 7). A clear bit disables the internal device entirely. */
+static bool next_port_enabled(const NextMachine *machine, unsigned bit)
+{
+    const uint8_t internal = machine->nextregs[0x82 + (bit >> 3)];
+    if ((internal & (1u << (bit & 7))) == 0)
+        return false;
+    if ((machine->nextregs[0x80] & 0x80) != 0)
+    {
+        const uint8_t expansion = machine->nextregs[0x86 + (bit >> 3)];
+        if ((expansion & (1u << (bit & 7))) == 0)
+            return false;
+    }
+    return true;
+}
+
 /* NR$0A bits 7:6 select the Multiface model: +3 pages in on 0x3F and out
    on 0xBF, 128 v87.2 swaps those, and 128 v87.12 / Multiface 1 use
    0x9F / 0x1F. */
@@ -2008,13 +2392,36 @@ static unsigned next_joystick_mode(const NextMachine *machine, unsigned port)
                      : ((setting >> 4) & 3) | ((setting << 1) & 4);
 }
 
-static uint8_t next_read_joystick(const NextMachine *machine, uint8_t port)
+/* The FPGA only decodes a joystick port when at least one connector is
+   in a Kempston/MD mode for it (port_*_hw_en); otherwise the read floats. */
+static bool next_joystick_port_present(const NextMachine *machine, uint8_t port)
 {
-    uint8_t result = 0;
     for (unsigned index = 0; index < 2; ++index)
     {
         const unsigned mode = next_joystick_mode(machine, index);
-        const uint16_t mask = machine->joystick_mask[index];
+        if (port == 0x1F && (mode == 1 || mode == 5))
+            return true;
+        if (port == 0x37 && (mode == 4 || mode == 6))
+            return true;
+    }
+    return false;
+}
+
+static uint8_t next_read_joystick(const NextMachine *machine, uint8_t port)
+{
+    /* The Next's FPGA inverts the DE-9 pins internally, so these ports
+       read active-high (1 = pressed), unlike a classic Kempston
+       interface. Both connectors selected to the same port combine by
+       OR. Kempston modes expose bits 0-5 (directions + two fires);
+       MD modes add A on bit 6 and START on bit 7. */
+    uint8_t result = 0;
+    /* In $0B pin I/O mode the FPGA exposes only the raw connector pins
+       (direction/fire lines), so MD-only A/START bits read clear. */
+    const uint16_t pin_mask = (machine->nextregs[0x0B] & 0x80) != 0 ? 0x3F : 0xFFFF;
+    for (unsigned index = 0; index < 2; ++index)
+    {
+        const unsigned mode = next_joystick_mode(machine, index);
+        const uint16_t mask = machine->joystick_mask[index] & pin_mask;
         if (port == 0x1F && (mode == 1 || mode == 5))
             result |= (uint8_t)(mask & (mode == 1 ? 0x3F : 0xFF));
         else if (port == 0x37 && (mode == 4 || mode == 6))
@@ -2025,6 +2432,10 @@ static uint8_t next_read_joystick(const NextMachine *machine, uint8_t port)
 
 static uint16_t next_joystick_key_lines(const NextMachine *machine, uint16_t columns)
 {
+    /* $0B I/O mode stops keyboard-type joystick readings entirely
+       (membrane_stick holds all columns inactive while it is enabled). */
+    if ((machine->nextregs[0x0B] & 0x80) != 0)
+        return 0;
     /* Direction order is right, left, down, up, fire. */
     static const char keys[4][6] = {"21345", "", "85670", "76890"};
     uint16_t lines = 0;
@@ -2044,8 +2455,10 @@ static uint16_t next_joystick_key_lines(const NextMachine *machine, uint16_t col
         }
         else
         {
+            /* membrane_stick: Kempston excess keys start at button 5,
+               MD excess at button 8, user-defined at button 0. */
             const unsigned first_button = mode == 7 ? 0 :
-                                          (mode == 1 || mode == 4 ? 6 : 8);
+                                          (mode == 1 || mode == 4 ? 5 : 8);
             for (unsigned button = first_button; button < 12; ++button)
             {
                 const uint8_t key = machine->joystick_keys[index][button];
@@ -2115,6 +2528,15 @@ static bool next_ula_contends_page(unsigned timing, uint8_t page)
     return timing < 2 && (page == 10 || page == 11);
 }
 
+/* The 128K ULA partially decodes 7FFD. A decoded 1FFD takes priority. */
+static bool next_paging_port(const NextMachine *machine, uint16_t port)
+{
+    if (!next_port_enabled(machine, 1) ||
+        (next_port_enabled(machine, 3) && (port & 0xF003) == 0x1001))
+        return false;
+    return next_ula_timing(machine) == 2 ? (port & 0x8003) == 1 : (port & 0xC003) == 0x4001;
+}
+
 static uint8_t next_contention_delay(const NextMachine *machine, uint64_t pins)
 {
     const unsigned timing = next_ula_timing(machine);
@@ -2137,11 +2559,8 @@ static uint8_t next_contention_delay(const NextMachine *machine, uint64_t pins)
     }
     else
     {
-        const uint8_t port_enables = machine->nextregs[0x82];
-        const bool port_1ffd = (port_enables & 8) != 0 && (address & 0xF003) == 0x1001;
-        const bool paging_port = timing == 2 && (port_enables & 2) != 0 &&
-                                 (address & 0x8003) == 1 && !port_1ffd;
-        const bool ulaplus_port = (machine->nextregs[0x85] & 1) != 0 &&
+        const bool paging_port = timing == 2 && next_paging_port(machine, address);
+        const bool ulaplus_port = next_port_enabled(machine, 24) &&
                                  (address == 0xBF3B || address == 0xFF3B);
         if ((pins & (Z80_IORQ | Z80_M1)) != Z80_IORQ || timing == 3 ||
             ((address & 1) != 0 && !paging_port && !ulaplus_port))
@@ -2169,32 +2588,39 @@ static uint8_t next_contention_delay(const NextMachine *machine, uint64_t pins)
 uint8_t next_machine_read_port(NextMachine *machine, uint16_t port)
 {
     const uint8_t port_lsb = (uint8_t)port;
-    if ((port & 0xF8FF) == 0x183B && (machine->nextregs[0x85] & 8) != 0)
+    if ((port & 0xF8FF) == 0x183B && next_port_enabled(machine, 27))
     {
         const unsigned channel = (port >> 8) & 7;
         return channel < 4 ? (uint8_t)machine->ctc[channel].count : 0;
     }
-    if ((machine->nextregs[0x83] & 0x20) != 0 && port_lsb == 0xDF)
+    /* Mouse decode is A11:A8 = A/B/F with low byte DF (upper nibble and
+       A15:A12 ignored), per zxnext.vhd port_fadf/fbdf/ffdf. */
+    if (next_port_enabled(machine, 13) && port_lsb == 0xDF)
     {
-        if (port == 0xFBDF)
+        if (((port >> 8) & 0x0F) == 0x0B)
             return machine->mouse_x;
-        if (port == 0xFFDF)
+        if (((port >> 8) & 0x0F) == 0x0F)
             return machine->mouse_y;
-        if (port == 0xFADF)
+        if (((port >> 8) & 0x0F) == 0x0A)
         {
+            /* zxnext.vhd: port = wheel & '1' & !BTN2 & !BTN0 & !BTN1 -
+               buttons are active-low (bit0=right, bit1=left, bit2=middle,
+               bit3 fixed 1), matching the ZX button encoding used here. */
             uint8_t buttons = machine->mouse_buttons;
             if ((machine->nextregs[0x0A] & 8) != 0)
                 buttons = (uint8_t)((buttons & 0x0C) | ((buttons & 1) << 1) | ((buttons & 2) >> 1));
-            const uint8_t result = (uint8_t)((machine->mouse_wheel << 4) | (~buttons & 0x0F));
-            machine->mouse_wheel = 0;
-            return result;
+            /* The wheel counter is cumulative (ps2_mouse zcount); reads
+               do not clear it. */
+            return (uint8_t)((machine->mouse_wheel << 4) | (~buttons & 0x0F));
         }
     }
-    if (port_lsb == next_multiface_disable_port(machine))
+    if (port_lsb == next_multiface_disable_port(machine) &&
+        next_port_enabled(machine, 9))
     {
         machine->multiface_paged = false;
     }
     else if (port_lsb == next_multiface_enable_port(machine) &&
+             next_port_enabled(machine, 9) &&
              !machine->multiface_invisible)
     {
         machine->multiface_paged = true;
@@ -2217,6 +2643,8 @@ uint8_t next_machine_read_port(NextMachine *machine, uint16_t port)
     }
     if (port_lsb == 0x6B || port_lsb == 0x0B)
     {
+        if (!next_port_enabled(machine, port_lsb == 0x0B ? 25 : 5))
+            return 0xFF;
         next_dma_set_z80_mode(&machine->dma, port_lsb == 0x0B);
         return next_dma_read_command(machine);
     }
@@ -2224,57 +2652,77 @@ uint8_t next_machine_read_port(NextMachine *machine, uint16_t port)
         return machine->selected_nextreg;
     if (port == 0x253B)
     {
-        if (machine->selected_nextreg == 0xCA)
+        if (machine->selected_nextreg == 0xCA || machine->selected_nextreg == 0x99 || machine->selected_nextreg == 0x9A)
             next_machine_sync_uart(machine);
         return next_machine_read_nextreg(machine, machine->selected_nextreg);
     }
     if (port == 0x303B)
-        return next_sprite_read_status(&machine->sprites);
+        return next_port_enabled(machine, 14) ? next_sprite_read_status(&machine->sprites) : 0xFF;
     if (port == 0x123B)
-        return machine->layer2_control;
+        return next_port_enabled(machine, 15) ? machine->layer2_control : 0xFF;
     if (port >= 0x133B && port <= 0x163B && port_lsb == 0x3B)
         next_machine_sync_uart(machine);
     if (port == 0x133B)
-        return next_wifi_read_status(machine->wifi);
+        return next_port_enabled(machine, 12) ? next_wifi_read_status(machine->wifi) : 0xFF;
     if (port == 0x143B)
-        return next_wifi_read_rx(machine->wifi);
+    {
+        if (!next_port_enabled(machine, 12))
+            return 0xFF;
+        const uint8_t byte = next_wifi_read_rx(machine->wifi);
+        next_machine_sync_uart(machine);
+        return byte;
+    }
     if (port == 0x153B)
-        return next_wifi_read_control(machine->wifi);
+        return next_port_enabled(machine, 12) ? next_wifi_read_control(machine->wifi) : 0xFF;
     if (port == 0x163B)
-        return next_wifi_read_frame(machine->wifi);
+        return next_port_enabled(machine, 12) ? next_wifi_read_frame(machine->wifi) : 0xFF;
     if (port == 0x113B)
     {
-        /* i2c SDA read-back: the open-drain bus floats high unless the
-           RTC slave pulls it low. */
-        uint8_t value = 0xFE;
-        if (next_rtc_read_sda(&machine->rtc))
-            value |= 0x01;
-        return value;
+        if (!next_port_enabled(machine, 10))
+            return 0xFF;
+        /* The RTC and Pi share the open-drain SDA line. */
+        const bool sda = (machine->nextregs[0xA0] & 8) ?
+            (next_pi_gpio(machine, 0x98) & 4) != 0 : next_rtc_read_sda(&machine->rtc);
+        return sda ? 0xFF : 0xFE;
     }
     if (port == 0xBFF5)
     {
         static const uint8_t chip_bits[3] = {0xC0, 0x80, 0x40};
+        if (!next_port_enabled(machine, 16))
+            return 0xFF;
         return (uint8_t)(chip_bits[machine->selected_ay] |
                          (machine->ay[machine->selected_ay].addr & 0x1F));
     }
     if (next_is_ay_select_port(port) || next_is_ay_data_port(port))
     {
+        if (!next_port_enabled(machine, 16))
+            return 0xFF;
         const ay38910_t *ay = &machine->ay[machine->selected_ay];
         return ay->addr < AY38910_NUM_REGISTERS ? ay->reg[ay->addr] : 0xFF;
     }
     if ((uint8_t)port == 0xE3)
-        return machine->divmmc_control;
+        return next_port_enabled(machine, 8) ? machine->divmmc_control : 0xFF;
     if ((uint8_t)port == 0xEB)
     {
-        if ((machine->nextregs[0x83] & 8) == 0)
+        if (!next_port_enabled(machine, 11))
             return 0xFF;
+        if (next_pi_spi_selected(machine))
+            return next_pi_spi_transfer(machine, 0xFF);
         return machine->sd_card_2.selected ? next_sd_read_data(&machine->sd_card_2)
                                            : next_sd_read_data(&machine->sd_card);
     }
-    if ((port_lsb == 0x1F && (machine->nextregs[0x82] & 0x40) != 0) ||
-        (port_lsb == 0x37 && (machine->nextregs[0x82] & 0x80) != 0))
-        return next_read_joystick(machine, port_lsb);
-    if (port_lsb == 0xFF && (machine->nextregs[0x82] & 1) != 0)
+    if ((port_lsb == 0x1F && next_port_enabled(machine, 6)) ||
+        (port_lsb == 0x37 && next_port_enabled(machine, 7)))
+        return next_joystick_port_present(machine, port_lsb)
+            ? next_read_joystick(machine, port_lsb) : 0xFF;
+    /* $DF is a joystick-1 alias only while the mouse ports are disabled
+       and port-enable bit 23 (SpecDrum DAC/$DF alias) is set, matching
+       the FPGA's port_1f decode. */
+    if (port_lsb == 0xDF && !next_port_enabled(machine, 13) &&
+        next_port_enabled(machine, 23) && next_port_enabled(machine, 6))
+        return next_joystick_port_present(machine, 0x1F)
+            ? next_read_joystick(machine, 0x1F) : 0xFF;
+    if (port_lsb == 0xFF && next_port_enabled(machine, 0))
     {
         if ((machine->nextregs[0x08] & 0x04) != 0)
             return machine->timex_video_mode;
@@ -2282,7 +2730,7 @@ uint8_t next_machine_read_port(NextMachine *machine, uint16_t port)
         return next_ula_timing(machine) < 3 && next_ula_bus_fetch(machine, &data) ? data : 0xFF;
     }
     if ((port & 0xF003) == 1 && next_ula_timing(machine) == 3 &&
-        !machine->paging_locked && (machine->nextregs[0x82] & 0x10) != 0)
+        !machine->paging_locked && next_port_enabled(machine, 4))
     {
         uint8_t data = machine->ula_bus_latch;
         return next_ula_bus_fetch(machine, &data) ? (uint8_t)(data | 1) : data;
@@ -2349,7 +2797,7 @@ void next_machine_write_nextreg(NextMachine *machine, uint8_t reg, uint8_t value
 void next_machine_write_port(NextMachine *machine, uint16_t port, uint8_t value)
 {
     const uint8_t port_lsb = (uint8_t)port;
-    if ((port & 0xF8FF) == 0x183B && (machine->nextregs[0x85] & 8) != 0)
+    if ((port & 0xF8FF) == 0x183B && next_port_enabled(machine, 27))
     {
         const unsigned channel = (port >> 8) & 7;
         if (channel < 4)
@@ -2358,18 +2806,21 @@ void next_machine_write_port(NextMachine *machine, uint16_t port, uint8_t value)
     }
     /* Writing either Multiface port hides it until the next NMI, so later
        software reading those ports cannot page it in by accident. */
-    if (port_lsb == next_multiface_enable_port(machine) ||
-        port_lsb == next_multiface_disable_port(machine))
+    if (next_port_enabled(machine, 9) &&
+        (port_lsb == next_multiface_enable_port(machine) ||
+         port_lsb == next_multiface_disable_port(machine)))
     {
         machine->multiface_invisible = true;
     }
     if (port_lsb == 0x6B || port_lsb == 0x0B)
     {
+        if (!next_port_enabled(machine, port_lsb == 0x0B ? 25 : 5))
+            return;
         next_dma_set_z80_mode(&machine->dma, port_lsb == 0x0B);
         next_dma_write_command(machine, value);
         return;
     }
-    if (port == 0x303B)
+    if (port == 0x303B && next_port_enabled(machine, 14))
     {
         next_sprite_select_slot(&machine->sprites, value);
         if ((machine->nextregs[0x09] & 0x10) != 0)
@@ -2383,35 +2834,48 @@ void next_machine_write_port(NextMachine *machine, uint16_t port, uint8_t value)
         next_machine_sync_uart(machine);
     if (port == 0x133B)
     {
-        next_wifi_write_tx(machine->wifi, value);
+        if (next_port_enabled(machine, 12))
+        {
+            next_wifi_write_tx(machine->wifi, value);
+            next_machine_sync_uart(machine);
+        }
         return;
     }
     if (port == 0x143B)
     {
-        next_wifi_write_prescaler(machine->wifi, value);
+        if (next_port_enabled(machine, 12))
+            next_wifi_write_prescaler(machine->wifi, value);
         return;
     }
     if (port == 0x153B)
     {
-        next_wifi_write_control(machine->wifi, value);
+        if (next_port_enabled(machine, 12))
+            next_wifi_write_control(machine->wifi, value);
         return;
     }
     if (port == 0x163B)
     {
-        next_wifi_write_frame(machine->wifi, value);
+        if (next_port_enabled(machine, 12))
+        {
+            next_wifi_write_frame(machine->wifi, value);
+            next_machine_sync_uart(machine);
+        }
         return;
     }
     if (port_lsb == 0x3B && (port >> 8) == 0x10)
     {
-        next_rtc_write_scl(&machine->rtc, (value & 0x01) != 0);
+        if (next_port_enabled(machine, 10))
+            next_rtc_write_scl(&machine->rtc, (value & 0x01) != 0);
         return;
     }
     if (port_lsb == 0x3B && (port >> 8) == 0x11)
     {
-        next_rtc_write_sda(&machine->rtc, (value & 0x01) != 0);
+        if (next_port_enabled(machine, 10))
+            next_rtc_write_sda(&machine->rtc, (value & 0x01) != 0);
         return;
     }
-    if (next_is_ay_select_port(port) && !next_is_dffd_port(port))
+    if (next_is_ay_select_port(port) && !next_is_dffd_port(port) &&
+        next_port_enabled(machine, 16))
     {
         if (next_ay_held(machine))
             return;
@@ -2420,13 +2884,10 @@ void next_machine_write_port(NextMachine *machine, uint16_t port, uint8_t value)
         {
             if ((machine->nextregs[0x08] & 0x02) != 0)
             {
+                /* turbosound.vhd: selections 00 and 11 both select AY0
+                   (and update its pan); 10 -> AY1, 01 -> AY2. */
                 const uint8_t selection = value & 3;
-                if (selection == 2)
-                    machine->selected_ay = 1;
-                else if (selection == 1)
-                    machine->selected_ay = 2;
-                else
-                    machine->selected_ay = 0;
+                machine->selected_ay = selection == 2 ? 1 : selection == 1 ? 2 : 0;
                 machine->ay_pan[machine->selected_ay] =
                     (uint8_t)((value >> 5) & 3);
             }
@@ -2438,7 +2899,7 @@ void next_machine_write_port(NextMachine *machine, uint16_t port, uint8_t value)
         }
         return;
     }
-    if (next_is_ay_data_port(port))
+    if (next_is_ay_data_port(port) && next_port_enabled(machine, 16))
     {
         if (next_ay_held(machine))
             return;
@@ -2447,45 +2908,87 @@ void next_machine_write_port(NextMachine *machine, uint16_t port, uint8_t value)
         ay38910_set_register(ay, ay->addr, value);
         return;
     }
-    if ((machine->nextregs[0x08] & 0x08) != 0)
+    /* DAC port decoding is gated per sound-drive mode bit ($84 bits
+       1-7 = overall bits 17-23); a port answers if any of its mapped
+       mode bits is enabled. */
     {
+        uint32_t dac_bits = 0;
+        switch (port_lsb)
+        {
+        case 0x0F: case 0x4F: dac_bits = (1u << 17) | (1u << 20); break;
+        case 0x1F: dac_bits = 1u << 17; break;
+        case 0x5F: dac_bits = (1u << 17) | (1u << 19); break;
+        case 0xF1: case 0xF3: case 0xF9: dac_bits = 1u << 18; break;
+        case 0x3F: dac_bits = 1u << 19; break;
+        case 0xFB: dac_bits = (1u << 18) | (1u << 21); break;
+        case 0xB3: dac_bits = 1u << 22; break;
+        case 0xDF: dac_bits = 1u << 23; break;
+        default: break;
+        }
+        bool dac_allowed = false;
+        for (unsigned bit = 17; bit <= 23; ++bit)
+        {
+            if ((dac_bits & (1u << bit)) != 0 && next_port_enabled(machine, bit))
+                dac_allowed = true;
+        }
+        if (dac_allowed && (machine->nextregs[0x08] & 0x08) != 0)
+        {
         switch (port_lsb)
         {
         case 0x1F:
         case 0xF1:
         case 0x3F:
             machine->dac[0] = value;
+            machine->nextregs[0x2D] = value;
             return;
         case 0x0F:
         case 0xF3:
             machine->dac[1] = value;
+            machine->nextregs[0x2C] = value;
             return;
         case 0x4F:
         case 0xF9:
             machine->dac[2] = value;
+            machine->nextregs[0x2E] = value;
             return;
         case 0x5F:
             machine->dac[3] = value;
             return;
         case 0xDF:
-        case 0xFB:
             machine->dac[0] = value;
             machine->dac[3] = value;
+            machine->nextregs[0x2D] = value;
             return;
+        case 0xFB: {
+            /* $FB reaches A only via the Pentagon/ATM mono path
+               (enable 21 AND NOT enable 18); D also hears SoundDrive-2
+               writes (enable 18) on this port. */
+            const bool mono_ad = next_port_enabled(machine, 21) &&
+                                 !next_port_enabled(machine, 18);
+            if (mono_ad)
+                machine->dac[0] = value;
+            if (mono_ad || next_port_enabled(machine, 18))
+                machine->dac[3] = value;
+            machine->nextregs[0x2D] = value;
+            return;
+        }
         case 0xB3:
             machine->dac[1] = value;
             machine->dac[2] = value;
+            machine->nextregs[0x2C] = value;
+            machine->nextregs[0x2E] = value;
             return;
         default:
             break;
         }
+        }
     }
-    if (port_lsb == 0x5B)
+    if (port_lsb == 0x5B && next_port_enabled(machine, 14))
     {
         next_sprite_write_pattern_byte(&machine->sprites, value);
         return;
     }
-    if (port_lsb == 0x57)
+    if (port_lsb == 0x57 && next_port_enabled(machine, 14))
     {
         if (next_sprite_write_attr(&machine->sprites, value) &&
             (machine->nextregs[0x09] & 0x10) != 0)
@@ -2507,25 +3010,31 @@ void next_machine_write_port(NextMachine *machine, uint16_t port, uint8_t value)
     }
     else if ((uint8_t)port == 0xE7)
     {
-        if ((machine->nextregs[0x83] & 8) != 0)
+        if (next_port_enabled(machine, 11))
             next_select_sd(machine, value);
     }
     else if ((uint8_t)port == 0xE3)
     {
-        machine->divmmc_control = value;
+        if (next_port_enabled(machine, 8))
+            machine->divmmc_control = value;
     }
     else if ((uint8_t)port == 0xEB)
     {
-        if ((machine->nextregs[0x83] & 8) != 0)
-            next_sd_write_data(machine->sd_card_2.selected ? &machine->sd_card_2 :
-                                                             &machine->sd_card, value);
+        if (next_port_enabled(machine, 11))
+        {
+            if (next_pi_spi_selected(machine))
+                (void)next_pi_spi_transfer(machine, value);
+            else
+                next_sd_write_data(machine->sd_card_2.selected ? &machine->sd_card_2 :
+                                   &machine->sd_card, value);
+        }
     }
     else if (port_lsb == 0xFF)
     {
         next_flush_before_video_write(machine);
         machine->timex_video_mode = value;
     }
-    else if (port == 0x123B)
+    else if (port == 0x123B && next_port_enabled(machine, 15))
     {
         /* With bit 4 set the write only carries the 16K bank offset. */
         if ((value & 0x10) == 0)
@@ -2539,7 +3048,7 @@ void next_machine_write_port(NextMachine *machine, uint16_t port, uint8_t value)
             machine->layer2_map_offset = value & 0x07;
         }
     }
-    else if ((port & 0xF002) == 0xD000 && !machine->paging_locked)
+    else if (next_port_enabled(machine, 2) && next_is_dffd_port(port) && !machine->paging_locked)
     {
         const uint8_t bank = (uint8_t)(((value & 0x0F) << 3) |
                                        (machine->port_7ffd & 7));
@@ -2550,7 +3059,7 @@ void next_machine_write_port(NextMachine *machine, uint16_t port, uint8_t value)
             next_set_legacy_mmu_page(machine, 7, (uint8_t)(bank * 2 + 1));
         }
     }
-    else if ((port & 0xF002) == 0x1000 && !machine->paging_locked)
+    else if (next_port_enabled(machine, 3) && (port & 0xF003) == 0x1001 && !machine->paging_locked)
     {
         const bool was_all_ram = (machine->port_1ffd & 1) != 0;
         machine->port_1ffd = value;
@@ -2561,7 +3070,8 @@ void next_machine_write_port(NextMachine *machine, uint16_t port, uint8_t value)
         else if (was_all_ram)
             next_apply_normal_paging(machine);
     }
-    else if ((port & 0xC002) == 0x4000 && !machine->paging_locked)
+    else if (next_paging_port(machine, port) && next_port_enabled(machine, 1) &&
+             !machine->paging_locked)
     {
         const uint8_t bank = (uint8_t)(((machine->port_dffd & 0x0F) << 3) |
                                        (value & 7));
@@ -3661,7 +4171,9 @@ static uint8_t next_lores_index(const NextMachine *machine, int x, int y)
     if (radastan)
     {
         address = (uint16_t)(((uint16_t)(py >> 1) << 6) | (px >> 2));
-        if ((machine->timex_video_mode & 1) != 0)
+        /* Radastan display-file select is timex bit 0 XOR $6A bit 4. */
+        if (((machine->timex_video_mode & 1) != 0) !=
+            ((machine->nextregs[0x6A] & 0x10) != 0))
             address |= 0x2000;
         data = machine->ram[5 * NEXT_NEX_BANK_SIZE + (address & 0x3FFF)];
         return (uint8_t)(((machine->nextregs[0x6A] & 0x0F) << 4) |
@@ -4006,6 +4518,8 @@ static void next_advance_raster(NextMachine *machine, uint32_t ticks)
     machine->frame_tstate = beam / new_clocks_per_tick;
     machine->raster_subcycle = beam % new_clocks_per_tick;
 }
+
+#include "next_state.inc"
 
 void next_machine_render_frame(NextMachine *machine)
 {

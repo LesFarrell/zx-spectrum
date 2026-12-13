@@ -34,6 +34,8 @@ typedef struct NextCopperInstruction {
 typedef struct NextCopper {
     uint16_t program[NEXT_COPPER_MAX_INSTRUCTIONS];
     uint16_t write_ptr;
+    uint8_t write_latch_msb;
+    bool write_latch_valid;
     uint8_t mode;
     bool restart_pending;
     uint16_t pc;
@@ -43,6 +45,8 @@ typedef struct NextCopper {
 void next_copper_init(NextCopper *copper);
 void next_copper_reset(NextCopper *copper);
 void next_copper_write_data(NextCopper *copper, uint8_t value);
+/* $63: 16-bit writes committed atomically on the second (odd) write. */
+void next_copper_write_data16(NextCopper *copper, uint8_t value);
 void next_copper_set_write_ptr_low(NextCopper *copper, uint8_t value);
 void next_copper_set_write_ptr_high_and_mode(NextCopper *copper, uint8_t value);
 bool next_copper_idle(const NextCopper *copper);

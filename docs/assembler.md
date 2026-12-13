@@ -27,9 +27,9 @@ changes.
 
 ## Source syntax
 
-- One instruction or directive per line; `;` starts a comment.
+- Use one instruction or directive per line. `;` and `//` start comments outside quotes.
 - Labels end with `:` and can be used before they are defined.
-- Plain numbers are decimal. Hex is written `$8000`, `0x8000`, or `8000h`,
+- Plain numbers are decimal. Hex is written `$8000`, `#8000`, `0x8000`, or `8000h`,
   binary `%1010` or `1010b`, and a single
   character `'A'` or `"A"`. (The debugger is different: it reads plain
   numbers as hex.)
@@ -37,13 +37,23 @@ changes.
 
 ### Directives
 
+The assembler accepts a subset of [SjASMPlus syntax](https://z00m128.github.io/sjasmplus/documentation.html).
+Directive names are case-insensitive and accept a leading dot, as in `.org #8000`.
+Keep the colon on labels. Macros and virtual device selection are unsupported.
+
 | Directive | Meaning |
 | --- | --- |
 | `ORG addr` | Set the assembly address |
 | `name EQU value` | Define a constant |
-| `DB a, b, "text"` | Emit bytes |
-| `DW a, b` | Emit little-endian words |
-| `DEFS count[, fill]` / `DS count[, fill]` | Emit `count` copies of `fill` (default 0) |
+| `DB a, b, "text"` | Emit bytes. Also accepts `BYTE`, `DEFB`, `DEFM` and `DM` |
+| `DC "text"` | Set bit 7 on the last byte of each nonempty string. Single characters like `'A'` stay unchanged |
+| `DZ "text", 13` | Append one zero byte after the whole list |
+| `DP "text", 13` | Prefix the whole list with its byte count. Also accepts `DEFP` |
+| `DW a, b` | Emit little-endian words. Also accepts `WORD` and `DEFW` |
+| `D24 #123456` | Emit three bytes per value, least significant first |
+| `DD #DEADBEEF` | Emit little-endian 32-bit values. Also accepts `DWORD` and `DEFD`. Full unsigned range supported for literals |
+| `DEFS count[, fill]` | Emit `count` copies of `fill` (default 0). Also accepts `DS` and `BLOCK` |
+| `ALIGN [boundary[, fill]]` | Pad to a power of two from 1 to 32768 (default 4). Omitted fill writes zeros, overwriting any existing RAM in the gap |
 | `INCBIN "file.bin"` | Copy a binary file into memory |
 | `INCLUDE "file.asm"` | Assemble another source file in place; relative paths start from the current file |
 

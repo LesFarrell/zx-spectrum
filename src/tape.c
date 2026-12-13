@@ -8,6 +8,7 @@
 #include "chips/z80.h"
 #include "chips/beeper.h"
 #include "chips/ay38910.h"
+#include "chips/sp0256.h"
 #include "chips/mem.h"
 #include "chips/kbd.h"
 #include "chips/clk.h"
@@ -466,7 +467,7 @@ static bool tape_reserve_segments(TapePlayer *player, size_t additional_count) {
         return false;
     }
     required = player->segment_count + additional_count;
-    if (required > SIZE_MAX / sizeof(*segments)) {
+    if (required > TAPE_MAX_SEGMENTS || required > SIZE_MAX / sizeof(*segments)) {
         return false;
     }
     if (required <= player->segment_capacity) {
@@ -662,6 +663,12 @@ static bool tape_append_generalized_symbol(
 ) {
     const uint8_t polarity = definition[0] & 0x03u;
 
+    /* Charge work per symbol as well as per pulse: a zero-pulse symbol
+       otherwise iterates for free and looped blocks can force billions
+       of no-op appends past the per-block symbol cap. */
+    if (!tape_consume_work(builder, 1)) {
+        return false;
+    }
     if (polarity == 0) {
         builder->current_level = !builder->current_level;
     } else if (polarity == 2) {
@@ -875,9 +882,10 @@ static bool tape_parse_tap(
 
     builder.player = player;
     builder.current_level = false;
-    /* TAP is a linear format, so its decode cost is bounded by the file
-       itself and does not need the execution limits used for TZX/PZX. */
-    builder.work_remaining = SIZE_MAX;
+    /* TAP pilot tones expand each short block into thousands of pulses,
+       so the decode budget (as used for TZX/PZX) bounds the expansion
+       of crafted many-tiny-blocks files. */
+    builder.work_remaining = tape_decode_work_budget(size);
 
     while (offset < size) {
         uint16_t block_length;
@@ -1161,6 +1169,12 @@ static bool tape_tzx_directory_append(TapeTzxDirectory *directory, size_t offset
     size_t new_capacity;
     size_t *new_offsets;
 
+    /* Bound the pre-pass directory: a file of 1-byte blocks would
+       otherwise allocate several bytes of offsets per input byte
+       before the execution cap is ever reached. */
+    if (directory->count >= TAPE_TZX_MAX_BLOCK_EXECUTIONS) {
+        return false;
+    }
     if (directory->count < directory->capacity) {
         directory->offsets[directory->count++] = offset;
         return true;
@@ -1433,6 +1447,64 @@ static bool tape_append_generalized_data(
     return pause_ms == 0 || tape_append_pause(builder, pause_ms);
 }
 
+/* TSX/TZX 0x4B Kansas City block: a 12-byte header (pause ms, pilot
+   pulse duration, pilot pulse count, zero/one pulse durations, pulses
+   per bit for 0/1 in nibbles (0 means 16), and a byte-framing config:
+   leading count+value, trailing count+value, MSB-first flag) followed
+   by the data. The usual MSX framing is 1 start(0) + 8 data bits LSB
+   first + 2 stop(1), with no parity bit. */
+static bool tape_append_kansas_city(
+    TapeBuilder *builder,
+    const uint8_t *data,
+    size_t length
+) {
+    if (length < 12) {
+        return false;
+    }
+    const uint16_t pause_ms = tape_read_u16(data);
+    const uint16_t pilot_duration = tape_read_u16(data + 2);
+    const uint16_t pilot_count = tape_read_u16(data + 4);
+    const uint16_t zero_duration = tape_read_u16(data + 6);
+    const uint16_t one_duration = tape_read_u16(data + 8);
+    const uint8_t bit_config = data[10];
+    const uint8_t byte_config = data[11];
+    const unsigned zero_pulses = (bit_config >> 4) != 0 ? (bit_config >> 4) : 16u;
+    const unsigned one_pulses = (bit_config & 0x0F) != 0 ? (bit_config & 0x0F) : 16u;
+    const unsigned leading_count = (byte_config >> 6) & 3u;
+    const unsigned leading_bit = (byte_config >> 5) & 1u;
+    const unsigned trailing_count = (byte_config >> 3) & 3u;
+    const unsigned trailing_bit = (byte_config >> 2) & 1u;
+    const bool msb_first = (byte_config & 1u) != 0;
+
+    for (unsigned pilot = 0; pilot < pilot_count; ++pilot) {
+        if (!tape_append_pulse(builder, pilot_duration)) {
+            return false;
+        }
+    }
+    for (size_t index = 12; index < length; ++index) {
+        const uint8_t byte = data[index];
+        for (unsigned frame = 0; frame < leading_count + 8u + trailing_count; ++frame) {
+            unsigned value;
+            if (frame < leading_count) {
+                value = leading_bit;
+            } else if (frame < leading_count + 8u) {
+                const unsigned bit = frame - leading_count;
+                value = (byte >> (msb_first ? 7u - bit : bit)) & 1u;
+            } else {
+                value = trailing_bit;
+            }
+            const uint32_t half_period = value ? one_duration : zero_duration;
+            const unsigned halves = value ? one_pulses : zero_pulses;
+            for (unsigned half = 0; half < halves; ++half) {
+                if (!tape_append_pulse(builder, half_period)) {
+                    return false;
+                }
+            }
+        }
+    }
+    return pause_ms == 0 || tape_append_pause(builder, pause_ms);
+}
+
 static bool tape_parse_tzx(
     TapePlayer *player,
     const uint8_t *data,
@@ -1644,6 +1716,15 @@ static bool tape_parse_tzx(
                 const uint32_t block_length = tape_read_u32(&data[offset]);
                 if (!tape_append_generalized_data(&builder, &data[offset + 4], block_length)) {
                     failure_message = "Invalid or too large TZX generalized data block";
+                    goto finished;
+                }
+                break;
+            }
+
+            case 0x4B: {
+                const uint32_t block_length = tape_read_u32(&data[offset]);
+                if (!tape_append_kansas_city(&builder, &data[offset + 4], block_length)) {
+                    failure_message = "Invalid or too large TZX Kansas City block";
                     goto finished;
                 }
                 break;
@@ -2040,6 +2121,7 @@ bool tape_load_data_with_options(
     player->next_block_index = 0;
     player->play_index = 0;
     player->segment_end_tick = 0;
+    player->paused_remaining_valid = false;
     return true;
 }
 
@@ -2072,6 +2154,7 @@ void tape_rewind(TapePlayer *player, uint32_t tick_hz) {
     player->next_block_index = 0;
     player->play_index = 0;
     player->segment_end_tick = 0;
+    player->paused_remaining_valid = false;
     player->playing = false;
 }
 
@@ -2083,21 +2166,43 @@ void tape_set_stop_mode(TapePlayer *player, bool stop_in_48k_mode) {
 }
 
 void tape_start(TapePlayer *player, uint64_t tick_count) {
-    if (player == NULL || !player->inserted || player->segment_count == 0) {
+    if (player == NULL || !player->inserted || player->segment_count == 0 || player->playing) {
         return;
     }
     if (player->play_index >= player->segment_count) {
         player->play_index = 0;
         player->next_block_index = 0;
+        player->paused_remaining_valid = false;
     }
     player->playing = true;
-    player->segment_end_tick = tick_count + player->segments[player->play_index].duration_ticks;
+    player->last_tick = tick_count;
+    if (player->paused_remaining_valid)
+    {
+        /* Resume the interrupted segment where it stopped instead of
+           replaying it (notably the long inter-block pauses). */
+        player->segment_end_tick = tick_count + player->paused_remaining;
+        player->paused_remaining_valid = false;
+    }
+    else
+    {
+        player->segment_end_tick = tick_count + player->segments[player->play_index].duration_ticks;
+    }
 }
 
 void tape_stop(TapePlayer *player) {
     if (player == NULL) {
         return;
     }
+    if (player->playing && player->play_index < player->segment_count)
+    {
+        player->paused_remaining =
+            player->segment_end_tick > player->last_tick
+                ? player->segment_end_tick - player->last_tick
+                : 0;
+        player->paused_remaining_valid = true;
+    }
+    /* Already stopped: keep any saved resume position so a repeated
+       stop does not silently restart the interrupted segment. */
     player->playing = false;
 }
 
@@ -2105,6 +2210,7 @@ bool tape_input_level(TapePlayer *player, uint64_t tick_count) {
     if (player == NULL || !player->inserted || !player->playing || player->segment_count == 0) {
         return false;
     }
+    player->last_tick = tick_count;
 
     while (tick_count >= player->segment_end_tick) {
         const TapeSegment *segment = &player->segments[player->play_index];
@@ -2232,6 +2338,9 @@ finished:
     /* Skip the waveform already injected by the trap, retain its post-block
        pause, and continue timed playback for any custom loader that follows. */
     player->play_index = block->resume_segment_index;
+    /* The jump invalidates any resume position saved before it. */
+    player->paused_remaining_valid = false;
+    player->last_tick = ticks;
     if (player->play_index < player->segment_count) {
         player->playing = true;
         player->segment_end_tick =

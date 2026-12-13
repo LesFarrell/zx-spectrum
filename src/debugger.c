@@ -1968,7 +1968,7 @@ static void app_debug_step_instruction(AppState *app) {
         return;
     }
 
-    app->debug.paused = true;
+    app->debug.paused = true; app_audio_flush(app);
     app->debug.stepping = true;
     app_debug_clear_stop_state(app);
     app->debug.debugger_run_to_active = false;
@@ -2050,7 +2050,7 @@ static void app_debug_run_to_address(AppState *app, uint16_t address) {
     app->debug.step_out_active = false;
     if (address == app_debug_current_pc(app) &&
         (app->debug.paused || app_debug_at_instruction_boundary(app))) {
-        app->debug.paused = true;
+        app->debug.paused = true; app_audio_flush(app);
         app_debug_clear_stop_state(app);
         app->debug.debugger_run_to_active = false;
         app->debug.debugger_run_to_hit = true;
@@ -2102,7 +2102,7 @@ static void app_debug_run_frame(AppState *app, bool render_frame) {
             app->debug.point_hit = true;
             app->debug.debugger_run_to_active = false;
             app->debug.step_out_active = false;
-            app->debug.paused = true;
+            app->debug.paused = true; app_audio_flush(app);
             if (app->debug.debugger_view_sync_pc) {
                 app->debug.debugger_view_address = pc;
                 app_debug_sync_view_controls(app);
@@ -2126,7 +2126,7 @@ static void app_debug_run_frame(AppState *app, bool render_frame) {
     }
 
     if (app->debug.point_hit || app->debug.debugger_run_to_hit) {
-        app->debug.paused = true;
+        app->debug.paused = true; app_audio_flush(app);
         if (app->debug.debugger_view_sync_pc) {
             app->debug.debugger_view_address = app_debug_current_pc(app);
             app_debug_sync_view_controls(app);
@@ -2150,6 +2150,10 @@ static void app_debug_start_at_address(AppState *app, uint16_t address, bool pau
     }
     app_debug_clear_stop_state(app);
     app->debug.paused = paused;
+    if (paused)
+    {
+        app_audio_flush(app);
+    }
     app->debug.stepping = false;
     app->debug.step_out_active = false;
     app->debug.debugger_run_to_active = false;
@@ -2197,7 +2201,7 @@ static void app_debug_pause(AppState *app) {
         return;
     }
 
-    app->debug.paused = true;
+    app->debug.paused = true; app_audio_flush(app);
     app->debug.stepping = false;
     app_debug_clear_stop_state(app);
     app->debug.debugger_run_to_active = false;

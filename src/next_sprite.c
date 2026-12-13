@@ -223,7 +223,9 @@ static void next_sprite_latch_anchor(NextSpriteAnchor *anc, const NextSpriteAttr
         {
             if ((raw->byte4 & 0x01) != 0)
                 y |= 0x100;
-            if ((raw->byte4 & 0x40) != 0)
+            /* N6 only counts when the H bit (attr4 bit7) is also set:
+               spr_cur_n6 = attr4(6) & attr4(7) & attr3(6) in sprites.vhd. */
+            if ((raw->byte4 & 0xC0) == 0xC0)
                 pat |= 0x40;
         }
         anc->y = y;
@@ -296,7 +298,15 @@ static NextSpriteAttr next_sprite_resolve_relative(
     {
         int pat = raw->pattern & 0x3F;
         if ((raw->byte4 & 0x01) != 0)
-            pat = (pat + (anc->pattern & 0x3F)) & 0x3F;
+        {
+            /* In 4-bit pattern mode the pattern number is 7 bits
+               (slot<<1 | N6): the anchor's full number, N6 included,
+               is the base the relative offset adds to, carry included. */
+            const int anchor_pattern = ((anc->pattern & 0x3F) << 1) |
+                                       ((anc->pattern & 0x40) != 0 ? 1 : 0);
+            const int pattern = (anchor_pattern + ((raw->pattern & 0x3F) << 1)) & 0x7F;
+            pat = (pattern >> 1) | ((pattern & 1) != 0 ? 0x40 : 0);
+        }
         if (anc->h && (raw->byte4 & 0x20) != 0)
             pat |= 0x40;
         eff.pattern = (uint8_t)(pat & 0x3F);

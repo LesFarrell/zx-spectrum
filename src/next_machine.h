@@ -110,6 +110,7 @@ typedef struct NextMachine {
     int int_counter;
     uint64_t line_int_offset_tstates;
     bool line_int_pending;
+    uint32_t pi_gpio_inputs, pi_gpio_driven;
     uint8_t uart_int_pending;
     uint8_t uart_int_levels;
     uint64_t uart_int_until;
@@ -151,6 +152,10 @@ typedef struct NextMachine {
     NextSdCard sd_card;
     NextSdCard sd_card_2;
     uint8_t sd_chip_select;
+    uint8_t pi_spi_mosi;
+    /* Optional byte exchange with a Pi header SPI peripheral (CE0 or CE1). */
+    uint8_t (*pi_spi_exchange)(void *user_data, unsigned chip, uint8_t data);
+    void *pi_spi_user_data;
     uint8_t contention_wait, ula_bus_latch;
     bool ula_contention_disabled;
     NextRtc rtc;
@@ -232,6 +237,13 @@ typedef struct NextMachine {
     bool initialized;
 } NextMachine;
 
+/* Process-local checkpoints. Only restore trusted captures from this build. */
+typedef struct NextState NextState;
+size_t next_state_size(void);
+bool next_state_thumbnail(const NextState *state, uint32_t pixels[50 * 40]);
+bool next_state_capture(const NextMachine *machine, NextState *state);
+bool next_state_restore(NextMachine *machine, const NextState *state);
+bool next_state_has_sd(const NextState *state);
 bool next_machine_init(
     NextMachine *machine,
     char *error_buffer,
@@ -246,6 +258,8 @@ bool next_machine_load_loader_rom_data(
 );
 void next_machine_discard(NextMachine *machine);
 void next_machine_reset(NextMachine *machine);
+/* Set external GPIO levels for pins currently configured as inputs. */
+void next_machine_set_pi_inputs(NextMachine *machine, uint32_t mask, uint32_t levels);
 void next_machine_press_nmi(NextMachine *machine);
 void next_machine_press_drive(NextMachine *machine);
 void next_machine_configure_audio(

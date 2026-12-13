@@ -14,6 +14,7 @@ enum {
 typedef struct NextSdCard {
     FILE *image;
     uint64_t image_size;
+    uint64_t write_generation;
     bool writable;
     bool selected;
     bool idle;

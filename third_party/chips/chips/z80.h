@@ -367,6 +367,10 @@ typedef struct {
     bool iff1, iff2;
     bool suppress_int;  // suppress maskable interrupts until the next instruction
     bool z80n_enabled;  // enable ZX Spectrum Next ED-prefixed extensions
+    bool prev_flag_modified;
+    bool cur_flag_modified;
+    uint32_t z80n_delay_left;
+    uint32_t z80n_delay_step;
     z80_nextreg_write_callback_t z80n_nextreg_write;
     void* z80n_user_data;
 } z80_t;
@@ -482,6 +486,8 @@ void z80_set_z80n_nextreg_callback(
 #define Z80N_LDPIRX_T2 1755
 #define Z80N_LDPIRX_T3 1756
 #define Z80N_LDPIRX_T4 1757
+#define Z80N_DELAY_STEP 1758
+#define Z80N_LDPIRX_T5 1759
 #define Z80_CB_STEP 1612
 #define Z80_CBHL_STEP 1613
 #define Z80_DDFDCB_STEP 1621
@@ -759,12 +765,23 @@ static inline void _z80_cpl(z80_t* cpu) {
     cpu->f= (cpu->f & (Z80_SF|Z80_ZF|Z80_PF|Z80_CF)) |Z80_HF|Z80_NF| (cpu->a & (Z80_YF|Z80_XF));
 }
 
+/* SCF/CCF Y/X flags (the "Q factor", Patrik Rak 2012): if the preceding
+   instruction modified the flags, Y/X copy from A; otherwise they are
+   the OR of the old flag bits and A's. A DD/FD prefix on the SCF/CCF
+   itself resets Q, giving the preserve behaviour. */
+static inline uint8_t _z80_scf_ccf_yx(const z80_t* cpu) {
+    if (cpu->prev_flag_modified && cpu->hlx_idx == 0) {
+        return (uint8_t)(cpu->a & (Z80_YF|Z80_XF));
+    }
+    return (uint8_t)((cpu->f | cpu->a) & (Z80_YF|Z80_XF));
+}
+
 static inline void _z80_scf(z80_t* cpu) {
-    cpu->f = (cpu->f & (Z80_SF|Z80_ZF|Z80_PF|Z80_CF)) | Z80_CF | (cpu->a & (Z80_YF|Z80_XF));
+    cpu->f = (cpu->f & (Z80_SF|Z80_ZF|Z80_PF|Z80_CF)) | Z80_CF | _z80_scf_ccf_yx(cpu);
 }
 
 static inline void _z80_ccf(z80_t* cpu) {
-    cpu->f = ((cpu->f & (Z80_SF|Z80_ZF|Z80_PF|Z80_CF)) | ((cpu->f & Z80_CF)<<4) | (cpu->a & (Z80_YF|Z80_XF))) ^ Z80_CF;
+    cpu->f = ((cpu->f & (Z80_SF|Z80_ZF|Z80_PF|Z80_CF)) | ((cpu->f & Z80_CF)<<4) | _z80_scf_ccf_yx(cpu)) ^ Z80_CF;
 }
 
 static inline void _z80_add16(z80_t* cpu, uint16_t val) {
@@ -831,14 +848,20 @@ static inline uint8_t _z80n_sz53(uint8_t val) {
 // PIXELDN: advance HL one pixel row using the FPGA's Y-bitfield form,
 // which differs from the classic INC H trick at the Y-wrap boundary.
 static inline uint16_t _z80n_pixeldn(uint16_t hl) {
-    const uint8_t h = (uint8_t)(hl >> 8);
-    const uint8_t l = (uint8_t)hl;
-    uint16_t y = (uint16_t)(((uint16_t)(h & 0x18) << 3) |
-        ((uint16_t)(l & 0xE0) >> 2) | (uint16_t)(h & 0x07));
-    y = (y + 1) & 0xFF;
-    const uint8_t nh = (uint8_t)((h & 0xE0) | ((y & 0xC0) >> 3) | (y & 0x07));
-    const uint8_t nl = (uint8_t)(((y & 0x38) << 2) | (l & 0x1F));
-    return (uint16_t)(((uint16_t)nh << 8) | nl);
+    /* Classic next-line arithmetic: +256, and on a character-row edge
+       +32 in L with H either kept incremented (carry) or restored to
+       the previous VRAM third. Unlike a Y-field increment this carries
+       into the next third at the Y=255 wrap (5FE0h -> 6000h). */
+    uint8_t h = (uint8_t)(hl >> 8);
+    uint8_t l = (uint8_t)hl;
+    const uint8_t nh = (uint8_t)(h + 1);
+    if ((nh & 7) == 0) {
+        const uint16_t nl16 = (uint16_t)(l + 32);
+        h = nl16 > 0xFF ? nh : (uint8_t)(h & 0xF8);
+        l = (uint8_t)nl16;
+        return (uint16_t)(((uint16_t)h << 8) | l);
+    }
+    return (uint16_t)(hl + 0x100);
 }
 
 static inline bool _z80_ldi_ldd(z80_t* cpu, uint8_t val) {
@@ -886,6 +909,33 @@ static inline bool _z80_outi_outd(z80_t* cpu, uint8_t val) {
     f |= _z80_szp_flags[((uint8_t)(t & 7)) ^ b] & Z80_PF;
     cpu->f = f;
     return (b != 0);
+}
+
+/* Flags on the repeat cycle of a block IO instruction (INIR/INDR/OTIR/
+   OTDR) when it is interrupted between iterations: Y/X come from PC,
+   and H/P are recomputed from the decremented B counter (Banks 2018:
+   Balu = B + (NF ? -CF : CF), HF = bit 4 of Balu^B, and
+   PF = oldPF ^ parity(Balu&7) ^ 1). */
+static inline void _z80_block_io_repeat_flags(z80_t* cpu) {
+    const uint8_t bo = cpu->b;
+    const int cf = (cpu->f & Z80_CF) != 0 ? 1 : 0;
+    const int nf = (cpu->f & Z80_NF) != 0;
+    const uint8_t balu = (uint8_t)(bo + (nf ? -cf : cf));
+    const uint8_t pf_old = (uint8_t)(cpu->f & Z80_PF);
+    uint8_t f = (uint8_t)(cpu->f & ~(Z80_YF|Z80_XF|Z80_HF|Z80_PF));
+    if (((balu ^ bo) & 0x10) != 0) {
+        f |= Z80_HF;
+    }
+    if ((cpu->pc & 0x2000) != 0) {
+        f |= Z80_YF;
+    }
+    if ((cpu->pc & 0x0800) != 0) {
+        f |= Z80_XF;
+    }
+    if ((pf_old ^ (_z80_szp_flags[balu & 7] & Z80_PF) ^ Z80_PF) != 0) {
+        f |= Z80_PF;
+    }
+    cpu->f = f;
 }
 
 static inline uint8_t _z80_in(z80_t* cpu, uint8_t val) {
@@ -1053,6 +1103,50 @@ static inline void _z80_ddfdcb_addr(z80_t* cpu, uint64_t pins) {
     cpu->wz = cpu->addr;
 }
 
+/* Whether an opcode (by prefix family) modifies the flags register.
+   Used only for the SCF/CCF Q-factor tracking. */
+static inline bool _z80_main_modifies_flags(uint8_t op) {
+    if ((op & 0xC0) == 0x80) return true;              // ALU A,r
+    if ((op & 0xC7) == 0x04 || (op & 0xC7) == 0x05) return true; // INC/DEC r
+    if ((op & 0xC7) == 0xC6) return true;              // ALU A,n
+    if ((op & 0xCF) == 0x09) return true;              // ADD HL,rr
+    switch (op) {
+        case 0x07: case 0x0F: case 0x17: case 0x1F:    // RLCA RRCA RLA RRA
+        case 0x27: case 0x2F: case 0x37: case 0x3F:    // DAA CPL SCF CCF
+        case 0xDB:                                     // IN A,(n)
+            return true;
+        default:
+            return false;
+    }
+}
+
+static inline bool _z80_cb_modifies_flags(uint8_t op) {
+    return (op >> 6) < 2; // rotates/shifts and BIT modify; RES/SET do not
+}
+
+static inline bool _z80_ed_modifies_flags(const z80_t* cpu, uint8_t op) {
+    if ((op & 0xC7) == 0x44) return true;              // NEG (all aliases)
+    if ((op & 0xC7) == 0x40) return true;              // IN r,(C)
+    if (op == 0x47 || op == 0x4F || op == 0x57 || op == 0x5F) return true; // LD A,I/R
+    if (op == 0x67 || op == 0x6F) return true;         // RLD/RRD
+    if ((op & 0xCF) == 0x42 || (op & 0xCF) == 0x4A) return true; // ADC/SBC HL,rr
+    if ((op & 0xF0) == 0xA0 || (op & 0xF0) == 0xB0) {
+        /* Block transfer/compare/IO. The Z80N variants are NOPs when the
+           extensions are disabled. */
+        if (!cpu->z80n_enabled &&
+            ((op >= 0xA4 && op <= 0xA7) || (op >= 0xAC && op <= 0xAF) ||
+             (op >= 0xB4 && op <= 0xB7) || (op >= 0xBC && op <= 0xBF)))
+            return false;
+        return true;
+    }
+    if (cpu->z80n_enabled) {
+        if (op == 0x90) return true;                   // OUTINB
+        if (op >= 0x31 && op <= 0x33) return true;     // ADD rr,A
+        if (op >= 0x34 && op <= 0x36) return true;     // ADD rr,nn
+    }
+    return false;
+}
+
 // initiate refresh cycle
 static inline uint64_t _z80_refresh(z80_t* cpu, uint64_t pins) {
     pins = _z80_set_ab_x(pins, cpu->ir, Z80_MREQ|Z80_RFSH);
@@ -1064,6 +1158,8 @@ static inline uint64_t _z80_refresh(z80_t* cpu, uint64_t pins) {
 static inline uint64_t _z80_fetch(z80_t* cpu, uint64_t pins) {
     const bool suppress_int = cpu->suppress_int;
     cpu->suppress_int = false;
+    cpu->prev_flag_modified = cpu->cur_flag_modified;
+    cpu->cur_flag_modified = false;
     cpu->hlx_idx = 0;
     cpu->prefix_active = false;
     // shortcut no interrupts requested
@@ -1100,8 +1196,15 @@ static inline uint64_t _z80_fetch(z80_t* cpu, uint64_t pins) {
             // NOTE: PC is not incremented, and no pins are activated here
             return pins;
         } else {
-            // oops, maskable interrupt requested but disabled
+            // Maskable interrupt requested but disabled: it is not taken,
+            // but it still terminates a HALT. _z80_halt() has rewound PC
+            // onto the HALT opcode, so step over it and fetch the next
+            // instruction instead of re-executing HALT forever.
             cpu->step = Z80_M1_T2;
+            if (pins & Z80_HALT) {
+                pins &= ~Z80_HALT;
+                cpu->pc++;
+            }
             return _z80_set_ab_x(pins, cpu->pc++, Z80_M1|Z80_MREQ|Z80_RD);
         }
     } else {
@@ -1494,9 +1597,9 @@ uint64_t z80_tick(z80_t* cpu, uint64_t pins) {
         case  302: _fetch(); // ED NOP (0)
         case  303: _fetch(); // ED NOP (0)
         case  304: if(cpu->z80n_enabled){cpu->de=(uint16_t)(cpu->d*cpu->e);};_fetch(); // MUL D,E / ED NOP
-        case  305: if(cpu->z80n_enabled){cpu->hl=(uint16_t)(cpu->hl+cpu->a);};_fetch(); // ADD HL,A / ED NOP
-        case  306: if(cpu->z80n_enabled){cpu->de=(uint16_t)(cpu->de+cpu->a);};_fetch(); // ADD DE,A / ED NOP
-        case  307: if(cpu->z80n_enabled){cpu->bc=(uint16_t)(cpu->bc+cpu->a);};_fetch(); // ADD BC,A / ED NOP
+        case  305: if(cpu->z80n_enabled){cpu->hl=(uint16_t)(cpu->hl+cpu->a);cpu->f&=(uint8_t)~Z80_CF;};_fetch(); // ADD HL,A / ED NOP (T80N clears CF)
+        case  306: if(cpu->z80n_enabled){cpu->de=(uint16_t)(cpu->de+cpu->a);cpu->f&=(uint8_t)~Z80_CF;};_fetch(); // ADD DE,A / ED NOP
+        case  307: if(cpu->z80n_enabled){cpu->bc=(uint16_t)(cpu->bc+cpu->a);cpu->f&=(uint8_t)~Z80_CF;};_fetch(); // ADD BC,A / ED NOP
         case  308: if(cpu->z80n_enabled){_goto(Z80N_ADDNN_T1);};_fetch(); // ADD HL,nn / ED NOP
         case  309: if(cpu->z80n_enabled){_goto(Z80N_ADDNN_T1);};_fetch(); // ADD DE,nn / ED NOP
         case  310: if(cpu->z80n_enabled){_goto(Z80N_ADDNN_T1);};_fetch(); // ADD BC,nn / ED NOP
@@ -1597,7 +1700,7 @@ uint64_t z80_tick(z80_t* cpu, uint64_t pins) {
         case  405: if(cpu->z80n_enabled){cpu->a=(uint8_t)(0x80>>(cpu->e&7));};_fetch(); // SETAE / ED NOP
         case  406: _fetch(); // ED NOP (0)
         case  407: _fetch(); // ED NOP (0)
-        case  408: if(cpu->z80n_enabled){_wait();_ioread(cpu->bc);_goto(Z80N_JPC_T1);};_fetch(); // JP (C) / ED NOP
+        case  408: if(cpu->z80n_enabled){_wait();_ioread(cpu->bc);cpu->z80n_delay_left=4;cpu->z80n_delay_step=Z80N_JPC_T1;_goto(Z80N_DELAY_STEP);};_fetch(); // JP (C) / ED NOP
         case  409: _fetch(); // ED NOP (0)
         case  410: _fetch(); // ED NOP (0)
         case  411: _fetch(); // ED NOP (0)
@@ -2704,7 +2807,7 @@ uint64_t z80_tick(z80_t* cpu, uint64_t pins) {
         case 1512: _goto(1513); // LDIR (5)
         case 1513: if(!_z80_ldi_ldd(cpu,cpu->dlatch)){_goto(1514+5);};_goto(1514); // LDIR (6)
         case 1514: _goto(1515); // LDIR (7)
-        case 1515: cpu->wz=--cpu->pc;--cpu->pc;;_goto(1516); // LDIR (8)
+        case 1515: cpu->wz=--cpu->pc;--cpu->pc;cpu->f=(uint8_t)((cpu->f&~(Z80_YF|Z80_XF))|((cpu->pc&0x2000)?Z80_YF:0)|((cpu->pc&0x0800)?Z80_XF:0));_goto(1516); // LDIR (8)
         case 1516: _goto(1517); // LDIR (9)
         case 1517: _goto(1518); // LDIR (10)
         case 1518: _goto(1519); // LDIR (11)
@@ -2717,7 +2820,7 @@ uint64_t z80_tick(z80_t* cpu, uint64_t pins) {
         case 1525: _goto(1526); // CPIR (5)
         case 1526: _goto(1527); // CPIR (6)
         case 1527: _goto(1528); // CPIR (7)
-        case 1528: cpu->wz=--cpu->pc;--cpu->pc;_goto(1529); // CPIR (8)
+        case 1528: cpu->wz=--cpu->pc;--cpu->pc;cpu->f=(uint8_t)((cpu->f&~(Z80_YF|Z80_XF))|((cpu->pc&0x2000)?Z80_YF:0)|((cpu->pc&0x0800)?Z80_XF:0));_goto(1529); // CPIR (8)
         case 1529: _goto(1530); // CPIR (9)
         case 1530: _goto(1531); // CPIR (10)
         case 1531: _goto(1532); // CPIR (11)
@@ -2730,7 +2833,7 @@ uint64_t z80_tick(z80_t* cpu, uint64_t pins) {
         case 1538: _goto(1539); // INIR (5)
         case 1539: _wait();_mwrite(cpu->hl++,cpu->dlatch);if (!_z80_ini_ind(cpu,cpu->dlatch,cpu->c+1)){_goto(1540+5);};_goto(1540); // INIR (6)
         case 1540: _goto(1541); // INIR (7)
-        case 1541: cpu->wz=--cpu->pc;--cpu->pc;_goto(1542); // INIR (8)
+        case 1541: cpu->wz=--cpu->pc;--cpu->pc;_z80_block_io_repeat_flags(cpu);_goto(1542); // INIR (8)
         case 1542: _goto(1543); // INIR (9)
         case 1543: _goto(1544); // INIR (10)
         case 1544: _goto(1545); // INIR (11)
@@ -2743,7 +2846,7 @@ uint64_t z80_tick(z80_t* cpu, uint64_t pins) {
         case 1551: _iowrite(cpu->bc,cpu->dlatch);_goto(1552); // OTIR (5)
         case 1552: _wait();cpu->wz=cpu->bc+1;if(!_z80_outi_outd(cpu,cpu->dlatch)){_goto(1553+5);};_goto(1553); // OTIR (6)
         case 1553: _goto(1554); // OTIR (7)
-        case 1554: cpu->wz=--cpu->pc;--cpu->pc;_goto(1555); // OTIR (8)
+        case 1554: cpu->wz=--cpu->pc;--cpu->pc;_z80_block_io_repeat_flags(cpu);_goto(1555); // OTIR (8)
         case 1555: _goto(1556); // OTIR (9)
         case 1556: _goto(1557); // OTIR (10)
         case 1557: _goto(1558); // OTIR (11)
@@ -2756,7 +2859,7 @@ uint64_t z80_tick(z80_t* cpu, uint64_t pins) {
         case 1564: _goto(1565); // LDDR (5)
         case 1565: if(!_z80_ldi_ldd(cpu,cpu->dlatch)){_goto(1566+5);};_goto(1566); // LDDR (6)
         case 1566: _goto(1567); // LDDR (7)
-        case 1567: cpu->wz=--cpu->pc;--cpu->pc;;_goto(1568); // LDDR (8)
+        case 1567: cpu->wz=--cpu->pc;--cpu->pc;cpu->f=(uint8_t)((cpu->f&~(Z80_YF|Z80_XF))|((cpu->pc&0x2000)?Z80_YF:0)|((cpu->pc&0x0800)?Z80_XF:0));_goto(1568); // LDDR (8)
         case 1568: _goto(1569); // LDDR (9)
         case 1569: _goto(1570); // LDDR (10)
         case 1570: _goto(1571); // LDDR (11)
@@ -2769,7 +2872,7 @@ uint64_t z80_tick(z80_t* cpu, uint64_t pins) {
         case 1577: _goto(1578); // CPDR (5)
         case 1578: _goto(1579); // CPDR (6)
         case 1579: _goto(1580); // CPDR (7)
-        case 1580: cpu->wz=--cpu->pc;--cpu->pc;_goto(1581); // CPDR (8)
+        case 1580: cpu->wz=--cpu->pc;--cpu->pc;cpu->f=(uint8_t)((cpu->f&~(Z80_YF|Z80_XF))|((cpu->pc&0x2000)?Z80_YF:0)|((cpu->pc&0x0800)?Z80_XF:0));_goto(1581); // CPDR (8)
         case 1581: _goto(1582); // CPDR (9)
         case 1582: _goto(1583); // CPDR (10)
         case 1583: _goto(1584); // CPDR (11)
@@ -2782,7 +2885,7 @@ uint64_t z80_tick(z80_t* cpu, uint64_t pins) {
         case 1590: _goto(1591); // INDR (5)
         case 1591: _wait();_mwrite(cpu->hl--,cpu->dlatch);if (!_z80_ini_ind(cpu,cpu->dlatch,cpu->c-1)){_goto(1592+5);};_goto(1592); // INDR (6)
         case 1592: _goto(1593); // INDR (7)
-        case 1593: cpu->wz=--cpu->pc;--cpu->pc;_goto(1594); // INDR (8)
+        case 1593: cpu->wz=--cpu->pc;--cpu->pc;_z80_block_io_repeat_flags(cpu);_goto(1594); // INDR (8)
         case 1594: _goto(1595); // INDR (9)
         case 1595: _goto(1596); // INDR (10)
         case 1596: _goto(1597); // INDR (11)
@@ -2795,7 +2898,7 @@ uint64_t z80_tick(z80_t* cpu, uint64_t pins) {
         case 1603: _iowrite(cpu->bc,cpu->dlatch);_goto(1604); // OTDR (5)
         case 1604: _wait();cpu->wz=cpu->bc-1;if(!_z80_outi_outd(cpu,cpu->dlatch)){_goto(1605+5);};_goto(1605); // OTDR (6)
         case 1605: _goto(1606); // OTDR (7)
-        case 1606: cpu->wz=--cpu->pc;--cpu->pc;_goto(1607); // OTDR (8)
+        case 1606: cpu->wz=--cpu->pc;--cpu->pc;_z80_block_io_repeat_flags(cpu);_goto(1607); // OTDR (8)
         case 1607: _goto(1608); // OTDR (9)
         case 1608: _goto(1609); // OTDR (10)
         case 1609: _goto(1610); // OTDR (11)
@@ -2819,7 +2922,7 @@ uint64_t z80_tick(z80_t* cpu, uint64_t pins) {
         case 1627: _goto(1628); // ddfdcb (6)
         case 1628: _goto(1629); // ddfdcb (7)
         case 1629: _wait();_mread(cpu->addr);_goto(1630); // ddfdcb (8)
-        case 1630: cpu->dlatch=_gd();if(!_z80_cb_action(cpu,6,cpu->opcode&7)){_goto(1631+3);};_goto(1631); // ddfdcb (9)
+        case 1630: cpu->dlatch=_gd();cpu->cur_flag_modified=_z80_cb_modifies_flags(cpu->opcode);if(!_z80_cb_action(cpu,6,cpu->opcode&7)){_goto(1631+3);};_goto(1631); // ddfdcb (9)
         case 1631: _goto(1632); // ddfdcb (10)
         case 1632: _goto(1633); // ddfdcb (11)
         case 1633: _wait();_mwrite(cpu->addr,cpu->dlatch);_goto(1634); // ddfdcb (12)
@@ -2895,12 +2998,12 @@ uint64_t z80_tick(z80_t* cpu, uint64_t pins) {
         case Z80N_NEXTREGNN_T2: cpu->wzl=_gd();_goto(Z80N_NEXTREGNN_T3);
         case Z80N_NEXTREGNN_T3: _goto(Z80N_NEXTREGNN_T4);
         case Z80N_NEXTREGNN_T4: _wait();_mread(cpu->pc++);_goto(Z80N_NEXTREGNN_T5);
-        case Z80N_NEXTREGNN_T5: cpu->wzh=_gd();_goto(Z80N_NEXTREGNN_T6);
+        case Z80N_NEXTREGNN_T5: cpu->wzh=_gd();cpu->z80n_delay_left=6;cpu->z80n_delay_step=Z80N_NEXTREGNN_T6;_goto(Z80N_DELAY_STEP);
         case Z80N_NEXTREGNN_T6:
             if(cpu->z80n_nextreg_write)cpu->z80n_nextreg_write(cpu->z80n_user_data,cpu->wzl,cpu->wzh);
             _fetch();
         case Z80N_NEXTREGA_T1: _wait();_mread(cpu->pc++);_goto(Z80N_NEXTREGA_T2);
-        case Z80N_NEXTREGA_T2: cpu->dlatch=_gd();_goto(Z80N_NEXTREGA_T3);
+        case Z80N_NEXTREGA_T2: cpu->dlatch=_gd();cpu->z80n_delay_left=6;cpu->z80n_delay_step=Z80N_NEXTREGA_T3;_goto(Z80N_DELAY_STEP);
         case Z80N_NEXTREGA_T3:
             if(cpu->z80n_nextreg_write)cpu->z80n_nextreg_write(cpu->z80n_user_data,cpu->dlatch,cpu->a);
             _fetch();
@@ -2915,39 +3018,46 @@ uint64_t z80_tick(z80_t* cpu, uint64_t pins) {
         case Z80N_PUSHNN_T9: _goto(Z80N_PUSHNN_T10);
         case Z80N_PUSHNN_T10: _goto(Z80N_PUSHNN_T11);
         case Z80N_PUSHNN_T11: _wait();_mwrite(--cpu->sp,cpu->wzl);_goto(Z80N_PUSHNN_T12);
-        case Z80N_PUSHNN_T12: _goto(Z80N_PUSHNN_T13);
+        case Z80N_PUSHNN_T12: cpu->z80n_delay_left=2;cpu->z80n_delay_step=Z80N_PUSHNN_T13;_goto(Z80N_DELAY_STEP);
         case Z80N_PUSHNN_T13: _fetch();
         //=== ZX Spectrum Next block / system instructions
         case Z80N_LDIX_T1: cpu->dlatch=_gd();_goto(Z80N_LDIX_T2);
-        case Z80N_LDIX_T2: if(cpu->opcode==0xAC||cpu->opcode==0xBC){cpu->hl--;}else{cpu->hl++;}if(cpu->dlatch!=cpu->a){_wait();_mwrite(cpu->de,cpu->dlatch);_goto(Z80N_LDIX_T3);};_goto(Z80N_LDIX_T4);
+        case Z80N_LDIX_T2: if(cpu->opcode==0xAC||cpu->opcode==0xBC){cpu->hl--;}else{cpu->hl++;}if(cpu->dlatch!=cpu->a){_wait();_mwrite(cpu->de,cpu->dlatch);cpu->z80n_delay_left=4;cpu->z80n_delay_step=Z80N_LDIX_T3;_goto(Z80N_DELAY_STEP);};cpu->z80n_delay_left=5;cpu->z80n_delay_step=Z80N_LDIX_T4;_goto(Z80N_DELAY_STEP);
         case Z80N_LDIX_T3: _goto(Z80N_LDIX_T4);
+        case Z80N_LDIX_T5: _fetch();
         case Z80N_LDIX_T4:
             // LDIX/LDIRX and LDDX/LDDRX all increment DE; only HL direction differs
             cpu->de++;
             _z80_ldi_ldd(cpu,cpu->dlatch);
-            if((cpu->opcode==0xB4||cpu->opcode==0xBC)&&cpu->bc!=0){cpu->wz=--cpu->pc;--cpu->pc;_fetch();}
+            if((cpu->opcode==0xB4||cpu->opcode==0xBC)&&cpu->bc!=0){cpu->wz=--cpu->pc;--cpu->pc;cpu->z80n_delay_left=4;cpu->z80n_delay_step=Z80N_LDIX_T5;_goto(Z80N_DELAY_STEP);}
             _fetch();
         case Z80N_LDWS_T1: cpu->dlatch=_gd();_goto(Z80N_LDWS_T2);
-        case Z80N_LDWS_T2: _wait();_mwrite(cpu->de,cpu->dlatch);_goto(Z80N_LDWS_T3);
+        case Z80N_LDWS_T2: _wait();_mwrite(cpu->de,cpu->dlatch);cpu->z80n_delay_left=3;cpu->z80n_delay_step=Z80N_LDWS_T3;_goto(Z80N_DELAY_STEP);
         // LDWS = LD (DE),(HL) : INC L : INC D, with flags set as by INC D
         case Z80N_LDWS_T3: cpu->l++;cpu->d=_z80_inc8(cpu,cpu->d);_fetch();
         case Z80N_LDPIRX_T1: cpu->dlatch=_gd();_goto(Z80N_LDPIRX_T2);
-        case Z80N_LDPIRX_T2: if(cpu->dlatch!=cpu->a){_wait();_mwrite(cpu->de,cpu->dlatch);_goto(Z80N_LDPIRX_T3);};_goto(Z80N_LDPIRX_T4);
+        case Z80N_LDPIRX_T2: if(cpu->dlatch!=cpu->a){_wait();_mwrite(cpu->de,cpu->dlatch);cpu->z80n_delay_left=4;cpu->z80n_delay_step=Z80N_LDPIRX_T3;_goto(Z80N_DELAY_STEP);};cpu->z80n_delay_left=5;cpu->z80n_delay_step=Z80N_LDPIRX_T4;_goto(Z80N_DELAY_STEP);
         case Z80N_LDPIRX_T3: _goto(Z80N_LDPIRX_T4);
         case Z80N_LDPIRX_T4:
             cpu->de++;
             _z80_ldi_ldd(cpu,cpu->dlatch);
-            if(cpu->bc!=0){cpu->wz=--cpu->pc;--cpu->pc;_fetch();}
+            if(cpu->bc!=0){cpu->wz=--cpu->pc;--cpu->pc;cpu->z80n_delay_left=4;cpu->z80n_delay_step=Z80N_LDPIRX_T5;_goto(Z80N_DELAY_STEP);}
             _fetch();
         case Z80N_OUTINB_T1: cpu->dlatch=_gd();_goto(Z80N_OUTINB_T2);
-        case Z80N_OUTINB_T2: _iowrite(cpu->bc,cpu->dlatch);_goto(Z80N_OUTINB_T3);
+        case Z80N_OUTINB_T2: _iowrite(cpu->bc,cpu->dlatch);cpu->z80n_delay_left=5;cpu->z80n_delay_step=Z80N_OUTINB_T3;_goto(Z80N_DELAY_STEP);
         case Z80N_OUTINB_T3: _wait();cpu->hl++;_fetch();
         case Z80N_JPC_T1: cpu->pc=(uint16_t)((cpu->pc&0xC000)|((uint16_t)_gd()<<6));_fetch();
+        case Z80N_LDPIRX_T5: _fetch();
+        // Generic filler used to pad Z80N sequences to their documented
+        // T-state counts (memory/IO cycles are 3-4 ticks on hardware,
+        // but the compressed step sequences above run shorter).
+        case Z80N_DELAY_STEP: if(--cpu->z80n_delay_left>0){_goto(Z80N_DELAY_STEP);};_goto((uint16_t)cpu->z80n_delay_step);
         //=== shared fetch machine cycle for DD/FD-prefixed ops
         case Z80_DDFD_M1_T2: _wait(); cpu->opcode = _gd(); _goto(Z80_DDFD_M1_T3);
         case Z80_DDFD_M1_T3: pins = _z80_refresh(cpu, pins); _goto(Z80_DDFD_M1_T4);
         case Z80_DDFD_M1_T4:
             cpu->addr = cpu->hlx[cpu->hlx_idx].hl;
+            cpu->cur_flag_modified=_z80_main_modifies_flags(cpu->opcode);
             _goto(_z80_indirect_table[cpu->opcode] ? Z80_DDFD_D_T1 : cpu->opcode);
         //=== optional d-loading cycle for (IX+d), (IY+d)
         case Z80_DDFD_D_T1: _goto(Z80_DDFD_D_T2);
@@ -2968,6 +3078,7 @@ uint64_t z80_tick(z80_t* cpu, uint64_t pins) {
         case Z80_CB_M1_T2: _wait(); cpu->opcode = _gd(); _goto(Z80_CB_M1_T3);
         case Z80_CB_M1_T3: pins = _z80_refresh(cpu, pins); _goto(Z80_CB_M1_T4);
         case Z80_CB_M1_T4:
+            cpu->cur_flag_modified=_z80_cb_modifies_flags(cpu->opcode);
             if ((cpu->opcode & 7) == 6) {
                 // this is a (HL) instruction
                 cpu->addr = cpu->hl;
@@ -2979,11 +3090,11 @@ uint64_t z80_tick(z80_t* cpu, uint64_t pins) {
         //=== special opcode fetch machine cycle for ED-prefixed instructions
         case Z80_ED_M1_T2: _wait(); cpu->opcode = _gd(); _goto(Z80_ED_M1_T3);
         case Z80_ED_M1_T3: pins = _z80_refresh(cpu, pins); _goto(Z80_ED_M1_T4);
-        case Z80_ED_M1_T4: _goto(cpu->opcode + 256);
+        case Z80_ED_M1_T4: cpu->cur_flag_modified=_z80_ed_modifies_flags(cpu,cpu->opcode); _goto(cpu->opcode + 256);
         //=== shared fetch machine cycle for non-DD/FD-prefixed ops
         case Z80_M1_T2: _wait(); cpu->opcode = _gd(); _goto(Z80_M1_T3);
         case Z80_M1_T3: pins = _z80_refresh(cpu, pins); _goto(Z80_M1_T4);
-        case Z80_M1_T4: cpu->addr = cpu->hl; _goto(cpu->opcode);
+        case Z80_M1_T4: cpu->addr = cpu->hl; cpu->cur_flag_modified=_z80_main_modifies_flags(cpu->opcode); _goto(cpu->opcode);
         default: _Z80_UNREACHABLE;
     }
 fetch_next:

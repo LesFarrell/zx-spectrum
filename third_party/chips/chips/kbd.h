@@ -85,7 +85,7 @@ extern "C" {
 #define KBD_MAX_LINES (12)
 #define KBD_MAX_MOD_KEYS (4)
 #define KBD_MAX_KEYS (256)
-#define KBD_MAX_PRESSED_KEYS (4)
+#define KBD_MAX_PRESSED_KEYS (8)
 
 // a pressed-key state
 typedef struct {
@@ -348,6 +348,7 @@ void kbd_key_down(kbd_t* kbd, int key) {
         key_state_t* k = &kbd->key_buffer[i];
         if (k->key == key) {
             k->pressed_time = kbd->cur_time;
+            k->released = false;
             _kbd_update_scanout_masks(kbd);
             return;
         }

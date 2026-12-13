@@ -41,14 +41,34 @@ void next_copper_reset(NextCopper *copper)
 {
     if (copper == NULL) return;
     copper->write_ptr = 0;
+    copper->write_latch_msb = 0;
+    copper->write_latch_valid = false;
     copper->mode = NEXT_COPPER_START_STOP;
     copper->restart_pending = false;
     copper->pc = 0;
     copper->stopped = true;
 }
 
+void next_copper_write_data16(NextCopper *copper, uint8_t value)
+{
+    if ((copper->write_ptr & 1) == 0)
+    {
+        /* First write: latch the MSB, commit nothing yet. */
+        copper->write_latch_msb = value;
+        copper->write_latch_valid = true;
+    }
+    else
+    {
+        const uint16_t word = (uint16_t)(copper->write_ptr >> 1);
+        copper->program[word] = (uint16_t)(((uint16_t)copper->write_latch_msb << 8) | value);
+        copper->write_latch_valid = false;
+    }
+    copper->write_ptr = (uint16_t)((copper->write_ptr + 1) & (NEXT_COPPER_RAM_BYTES - 1));
+}
+
 void next_copper_write_data(NextCopper *copper, uint8_t value)
 {
+    copper->write_latch_valid = false;
     const uint16_t word = (uint16_t)(copper->write_ptr >> 1);
     if ((copper->write_ptr & 1) == 0)
     {
@@ -65,6 +85,7 @@ void next_copper_write_data(NextCopper *copper, uint8_t value)
 
 void next_copper_set_write_ptr_low(NextCopper *copper, uint8_t value)
 {
+    copper->write_latch_valid = false;
     copper->write_ptr = (uint16_t)((copper->write_ptr & 0x700) | value);
 }
 

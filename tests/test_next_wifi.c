@@ -92,6 +92,16 @@ int main(void)
     expect_text("UART default", response, "+UART_DEF:115200,8,1,0,0");
     command(wifi, "AT+UART_CUR=57600,9,1,0,0", response, sizeof(response));
     expect_text("UART rejects invalid framing", response, "ERROR");
+    command(wifi, "AT+UART_DEF=38400,8,1,0,0", response, sizeof(response));
+    expect_text("UART save", response, "OK");
+    command(wifi, "AT+UART_CUR=9600,8,1,0,0", response, sizeof(response));
+    command(wifi, "AT+RST", response, sizeof(response));
+    command(wifi, "AT+UART_CUR?", response, sizeof(response));
+    expect_text("UART reload", response, "+UART_CUR:38400,8,1,0,0");
+    command(wifi, "AT+RESTORE", response, sizeof(response));
+    command(wifi, "AT+UART_DEF?", response, sizeof(response));
+    expect_text("UART factory reset", response, "+UART_DEF:115200,8,1,0,0");
+    command(wifi, "ATE0", response, sizeof(response));
     command(wifi, "AT+CIPSSLSNI=\"localhost\"", response, sizeof(response));
     expect_text("TLS SNI", response, "OK");
 

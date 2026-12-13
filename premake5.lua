@@ -41,6 +41,8 @@ project "zx-spectrum"
         "src/wd1772.c",
         "src/microdrive.c",
         "src/tape.c",
+        "third_party/fatfs/ff.c",
+        "third_party/fatfs/ffunicode.c",
         "src/*.h",
         "src/resources.rc",
         "src/assets/**"
@@ -49,7 +51,8 @@ project "zx-spectrum"
     includedirs {
         "src",
         "third_party/chips",
-        "third_party/scintilla/include"
+        "third_party/scintilla/include",
+        "third_party/fatfs"
     }
 
     defines {
@@ -71,7 +74,13 @@ project "zx-spectrum"
     postbuildcommands {
         "{COPYFILE} \"" .. path.join(root_dir, "third_party/scintilla/bin/Scintilla.dll") .. "\" \"" .. path.join(root_dir, "redist/Scintilla.dll") .. "\"",
         "{MKDIR} \"" .. path.join(root_dir, "redist/roms") .. "\"",
-        "{COPYDIR} \"" .. path.join(root_dir, "src/roms") .. "\" \"" .. path.join(root_dir, "redist/roms") .. "\""
+        "{COPYDIR} \"" .. path.join(root_dir, "src/roms") .. "\" \"" .. path.join(root_dir, "redist/roms") .. "\"",
+        "{MKDIR} \"" .. path.join(root_dir, "redist/sdcard") .. "\"",
+        "{MKDIR} \"" .. path.join(root_dir, "redist/nextzxos") .. "\"",
+        "{MKDIR} \"" .. path.join(root_dir, "redist/licenses") .. "\"",
+        "{COPYFILE} \"" .. path.join(root_dir, "third_party/chips/LICENSE.txt") .. "\" \"" .. path.join(root_dir, "redist/licenses/chips-LICENSE.txt") .. "\"",
+        "{COPYFILE} \"" .. path.join(root_dir, "third_party/scintilla/LICENSE.txt") .. "\" \"" .. path.join(root_dir, "redist/licenses/Scintilla-LICENSE.txt") .. "\"",
+        "powershell.exe -NoProfile -ExecutionPolicy Bypass -File \"" .. path.join(root_dir, "src/build-help.ps1") .. "\""
     }
 
     filter "configurations:Debug"

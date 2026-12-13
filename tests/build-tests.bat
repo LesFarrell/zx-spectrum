@@ -65,6 +65,19 @@ if errorlevel 1 goto :build_failed
 build\tests\next-sd-folder-tests.exe
 set "RESULT=%ERRORLEVEL%"
 del /q build\tests\next-sd-folder-tests.exe build\tests\next_sd_folder_test.obj build\tests\next_sd_folder.obj build\tests\ff.obj build\tests\ffunicode.obj 2>nul
+if not defined ZX_ASAN goto :finished
+if not exist build\tests\asan mkdir build\tests\asan
+cl /nologo /std:c11 /W4 /wd4324 /wd4702 /D_CRT_SECURE_NO_WARNINGS /fsanitize=address /Od /Zi /I src /I third_party /I third_party\chips /Fo:build\tests\asan\ /Fe:build\tests\asan\core-tests.exe tests\test_core.c src\disk.c src\file_util.c src\microdrive.c src\szx_inflate.c src\tape.c src\wd1772.c src\zip.c user32.lib
+if errorlevel 1 goto :build_failed
+build\tests\asan\core-tests.exe
+set "RESULT=%ERRORLEVEL%"
+del /q build\tests\asan\*.exe build\tests\asan\*.obj build\tests\asan\*.pdb 2>nul
+if not "%RESULT%"=="0" goto :finished
+cl /nologo /std:c11 /W4 /wd4324 /wd4702 /D_CRT_SECURE_NO_WARNINGS /fsanitize=address /Od /Zi /I src /I third_party\chips /Fo:build\tests\asan\ /Fe:build\tests\asan\av-tests.exe tests\av_test.c src\spectrum.c src\file_util.c src\wd1772.c src\szx_inflate.c src\tape.c src\next_machine.c src\next_dma.c src\next_copper.c src\next_sprite.c src\next_sd.c src\next_rtc.c src\next_wifi.c ws2_32.lib iphlpapi.lib user32.lib secur32.lib
+if errorlevel 1 goto :build_failed
+build\tests\asan\av-tests.exe
+set "RESULT=%ERRORLEVEL%"
+del /q build\tests\asan\*.exe build\tests\asan\*.obj build\tests\asan\*.pdb 2>nul
 goto :finished
 
 :build_failed

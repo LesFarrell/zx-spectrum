@@ -7,7 +7,9 @@ enum {
     WD1772_STATUS_DRQ = 0x02,
     WD1772_STATUS_LOST_DATA = 0x04,
     WD1772_STATUS_TRACK_ZERO = 0x04,
+    WD1772_STATUS_CRC_ERROR = 0x08,
     WD1772_STATUS_RECORD_NOT_FOUND = 0x10,
+    WD1772_STATUS_DELETED_DATA = 0x20,
     WD1772_STATUS_WRITE_PROTECT = 0x40,
     WD1772_STATUS_NOT_READY = 0x80,
     WD1772_COMMAND_RESTORE = 0x00,
@@ -31,7 +33,10 @@ static void wd1772_finish(Wd1772 *fdc, uint8_t status) {
     fdc->transfer_size = 0;
     fdc->transfer_pos = 0;
     fdc->transfer_write = false;
+    fdc->transfer_deleted = false;
+    fdc->transfer_sector_status = 0;
     fdc->transfer_missing = false;
+    fdc->force_index_pending = false;
     fdc->track_crc_bytes = 0;
     fdc->interrupt_request = true;
 }
@@ -41,10 +46,12 @@ static void wd1772_begin_sector(Wd1772 *fdc, uint32_t start) {
     const uint8_t lost = fdc->status & WD1772_STATUS_LOST_DATA;
     fdc->status = WD1772_STATUS_BUSY | lost;
     fdc->transfer_pos = 0;
+    fdc->transfer_sector_status = 0;
     if (fdc->transfer_track != fdc->track ||
         fdc->read_sector == NULL || !fdc->read_sector(
             fdc->user_data, fdc->transfer_drive, fdc->transfer_track, fdc->transfer_side,
-            fdc->transfer_sector, fdc->transfer, sizeof(fdc->transfer), &size) ||
+            fdc->transfer_sector, fdc->transfer, sizeof(fdc->transfer), &size,
+            &fdc->transfer_sector_status) ||
         size == 0 || size > sizeof(fdc->transfer)) {
         if (fdc->revolution_ticks == 0) {
             wd1772_finish(fdc, lost | WD1772_STATUS_RECORD_NOT_FOUND);
@@ -81,9 +88,23 @@ static void wd1772_end_sector(Wd1772 *fdc, uint32_t now) {
     }
     if (fdc->transfer_write &&
         (fdc->write_sector == NULL || !fdc->write_sector(
-            fdc->user_data, fdc->transfer_drive, fdc->transfer_track, fdc->transfer_side,
+            /* Bit 7 of the drive argument carries the deleted-DAM flag
+               (DSK_WRITE_DELETED) to the disk layer. */
+            fdc->user_data,
+            (uint8_t)(fdc->transfer_drive | (fdc->transfer_deleted ? 0x80u : 0u)),
+            fdc->transfer_track, fdc->transfer_side,
             fdc->transfer_sector, fdc->transfer, fdc->transfer_size))) {
         wd1772_finish(fdc, lost | WD1772_STATUS_WRITE_PROTECT);
+        return;
+    }
+    /* A CRC error at the end of a read data field terminates the command
+       immediately, even in a multiple-sector transfer (WD1772 Type II). */
+    if (!fdc->transfer_write &&
+        (fdc->transfer_sector_status & WD1772_SECTOR_CRC_ERROR) != 0) {
+        uint8_t status = (uint8_t)(lost | WD1772_STATUS_CRC_ERROR);
+        if ((fdc->transfer_sector_status & WD1772_SECTOR_DELETED) != 0)
+            status |= WD1772_STATUS_DELETED_DATA;
+        wd1772_finish(fdc, status);
         return;
     }
     if ((fdc->command & 0xD0) == 0x90) {
@@ -91,7 +112,19 @@ static void wd1772_end_sector(Wd1772 *fdc, uint32_t now) {
         wd1772_begin_sector(fdc, now);
         return;
     }
-    wd1772_finish(fdc, lost);
+    {
+        uint8_t status = lost;
+        if (fdc->transfer_write) {
+            /* Writes generate a fresh CRC and a DAM chosen by command
+               bit 0; the pre-read sector status must not leak through. */
+            if (fdc->transfer_deleted)
+                status |= WD1772_STATUS_DELETED_DATA;
+        } else {
+            if ((fdc->transfer_sector_status & WD1772_SECTOR_DELETED) != 0)
+                status |= WD1772_STATUS_DELETED_DATA;
+        }
+        wd1772_finish(fdc, status);
+    }
 }
 
 static uint16_t wd1772_field_crc(const Wd1772 *fdc, uint8_t mark,
@@ -184,7 +217,7 @@ static bool wd1772_begin_track(Wd1772 *fdc) {
         out = wd1772_track_mark(out + id_gap, fm, mark);
         uint32_t size;
         if (!fdc->read_sector(fdc->user_data, fdc->drive, track, fdc->side,
-                              id[2], out, track_size - offset - overhead, &size) ||
+                              id[2], out, track_size - offset - overhead, &size, NULL) ||
             size == 0 || size > track_size - offset - overhead)
             return false;
         const uint16_t data_crc = wd1772_field_crc(fdc, mark, out, size);
@@ -250,7 +283,16 @@ void wd1772_sync(Wd1772 *fdc, uint32_t now, uint32_t clock_hz) {
     fdc->byte_ticks = (clock_hz + bytes_per_second / 2) / bytes_per_second;
     fdc->revolution_ticks = clock_hz / 5u;
     if (fdc->revolution_ticks != 0)
+    {
+        const uint32_t old_rotation = fdc->rotation;
         fdc->rotation = (fdc->rotation + elapsed % fdc->revolution_ticks) % fdc->revolution_ticks;
+        /* Force Interrupt I2 fires at the next index pulse. */
+        if (fdc->force_index_pending && fdc->rotation < old_rotation)
+        {
+            fdc->force_index_pending = false;
+            fdc->interrupt_request = true;
+        }
+    }
     if (fdc->byte_ticks == 0) return;
     while ((fdc->status & WD1772_STATUS_BUSY) &&
            (int32_t)(now - fdc->deadline) >= 0) {
@@ -321,8 +363,21 @@ static void wd1772_command(Wd1772 *fdc, uint8_t command) {
     fdc->command = command;
     fdc->interrupt_request = false;
     if (operation == WD1772_COMMAND_FORCE_INTERRUPT) {
-        wd1772_finish(fdc, 0);
+        /* Abort any running command: Busy clears, every other status
+           bit is preserved. I3 interrupts now, I2 at the next index
+           pulse, neither leaves the interrupt line clear. */
+        const uint8_t preserved = (uint8_t)(fdc->status &
+            (uint8_t)~(WD1772_STATUS_BUSY | WD1772_STATUS_DRQ));
+        fdc->status = preserved;
+        fdc->transfer_size = 0;
+        fdc->transfer_pos = 0;
+        fdc->transfer_write = false;
+        fdc->transfer_deleted = false;
+        fdc->transfer_sector_status = 0;
+        fdc->transfer_missing = false;
+        fdc->track_crc_bytes = 0;
         fdc->interrupt_request = (command & 8) != 0;
+        fdc->force_index_pending = (command & 8) == 0 && (command & 4) != 0;
         return;
     }
     if ((command & 0x80) == 0) {
@@ -377,6 +432,8 @@ static void wd1772_command(Wd1772 *fdc, uint8_t command) {
     if (sector_operation == WD1772_COMMAND_READ_SECTOR ||
         sector_operation == WD1772_COMMAND_WRITE_SECTOR) {
         fdc->transfer_write = sector_operation == WD1772_COMMAND_WRITE_SECTOR;
+        /* Write Sector bit 0 selects the deleted data address mark. */
+        fdc->transfer_deleted = fdc->transfer_write && (command & 0x01) != 0;
         fdc->transfer_drive = fdc->drive;
         fdc->transfer_side = fdc->side;
         fdc->transfer_track = fdc->head_track[fdc->drive];
@@ -414,10 +471,13 @@ void wd1772_write_register(Wd1772 *fdc, uint8_t register_index, uint8_t value) {
             wd1772_command(fdc, value);
             break;
         case WD1772_REGISTER_TRACK:
-            fdc->track = value;
+            /* Track/Sector writes are ignored while the controller is busy. */
+            if ((fdc->status & WD1772_STATUS_BUSY) == 0)
+                fdc->track = value;
             break;
         case WD1772_REGISTER_SECTOR:
-            fdc->sector = value;
+            if ((fdc->status & WD1772_STATUS_BUSY) == 0)
+                fdc->sector = value;
             break;
         default:
             fdc->data = value;

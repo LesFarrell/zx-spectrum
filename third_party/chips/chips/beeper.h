@@ -120,12 +120,18 @@ static void _beeper_dcadjust(beeper_t* bp, float s) {
 }
 
 bool beeper_tick(beeper_t* bp) {
-    _beeper_dcadjust(bp, (float)bp->state * bp->volume * bp->base_volume);
+    const float level = (float)bp->state * bp->volume * bp->base_volume;
+    _beeper_dcadjust(bp, level);
     /* generate a new sample? */
     /* Use the exact clock ratio instead of rounding a period in CPU ticks. */
     bp->counter -= bp->sample_step;
     if (bp->counter <= 0) {
         bp->counter += bp->period;
+        /* The moving average IS the sample (upstream chips behaviour):
+           it smooths the 1-bit level over the last 128 CPU ticks. Do not
+           subtract it from the instantaneous level: at 128 ticks
+           (~36 us) that window is far shorter than an audio half-period,
+           so tones would collapse to brief spikes at each transition. */
         bp->sample = bp->dcadj_sum / BEEPER_DCADJ_BUFLEN;
         return true;
     }

@@ -7,19 +7,22 @@ their snapshots.
 
 ## Setting up NextZXOS
 
-The Next model needs the files from the official NextZXOS emulator package.
-Unpack the package into a `nextzxos` folder beside `zx-spectrum.exe`, either
-directly or in a `sn-emulator-*` sub-folder:
+The build includes the three firmware files in `roms/next`. The installer
+ships the boot SD image in `nextzxos` beside `zx-spectrum.exe` as
+`zxspecemu-next-boot.img` (the renamed official template); placing the
+writable SD image from the official NextZXOS emulator package in `nextzxos`
+instead, either
+directly or in a `sn-emulator-*` sub-folder, also works:
 
 ```text
 redist\
   zx-spectrum.exe
-  nextzxos\
+  roms\next\
     tbblue_loader.rom
-    sn-emulator-24.11\
-      enNextZX.rom
-      enNxtmmc.rom
-      cspect-next-1gb.img
+    enNextZX.rom
+    enNxtmmc.rom
+  nextzxos\
+    zxspecemu-next-boot.img
 ```
 
 | File | Purpose |
@@ -27,14 +30,15 @@ redist\
 | `enNextZX.rom` | NextZXOS ROM |
 | `enNxtmmc.rom` | divMMC ROM |
 | `tbblue_loader.rom` | 8 KB FPGA boot loader (GPL-3.0, see `tbblue_loader-NOTICE.md`) |
-| `cspect-next-*.img` | SD card image; a `cspect-next-*-fixed.img` is used in preference when present |
+| `zxspecemu-next-boot.img` | SD boot image (the renamed `cspect-next-1gb-fixed.img` template); an official `cspect-next-*.img` dropped into `nextzxos` is also accepted |
 
 Release numbers are not built into the emulator, so a newer package can be
-dropped in without rebuilding. The SD image is opened read/write so NextZXOS
-can save files; if it cannot be opened for writing it is used read-only.
+dropped in without rebuilding. The boot image supplies the initial card; it
+is opened read/write so NextZXOS can save files, and if it cannot be opened
+for writing the card is used read-only.
 
-`src\build.bat` does not copy these files. They stay in `redist\nextzxos` between
-builds.
+Firmware in `nextzxos` or its `sn-emulator-*` subfolders takes precedence over
+the bundled files. Rebuilding leaves your SD image and overrides untouched.
 
 ## Using the Next
 
@@ -61,8 +65,89 @@ The keyboard is mapped as on the other models (`Shift` is CAPS SHIFT and
 `Ctrl` is SYMBOL SHIFT). Keyboard joystick presets and XInput controllers
 appear as a Kempston joystick on port `1F`. Pause, the 1x-8x speed settings,
 mute, fullscreen, integer scaling, and scanlines all work on the Next.
-Backspace retains its Spectrum DELETE mapping on this model because rewind is
-only available for the Sinclair machines.
+### Use the Windows SD card folder
+
+The `sdcard` folder beside the emulator is the SD card from Windows' point
+of view — there is no `sdcard.img` to manage. Copy files and folders in and
+out, keep the usual card structure, and restart the emulator afterwards:
+new files and files with newer timestamps are imported when the card mounts,
+and saves made by NextZXOS are exported back into the folder when the
+emulator closes. Files are never deleted by the sync in either direction.
+
+The guest itself runs on a working FAT image cached at
+`%APPDATA%\zxspecemu-next-sdcard.img`. Deleting it is safe: it is rebuilt
+from the boot image plus the folder, and a legacy `sdcard.img` beside the
+folder is migrated to the cache on first use.
+
+### Save states and rewind
+
+Use Ctrl+S to save a native `.nstate` file. Open it with Ctrl+O, drag it onto
+the emulator or pass its path at startup. Select one of ten slots under File.
+F7 overwrites the selected slot and F8 restores it. Slots are shared by all
+Next programs and stored beside the settings file. The slot menu shows each
+save's local date, time and preview image.
+
+Enable **File > Save Next State on Exit** to create a separate exit save when
+closing the emulator on the Next. This option defaults to off. Use **File >
+Restore Next Exit State** to resume. The next successful exit save replaces
+the previous one. The ten manual slots remain independent.
+
+Ctrl+Backspace rewinds up to two emulated seconds. Backspace sends DELETE.
+The emulator samples every 25 frames and clears history on SD writes or reset.
+Stop tape playback and recording and let any automatic loader finish before saving.
+
+States use Windows profile protection and require a compatible emulator build.
+Keep the original SD images mounted in the same slots. Restoring does not undo
+SD writes. A warning appears if the emulator detects changes to an image.
+Live connections and UART queues reset. Tape position and held keys are not saved.
+
+### Inspectors
+
+Open **Tools > Next Graphics Inspector** with Ctrl+Shift+G. Compare the live
+frame with isolated ULA/LoRes, Layer 2, tilemap and sprite renders. Isolated
+views use the current registers, so mid-frame Copper changes may only appear
+in the live frame. Select a sprite to see its attributes and apply its palette
+offset to the pattern sheets. The eight palette views show indices 0–255 in
+row order. Point at a pixel to read its coordinates and RGB value in the
+title bar. Click a pixel to pin its coordinates and click it again to release. Pattern views include the pattern number and palette index.
+Palette views include the RGB333 value and priority flag. Export BMP writes the selected view at its native resolution.
+
+Open **Tools > Next Hardware Inspector** with Ctrl+Shift+H. Check CPU and
+MMU state, SD writes, NextRegs, DMA and Copper instructions, audio, CTC and
+UART queues. An asterisk marks register values that changed between samples
+within the last second. Sampling runs every 200 ms and can miss shorter events.
+Freeze holds the inspector display while emulation continues.
+
+Choose **NextReg differences** to compare current values with the values
+when the hardware inspector opened. Use **Set register baseline** immediately
+before an operation to start a new comparison. Each row shows the register,
+its old and current values, and the bit mask of their differences. Registers
+disappear from the list when they return to their baseline values.
+
+### Pi accelerator and UARTs
+
+Choose `Machine -> Next Pi Accelerator UART` to accept one raw TCP serial
+connection on `127.0.0.1:8765`. Connect a local Pi service to that address.
+This listener is independent of ESP host networking. It carries serial bytes
+only. No Linux shell or NextPi applications run inside the emulator.
+
+To connect guest software to that service, write `$30` to NextReg `$A0` for
+Pi wiring or `$20` for HAT wiring. Select UART 1 with `$40` on port `$153B`.
+Write `$18` to `$163B` for 8N1. Write bytes to `$133B`, or read its bit 0
+before taking a byte from `$143B`. Select UART 0 with `$00` on `$153B` for
+the ESP. Each UART keeps its own frame format and divisor.
+
+The baud divisor is the system clock divided by the requested baud rate.
+At 28 MHz, write `$81` then `$73` to `$143B` for divisor 243 (about 115200
+baud). The default zero divisor selects 115200 baud automatically. Frame bit
+7 holds the UART in reset until cleared. Bit 6 asserts a transmit break.
+The Pi UART supports flow control on GPIO16/17. The ESP ignores flow control.
+
+NextRegs `$90-$93` control Pi pin direction and `$98-$9B` read or write the
+pins. GPIO0/1 are input-only. NextReg `$A0` can route the I2C bus to GPIO2/3
+and SPI to GPIO7-11. The emulator core exposes external levels through
+`next_machine_set_pi_inputs` and a byte callback for SPI devices on CE0/CE1.
+These pin interfaces are separate from the TCP connection.
 
 ### Host networking
 
@@ -74,6 +159,17 @@ The emulated Wi-Fi network is named `HOST NETWORK`; its credentials are not
 used because Windows already owns the physical Wi-Fi, Ethernet, or VPN
 connection. Next software communicates through the real UART ports `133B`,
 `143B`, `153B`, and `163B`.
+
+NextReg `$02` bit 7 holds the ESP in reset. Clear it with GPIO0 high for
+normal firmware. NextRegs `$A8` and `$A9` control GPIO0, while GPIO2 is
+read-only. Releasing reset with GPIO0 low enters the serial ROM monitor.
+It handles SLIP SYNC and the ESP8266 chip identification register only.
+Firmware upload, flash programming and execution are unsupported.
+
+The ESP starts at 115200 baud, 8N1. The clocked UART uses a 3% baud tolerance
+and checks the frame format. After an `AT+UART_CUR` or `AT+UART_DEF` change,
+adjust the Next UART to match. Saved defaults survive emulated resets in the
+current session. `AT+RESTORE` resets them to factory values.
 
 The station is associated with `HOST NETWORK` by default, so `AT+CIFSR` and
 connections work without an explicit `AT+CWJAP`. `AT+CWJAP` and `AT+CWQAP`
@@ -117,9 +213,9 @@ test forms (`=?`) are implemented for most supported commands.
 A Next program therefore gets the same outbound and local-network access as
 the emulator process, and can also accept inbound connections on the host.
 
-These commands are classic-only and are greyed out on the Next: Save Snapshot,
-Save Screen, Save Program/RAM To Tape, Play/Stop Tape, Save/Eject Disk,
-Rewind, the external Multiface menu entries, and Poke. The Next has its own
+These commands are classic-only and are greyed out on the Next: Save Screen,
+Save Program/RAM To Tape, Save/Eject Disk,
+the external Multiface menu entries, and Poke. The Next has its own
 Multiface, which NextZXOS uses itself.
 
 ## What is emulated
@@ -156,7 +252,7 @@ The built-in assembler accepts the Z80N instructions too; see
 
 - SNX snapshots only run when the matching file exists on the SD image (see
   above).
-- Next snapshots cannot be saved, and rewind is not available on the Next.
+- Native `.nstate` saves are separate from `.snx` files.
 - The FPGA bitstream itself is not emulated; the boot loader ROM stands in for
   it.
 - TLS/SSL ESP-AT connections are not implemented; use plain TCP or UDP.

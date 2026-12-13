@@ -199,19 +199,245 @@ static bool next_sd_sync_folder(const wchar_t *image, const wchar_t *folder, boo
     return result == FR_OK && closed == 0;
 }
 
-bool next_sd_prepare_folder(
-    const char *directory, const char *boot_image, char *out_image, size_t out_size,
+/* ----- Export: files the guest created/updated on the card go back to the
+   host folder, so the folder stays a faithful mirror of the card. A card
+   file is exported when it is newer than its folder counterpart, or when
+   the folder has no counterpart and the file's DOS timestamp is not older
+   than the card image itself (files that shipped in the boot template keep
+   their old timestamps and are not dumped into the folder). Folder files
+   are never deleted; the newer timestamp wins in either direction. ----- */
+
+static uint32_t next_sd_dos_stamp(WORD date, WORD time)
+{
+    return ((uint32_t)date << 16) | time;
+}
+
+static bool next_sd_filetime_to_dos_stamp(const FILETIME *file_time, uint32_t *stamp)
+{
+    FILETIME local;
+    FILINFO dos = {0};
+    if (!FileTimeToLocalFileTime(file_time, &local) ||
+        !FileTimeToDosDateTime(&local, &dos.fdate, &dos.ftime))
+        return false;
+    *stamp = next_sd_dos_stamp(dos.fdate, dos.ftime);
+    return true;
+}
+
+/* DOS stamp of the image file's creation time; files already on the boot
+   template predate it. Returns 0 when unavailable (export everything). */
+static uint32_t next_sd_image_birth_stamp(const wchar_t *image)
+{
+    WIN32_FILE_ATTRIBUTE_DATA attributes;
+    uint32_t stamp = 0;
+    if (GetFileAttributesExW(image, GetFileExInfoStandard, &attributes))
+        (void)next_sd_filetime_to_dos_stamp(&attributes.ftCreationTime, &stamp);
+    return stamp;
+}
+
+/* Host stamp for a path; *missing is set when there is no such host path. */
+static bool next_sd_host_stamp(const wchar_t *path, uint32_t *stamp, bool *missing, bool *is_dir)
+{
+    WIN32_FILE_ATTRIBUTE_DATA attributes;
+    *missing = false;
+    *is_dir = false;
+    if (!GetFileAttributesExW(path, GetFileExInfoStandard, &attributes))
+    {
+        *missing = GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND;
+        return *missing;
+    }
+    *is_dir = (attributes.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    return next_sd_filetime_to_dos_stamp(&attributes.ftLastWriteTime, stamp);
+}
+
+static FRESULT next_sd_export_file(const char *fat_path, const wchar_t *host_path,
+                                   WORD date, WORD time, char *error, size_t error_size)
+{
+    FIL input;
+    const FRESULT opened = f_open(&input, fat_path, FA_READ);
+    if (opened != FR_OK)
+        return opened;
+    wchar_t stage[MAX_PATH];
+    if (swprintf(stage, _countof(stage), L"%ls.next-tmp", host_path) < 0)
+    {
+        f_close(&input);
+        return FR_INVALID_NAME;
+    }
+    HANDLE output = CreateFileW(stage, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                                FILE_ATTRIBUTE_NORMAL, NULL);
+    if (output == INVALID_HANDLE_VALUE)
+    {
+        f_close(&input);
+        return FR_DISK_ERR;
+    }
+    FRESULT result = FR_OK;
+    uint8_t buffer[8192];
+    for (;;)
+    {
+        UINT read = 0;
+        result = f_read(&input, buffer, sizeof(buffer), &read);
+        if (result != FR_OK || read == 0)
+            break;
+        DWORD written = 0;
+        if (!WriteFile(output, buffer, read, &written, NULL) || written != read)
+        {
+            result = FR_DISK_ERR;
+            break;
+        }
+    }
+    if (f_close(&input) != FR_OK && result == FR_OK)
+        result = FR_DISK_ERR;
+    if (CloseHandle(output) == 0 && result == FR_OK)
+        result = FR_DISK_ERR;
+    if (result == FR_OK &&
+        !MoveFileExW(stage, host_path, MOVEFILE_WRITE_THROUGH | MOVEFILE_REPLACE_EXISTING))
+        result = FR_DISK_ERR;
+    if (result != FR_OK)
+    {
+        DeleteFileW(stage);
+        if (error[0] == '\0')
+            snprintf(error, error_size, "Could not export '%s' from the Next SD card to the folder (FAT error %d).",
+                     fat_path, (int)result);
+        return result;
+    }
+    /* Give the folder copy the card timestamp so the next sync sees the
+       two sides as equal instead of exporting/importing it again. */
+    FILETIME local;
+    if (DosDateTimeToFileTime(date, time, &local))
+    {
+        FILETIME system_time;
+        if (LocalFileTimeToFileTime(&local, &system_time))
+        {
+            HANDLE file = CreateFileW(host_path, GENERIC_WRITE, 0, NULL, OPEN_EXISTING,
+                                      FILE_ATTRIBUTE_NORMAL, NULL);
+            if (file != INVALID_HANDLE_VALUE)
+            {
+                SetFileTime(file, NULL, NULL, &system_time);
+                CloseHandle(file);
+            }
+        }
+    }
+    return FR_OK;
+}
+
+static FRESULT next_sd_export_tree(const char *fat_directory, const wchar_t *host_directory,
+                                   uint32_t birth_stamp, char *error, size_t error_size)
+{
+    DIR directory;
+    FILINFO entry;
+    FRESULT result = f_opendir(&directory, fat_directory);
+    if (result != FR_OK)
+        return result;
+    for (;;)
+    {
+        result = f_readdir(&directory, &entry);
+        if (result != FR_OK || entry.fname[0] == '\0')
+            break;
+        char fat_path[MAX_PATH * 4];
+        wchar_t host_path[MAX_PATH];
+        wchar_t host_name[MAX_PATH];
+        if (strcmp(entry.fname, ".") != 0 && strcmp(entry.fname, "..") != 0 &&
+            (entry.fattrib & 0x08) == 0) /* not a volume label */
+        {
+            const int fat_length = snprintf(fat_path, sizeof(fat_path), "%s/%s", fat_directory, entry.fname);
+            if (fat_length < 0 || (size_t)fat_length >= sizeof(fat_path) ||
+                !MultiByteToWideChar(CP_UTF8, 0, entry.fname, -1,
+                                     host_name, _countof(host_name)) ||
+                swprintf(host_path, _countof(host_path), L"%ls\\%ls", host_directory, host_name) < 0)
+            {
+                result = FR_INVALID_NAME;
+                break;
+            }
+            if ((entry.fattrib & AM_DIR) != 0)
+            {
+                uint32_t stamp = 0;
+                bool missing = false, is_dir = false;
+                if (next_sd_host_stamp(host_path, &stamp, &missing, &is_dir) && !is_dir)
+                    continue; /* Import reports the file/dir conflict. */
+                if (missing && !CreateDirectoryW(host_path, NULL) && GetLastError() != ERROR_ALREADY_EXISTS)
+                {
+                    result = FR_DISK_ERR;
+                    break;
+                }
+                result = next_sd_export_tree(fat_path, host_path, birth_stamp, error, error_size);
+            }
+            else
+            {
+                uint32_t host_stamp = 0;
+                bool missing = false, is_dir = false;
+                const uint32_t card_stamp = next_sd_dos_stamp(entry.fdate, entry.ftime);
+                const bool known = next_sd_host_stamp(host_path, &host_stamp, &missing, &is_dir);
+                if (is_dir)
+                    continue; /* Import reports the dir/file conflict. */
+                if (known && !missing && card_stamp <= host_stamp)
+                    continue;
+                if (missing && card_stamp < birth_stamp)
+                    continue; /* Shipped with the boot template, not guest-made. */
+                result = next_sd_export_file(fat_path, host_path, entry.fdate, entry.ftime,
+                                             error, error_size);
+            }
+            if (result != FR_OK)
+                break;
+        }
+    }
+    f_closedir(&directory);
+    return result;
+}
+
+static bool next_sd_export_image(const wchar_t *image, const wchar_t *folder,
+                                 uint32_t birth_override,
+                                 char *error, size_t error_size)
+{
+    FATFS filesystem;
+    next_sd_import_image = _wfsopen(image, L"rb", _SH_DENYWR);
+    if (next_sd_import_image == NULL)
+    {
+        snprintf(error, error_size, "Could not open the Next folder card to export files to the sdcard folder.");
+        return false;
+    }
+    next_sd_import_writable = false;
+    const int64_t size = _fseeki64(next_sd_import_image, 0, SEEK_END) == 0 ? _ftelli64(next_sd_import_image) : -1;
+    next_sd_import_sectors = size > 0 ? (uint64_t)size / NEXT_SD_BLOCK_SIZE : 0;
+    FRESULT result = size > 0 && size % NEXT_SD_BLOCK_SIZE == 0
+        ? f_mount(&filesystem, "0:", 1) : FR_DISK_ERR;
+    if (result == FR_OK)
+        result = next_sd_export_tree("0:", folder,
+            birth_override != 0 ? birth_override : next_sd_image_birth_stamp(image),
+            error, error_size);
+    f_mount(NULL, "0:", 0);
+    const int closed = fclose(next_sd_import_image);
+    next_sd_import_image = NULL;
+    if ((result != FR_OK || closed != 0) && error[0] == '\0')
+        snprintf(error, error_size, "Could not export the Next SD card to the sdcard folder (FAT error %d).", (int)result);
+    return result == FR_OK && closed == 0;
+}
+
+bool next_sd_export_folder(
+    const char *folder, const char *image,
     char *error, size_t error_size)
 {
-    wchar_t host[MAX_PATH], folder[MAX_PATH], image[MAX_PATH], boot[MAX_PATH], stage[MAX_PATH];
-    bool changed = false;
+    wchar_t folder_w[MAX_PATH], image_w[MAX_PATH];
     error[0] = '\0';
-    const int length = snprintf(out_image, out_size, "%s\\sdcard.img", directory);
-    if (length < 0 || (size_t)length >= out_size ||
-        !MultiByteToWideChar(CP_ACP, 0, directory, -1, host, _countof(host)) ||
-        !MultiByteToWideChar(CP_ACP, 0, out_image, -1, image, _countof(image)) ||
-        !MultiByteToWideChar(CP_ACP, 0, boot_image, -1, boot, _countof(boot)) ||
-        swprintf(folder, _countof(folder), L"%ls\\sdcard", host) < 0)
+    if (!MultiByteToWideChar(CP_ACP, 0, folder, -1, folder_w, _countof(folder_w)) ||
+        !MultiByteToWideChar(CP_ACP, 0, image, -1, image_w, _countof(image_w)))
+    {
+        snprintf(error, error_size, "The Next SD card path is invalid or too long.");
+        return false;
+    }
+    return next_sd_export_image(image_w, folder_w, 0, error, error_size);
+}
+
+bool next_sd_prepare_folder(
+    const char *folder_path, const char *image_path, const char *boot_image,
+    char *error, size_t error_size)
+{
+    wchar_t folder[MAX_PATH], image[MAX_PATH], boot[MAX_PATH], stage[MAX_PATH];
+    wchar_t legacy[MAX_PATH], image_dir[MAX_PATH];
+    bool changed = false;
+    uint32_t birth_override = 0;
+    error[0] = '\0';
+    if (!MultiByteToWideChar(CP_ACP, 0, folder_path, -1, folder, _countof(folder)) ||
+        !MultiByteToWideChar(CP_ACP, 0, image_path, -1, image, _countof(image)) ||
+        !MultiByteToWideChar(CP_ACP, 0, boot_image, -1, boot, _countof(boot)))
     {
         snprintf(error, error_size, "The Next SD card folder path is invalid or too long.");
         return false;
@@ -229,14 +455,49 @@ bool next_sd_prepare_folder(
         return false;
     }
 
-    const DWORD image_attributes = GetFileAttributesW(image);
-    const bool exists = image_attributes != INVALID_FILE_ATTRIBUTES;
+    /* Migrate a legacy <folder-parent>\sdcard.img working image. A rename
+       keeps the file identity that saved states refer to; a copy (other
+       volume) loses it, and the legacy creation stamp is kept so the
+       first export still recognises template files. */
+    bool exists = GetFileAttributesW(image) != INVALID_FILE_ATTRIBUTES;
+    if (!exists)
+    {
+        wchar_t *slash = wcsrchr(folder, L'\\');
+        if (slash != NULL && slash != folder)
+        {
+            *slash = L'\0';
+            if (swprintf(legacy, _countof(legacy), L"%ls\\sdcard.img", folder) >= 0 &&
+                wcscmp(legacy, image) != 0 &&
+                GetFileAttributesW(legacy) != INVALID_FILE_ATTRIBUTES)
+            {
+                const uint32_t legacy_birth = next_sd_image_birth_stamp(legacy);
+                if (MoveFileExW(legacy, image, 0))
+                {
+                    exists = true;
+                }
+                else if (CopyFileW(legacy, image, TRUE))
+                {
+                    DeleteFileW(legacy);
+                    birth_override = legacy_birth;
+                    exists = true;
+                }
+            }
+            *slash = L'\\';
+        }
+    }
+    if (exists && !next_sd_export_image(image, folder, birth_override, error, error_size))
+        return false;
     if (exists && !next_sd_sync_folder(image, folder, false, &changed, error, error_size))
         return false;
     if (exists && !changed)
         return true;
 
-    if (!GetTempFileNameW(host, L"zsd", 0, stage))
+    wcsncpy(image_dir, image, _countof(image_dir) - 1);
+    image_dir[_countof(image_dir) - 1] = L'\0';
+    wchar_t *image_slash = wcsrchr(image_dir, L'\\');
+    if (image_slash != NULL)
+        *image_slash = L'\0';
+    if (!GetTempFileNameW(image_slash != NULL ? image_dir : L".", L"zsd", 0, stage))
     {
         snprintf(error, error_size, "Could not create a temporary Next SD card image.");
         return false;
@@ -254,7 +515,7 @@ bool next_sd_prepare_folder(
     {
         DeleteFileW(stage);
         if (error[0] == '\0')
-            snprintf(error, error_size, "Could not create or update sdcard.img. Check permissions and free disk space.");
+            snprintf(error, error_size, "Could not create or update the Next SD card image. Check permissions and free disk space.");
     }
     return ok;
 }

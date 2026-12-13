@@ -9,6 +9,7 @@
 #include "chips/z80.h"
 #include "chips/beeper.h"
 #include "chips/ay38910.h"
+#include "chips/sp0256.h"
 #include "chips/mem.h"
 #include "chips/kbd.h"
 #include "chips/clk.h"
@@ -26,7 +27,8 @@ typedef enum SpectrumModel {
     SPECTRUM_MODEL_128K = 1,
     SPECTRUM_MODEL_PLUS2 = 2,
     SPECTRUM_MODEL_PLUS2A = 3,
-    SPECTRUM_MODEL_PLUS3 = 4
+    SPECTRUM_MODEL_PLUS3 = 4,
+    SPECTRUM_MODEL_PENTAGON = 5
 } SpectrumModel;
 
 /* Holds the selected machine model, loaded ROM images, the embedded chips
@@ -64,6 +66,9 @@ typedef struct Spectrum {
     bool fuller_audio_enabled;
     bool specdrum_enabled;
     bool covox_enabled;
+    bool uspeech_enabled;
+    uint8_t uspeech_rom[0x800];
+    bool uspeech_rom_loaded;
     bool multiface_enabled;
     uint8_t mouse_x;
     uint8_t mouse_y;
@@ -127,6 +132,15 @@ bool spectrum_load_interface1_rom(
 );
 
 bool spectrum_load_multiface_rom(
+    Spectrum *spec,
+    const char *rom_path,
+    char *error_buffer,
+    size_t error_buffer_size
+);
+
+/* Loads the optional 2 KB Currah uSpeech BIOS ROM. Files larger than
+   2 KB are accepted and truncated to their first 2 KB. */
+bool spectrum_load_uspeech_rom(
     Spectrum *spec,
     const char *rom_path,
     char *error_buffer,
@@ -255,6 +269,7 @@ void spectrum_set_expansion_audio(
 );
 void spectrum_set_multiface_enabled(Spectrum *spec, bool enabled);
 void spectrum_multiface_nmi(Spectrum *spec);
+void spectrum_set_uspeech_enabled(Spectrum *spec, bool enabled);
 
 /* Loads or saves standard, ULAplus, Timex hi-colour, and Timex hi-res screens. */
 bool spectrum_load_screen_scr_data(

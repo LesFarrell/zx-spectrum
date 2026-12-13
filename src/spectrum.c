@@ -106,14 +106,35 @@ static bool spectrum_disk_sector_position(
     return found;
 }
 
+/* Shared WD1772 read shim: surfaces the image sector's deleted-mark
+   (ST2 bit 6) and CRC-error (ST1 bit 5) flags to the FDC core. */
+static bool spectrum_disk_read_sector_status(
+    Spectrum *spec, uint8_t drive, uint8_t track, uint8_t side,
+    uint8_t sector, uint8_t *buffer, uint32_t buffer_size, uint32_t *data_size,
+    uint8_t *sector_status)
+{
+    uint8_t st1 = 0;
+    uint8_t st2 = 0;
+    const bool ok = spec->disk_read_sector != NULL && spec->disk_read_sector(
+        spec->disk_user_data, drive, track, side, sector, 0xFF,
+        buffer, buffer_size, data_size, &st1, &st2);
+    if (sector_status != NULL)
+    {
+        *sector_status = (uint8_t)(
+            ((st2 & 0x40) != 0 ? WD1772_SECTOR_DELETED : 0) |
+            ((st1 & 0x20) != 0 ? WD1772_SECTOR_CRC_ERROR : 0));
+    }
+    return ok;
+}
+
 static bool spectrum_plusd_read_sector(
     void *user_data, uint8_t drive, uint8_t track, uint8_t side,
-    uint8_t sector, uint8_t *buffer, uint32_t buffer_size, uint32_t *data_size)
+    uint8_t sector, uint8_t *buffer, uint32_t buffer_size, uint32_t *data_size,
+    uint8_t *sector_status)
 {
-    Spectrum *spec = (Spectrum *)user_data;
-    return spec->disk_read_sector != NULL && spec->disk_read_sector(
-        spec->disk_user_data, drive, track, side, sector, 0xFF,
-        buffer, buffer_size, data_size, NULL, NULL);
+    return spectrum_disk_read_sector_status(
+        (Spectrum *)user_data, drive, track, side, sector,
+        buffer, buffer_size, data_size, sector_status);
 }
 
 static bool spectrum_plusd_write_sector(
@@ -166,12 +187,12 @@ static void spectrum_printer_write(void *user_data, uint8_t value)
 
 static bool spectrum_disciple_read_sector(
     void *user_data, uint8_t drive, uint8_t track, uint8_t side,
-    uint8_t sector, uint8_t *buffer, uint32_t buffer_size, uint32_t *data_size)
+    uint8_t sector, uint8_t *buffer, uint32_t buffer_size, uint32_t *data_size,
+    uint8_t *sector_status)
 {
-    Spectrum *spec = (Spectrum *)user_data;
-    return spec->disk_read_sector != NULL && spec->disk_read_sector(
-        spec->disk_user_data, drive, track, side, sector, 0xFF,
-        buffer, buffer_size, data_size, NULL, NULL);
+    return spectrum_disk_read_sector_status(
+        (Spectrum *)user_data, drive, track, side, sector,
+        buffer, buffer_size, data_size, sector_status);
 }
 
 static bool spectrum_disciple_write_sector(
@@ -215,12 +236,12 @@ static void spectrum_disciple_port_out(void *user_data, uint16_t port, uint8_t v
 
 static bool spectrum_beta_read_sector(
     void *user_data, uint8_t drive, uint8_t track, uint8_t side,
-    uint8_t sector, uint8_t *buffer, uint32_t buffer_size, uint32_t *data_size)
+    uint8_t sector, uint8_t *buffer, uint32_t buffer_size, uint32_t *data_size,
+    uint8_t *sector_status)
 {
-    Spectrum *spec = (Spectrum *)user_data;
-    return spec->disk_read_sector != NULL && spec->disk_read_sector(
-        spec->disk_user_data, drive, track, side, sector, 0xFF,
-        buffer, buffer_size, data_size, NULL, NULL);
+    return spectrum_disk_read_sector_status(
+        (Spectrum *)user_data, drive, track, side, sector,
+        buffer, buffer_size, data_size, sector_status);
 }
 
 static bool spectrum_beta_write_sector(
@@ -267,10 +288,9 @@ static void spectrum_beta_port_out(void *user_data, uint16_t port, uint8_t value
     }
 }
 
-static bool spectrum_didaktik_read_sector(void *user_data, uint8_t drive, uint8_t c, uint8_t h, uint8_t r, uint8_t *buffer, uint32_t size, uint32_t *actual) {
-    Spectrum *spec = (Spectrum *)user_data;
-    return spec->disk_read_sector != NULL && spec->disk_read_sector(
-        spec->disk_user_data, drive, c, h, r, 0xFF, buffer, size, actual, NULL, NULL);
+static bool spectrum_didaktik_read_sector(void *user_data, uint8_t drive, uint8_t c, uint8_t h, uint8_t r, uint8_t *buffer, uint32_t size, uint32_t *actual, uint8_t *sector_status) {
+    return spectrum_disk_read_sector_status(
+        (Spectrum *)user_data, drive, c, h, r, buffer, size, actual, sector_status);
 }
 static bool spectrum_didaktik_write_sector(void *user_data, uint8_t drive, uint8_t c, uint8_t h, uint8_t r, const uint8_t *buffer, uint32_t size) {
     Spectrum *spec = (Spectrum *)user_data;
@@ -303,9 +323,9 @@ static void spectrum_didaktik_port_out(void *user_data, uint16_t port, uint8_t v
     }
 }
 
-static bool spectrum_opus_read_sector(void *user_data, uint8_t drive, uint8_t track, uint8_t side, uint8_t sector, uint8_t *buffer, uint32_t buffer_size, uint32_t *data_size) {
-    Spectrum *spec = (Spectrum *)user_data;
-    return spec->disk_read_sector != NULL && spec->disk_read_sector(spec->disk_user_data, drive, track, side, sector, 0xFF, buffer, buffer_size, data_size, NULL, NULL);
+static bool spectrum_opus_read_sector(void *user_data, uint8_t drive, uint8_t track, uint8_t side, uint8_t sector, uint8_t *buffer, uint32_t buffer_size, uint32_t *data_size, uint8_t *sector_status) {
+    return spectrum_disk_read_sector_status(
+        (Spectrum *)user_data, drive, track, side, sector, buffer, buffer_size, data_size, sector_status);
 }
 static bool spectrum_opus_write_sector(void *user_data, uint8_t drive, uint8_t track, uint8_t side, uint8_t sector, const uint8_t *buffer, uint32_t data_size) {
     Spectrum *spec = (Spectrum *)user_data;
@@ -342,7 +362,7 @@ static bool spectrum_snapshot_model_compatible(
 {
     return snapshot_model == current_model ||
            (snapshot_model == SPECTRUM_MODEL_128K &&
-            current_model == SPECTRUM_MODEL_PLUS2);
+            (current_model == SPECTRUM_MODEL_PLUS2 || current_model == SPECTRUM_MODEL_PENTAGON));
 }
 
 /* Reads a ROM file into the provided buffer, rejects files larger than the
@@ -428,6 +448,8 @@ bool spectrum_detect_snapshot_model_data(
 
     if (hardware_mode == 7 || hardware_mode == 8)
         *model = SPECTRUM_MODEL_PLUS3;
+    else if (hardware_mode == 9 && additional_length >= 54)
+        *model = SPECTRUM_MODEL_PENTAGON;
     else if (hardware_mode == 12)
         *model = SPECTRUM_MODEL_PLUS2;
     else if (hardware_mode == 13)
@@ -500,9 +522,11 @@ static void spectrum_init_machine(Spectrum *spec)
         desc.type = ZX_TYPE_PLUS2A;
     }
     else if (spec->model == SPECTRUM_MODEL_128K ||
+             spec->model == SPECTRUM_MODEL_PENTAGON ||
              spec->model == SPECTRUM_MODEL_PLUS2)
     {
         desc.type = ZX_TYPE_128;
+        desc.pentagon = spec->model == SPECTRUM_MODEL_PENTAGON;
     }
     else
     {
@@ -584,6 +608,11 @@ static void spectrum_init_machine(Spectrum *spec)
     desc.expansion.opus_memory_write = spectrum_opus_memory_write;
     desc.expansion.opus_user_data = spec;
     desc.expansion.disciple_printer_write = spectrum_printer_write;
+    desc.expansion.printer_write = spectrum_printer_write;
+    desc.expansion.printer_user_data = spec;
+    desc.expansion.uspeech_enabled = spec->uspeech_enabled;
+    desc.expansion.uspeech_rom.ptr = spec->uspeech_rom;
+    desc.expansion.uspeech_rom.size = spec->uspeech_rom_loaded ? sizeof(spec->uspeech_rom) : 0;
     if (spec->model == SPECTRUM_MODEL_PLUS2A ||
         spec->model == SPECTRUM_MODEL_PLUS3)
     {
@@ -597,6 +626,7 @@ static void spectrum_init_machine(Spectrum *spec)
         desc.roms.zxplus3_3.size = sizeof(spec->rom[3]);
     }
     else if (spec->model == SPECTRUM_MODEL_128K ||
+             spec->model == SPECTRUM_MODEL_PENTAGON ||
              spec->model == SPECTRUM_MODEL_PLUS2)
     {
         desc.roms.zx128_0.ptr = spec->rom[0];
@@ -665,7 +695,7 @@ static bool spectrum_rebuild_for_model(
         snprintf(error_buffer, error_buffer_size, "No base ROM is loaded.");
         return false;
     }
-    if ((model == SPECTRUM_MODEL_128K || model == SPECTRUM_MODEL_PLUS2) &&
+    if ((model == SPECTRUM_MODEL_128K || model == SPECTRUM_MODEL_PENTAGON || model == SPECTRUM_MODEL_PLUS2) &&
         !spec->rom_loaded[1])
     {
         snprintf(
@@ -715,11 +745,34 @@ void spectrum_configure_audio(
     float beeper_volume,
     float ay_volume)
 {
+    if (sample_rate <= 0)
+    {
+        sample_rate = 44100;
+    }
+    if (num_samples < 1 || num_samples > ZX_MAX_AUDIO_SAMPLES)
+    {
+        num_samples = ZX_DEFAULT_AUDIO_SAMPLES;
+    }
     spec->audio_callback = callback;
     spec->audio_sample_rate = sample_rate;
     spec->audio_num_samples = num_samples;
     spec->beeper_volume = beeper_volume;
     spec->ay_volume = ay_volume;
+    /* Apply to a live machine instead of waiting for the next rebuild:
+       the mix parameters all live in the chips state. */
+    if (spec->machine_ready)
+    {
+        spec->machine.audio.callback = callback;
+        spec->machine.audio.num_samples = num_samples;
+        if (spec->machine.audio.sample_pos >= num_samples)
+        {
+            spec->machine.audio.sample_pos = 0;
+        }
+        spec->machine.beeper.base_volume = beeper_volume;
+        spec->machine.beeper.sample_step = sample_rate;
+        spec->machine.ay.mag = ay_volume;
+        spec->machine.ay.sample_step = sample_rate;
+    }
 }
 
 /* Records the tape input source so machine rebuilds preserve the callback. */
@@ -883,6 +936,34 @@ bool spectrum_load_multiface_rom(
         return false;
     }
     spec->multiface_rom_loaded = true;
+    return true;
+}
+
+bool spectrum_load_uspeech_rom(
+    Spectrum *spec,
+    const char *rom_path,
+    char *error_buffer,
+    size_t error_buffer_size)
+{
+    spec->uspeech_rom_loaded = false;
+    if (rom_path == NULL || rom_path[0] == '\0')
+    {
+        return true;
+    }
+    FILE *file = fopen(rom_path, "rb");
+    if (file == NULL ||
+        fread(spec->uspeech_rom, 1, sizeof(spec->uspeech_rom), file) != sizeof(spec->uspeech_rom))
+    {
+        if (file != NULL)
+        {
+            fclose(file);
+        }
+        snprintf(error_buffer, error_buffer_size,
+                 "Currah uSpeech ROM must be at least 2 KB: %s", rom_path);
+        return false;
+    }
+    fclose(file);
+    spec->uspeech_rom_loaded = true;
     return true;
 }
 
@@ -1064,6 +1145,7 @@ bool spectrum_load_roms(
     }
 
     if ((spec->model == SPECTRUM_MODEL_128K ||
+         spec->model == SPECTRUM_MODEL_PENTAGON ||
          spec->model == SPECTRUM_MODEL_PLUS2) &&
         !spec->rom_loaded[1])
     {
@@ -1250,6 +1332,15 @@ void spectrum_set_multiface_enabled(Spectrum *spec, bool enabled)
     }
 }
 
+void spectrum_set_uspeech_enabled(Spectrum *spec, bool enabled)
+{
+    spec->uspeech_enabled = enabled;
+    if (spec->machine_ready)
+    {
+        zx_set_uspeech_enabled(&spec->machine, enabled);
+    }
+}
+
 void spectrum_multiface_nmi(Spectrum *spec)
 {
     if (spec != NULL && spec->machine_ready && spec->multiface_enabled)
@@ -1399,6 +1490,8 @@ static uint8_t spectrum_z80_hardware_mode(SpectrumModel model)
 {
     switch (model)
     {
+    case SPECTRUM_MODEL_PENTAGON:
+        return 9;
     case SPECTRUM_MODEL_128K:
         return 4;
     case SPECTRUM_MODEL_PLUS2:
@@ -1452,15 +1545,88 @@ static void spectrum_store_z80_registers(
     spectrum_write_u16(header + 32, program_counter);
 }
 
+/* Builds a side-effect-free copy of the live machine for snapshot
+   export: zx_save_snapshot clears the host callbacks in the saved
+   state, and loading it into a scratch view rebinds its memory pages
+   to the copy. Ticking the view to an instruction boundary can never
+   emit a tape edge, audio/printer output or a disk write on the live
+   machine. Caller frees both allocations with
+   spectrum_snapshot_view_free. */
+static zx_t *spectrum_snapshot_view(
+    Spectrum *spec, zx_t **saved_out, Spectrum **copy_out, uint32_t *version_out)
+{
+    zx_t *saved = (zx_t *)_aligned_malloc(sizeof(*saved), _Alignof(zx_t));
+    Spectrum *copy = (Spectrum *)_aligned_malloc(sizeof(*copy), _Alignof(Spectrum));
+    zx_t *view;
+    uint32_t version;
+
+    *saved_out = NULL;
+    *copy_out = NULL;
+    if (saved == NULL || copy == NULL)
+    {
+        _aligned_free(saved);
+        _aligned_free(copy);
+        return NULL;
+    }
+    version = zx_save_snapshot(&spec->machine, saved);
+    *copy = *spec;
+    view = &copy->machine;
+    memset(view, 0, sizeof(*view));
+    if (!zx_load_snapshot(view, version, saved))
+    {
+        _aligned_free(saved);
+        _aligned_free(copy);
+        return NULL;
+    }
+    view->plusd_rom = copy->plusd_rom;
+    view->disciple_rom = copy->disciple_rom;
+    view->beta_rom = copy->beta_rom;
+    view->didaktik_rom = copy->didaktik_rom;
+    view->opus_rom = copy->opus_rom;
+    view->plusd_ram = copy->plusd_ram;
+    view->disciple_ram = copy->disciple_ram;
+    view->didaktik_ram = copy->didaktik_ram;
+    view->opus_ram = copy->opus_ram;
+    view->microdrive_ready = NULL;
+    view->microdrive_write_protected = NULL;
+    view->microdrive_length = NULL;
+    view->microdrive_read = NULL;
+    view->microdrive_write = NULL;
+    view->microdrive_user_data = NULL;
+    view->plusd_port_in = NULL;
+    view->plusd_port_out = NULL;
+    view->plusd_printer_write = NULL;
+    view->disciple_port_in = NULL;
+    view->disciple_port_out = NULL;
+    view->disciple_printer_write = NULL;
+    view->beta_port_in = NULL;
+    view->beta_port_out = NULL;
+    view->didaktik_port_in = NULL;
+    view->didaktik_port_out = NULL;
+    view->opus_memory_read = NULL;
+    view->opus_memory_write = NULL;
+    *saved_out = saved;
+    *copy_out = copy;
+    *version_out = version;
+    return view;
+}
+
+static void spectrum_snapshot_view_free(zx_t *saved, Spectrum *copy)
+{
+    _aligned_free(saved);
+    _aligned_free(copy);
+}
+
 bool spectrum_save_snapshot_z80_file(
     Spectrum *spec,
     const char *path,
     char *error_buffer,
     size_t error_buffer_size)
 {
-    zx_t *restore_state;
+    zx_t *restore_state = NULL;
+    Spectrum *copy = NULL;
     zx_t *machine;
-    uint32_t restore_version;
+    uint32_t restore_version = 0;
     uint16_t program_counter;
     const unsigned page_count = spec != NULL && spec->model == SPECTRUM_MODEL_48K ? 3u : 8u;
     const size_t data_size = Z80_V3_HEADER_SIZE +
@@ -1475,21 +1641,22 @@ bool spectrum_save_snapshot_z80_file(
         snprintf(error_buffer, error_buffer_size, "No running machine or snapshot path is available.");
         return false;
     }
-    restore_state = (zx_t *)_aligned_malloc(sizeof(*restore_state), _Alignof(zx_t));
     data = (uint8_t *)calloc(1, data_size);
-    if (restore_state == NULL || data == NULL)
+    if (data == NULL)
     {
-        _aligned_free(restore_state);
+        snprintf(error_buffer, error_buffer_size, "Out of memory while creating the Z80 snapshot.");
+        return false;
+    }
+    /* Snapshot only at an instruction boundary, ticking a side-effect-free
+       copy so the live machine (tape edges, audio, disk writes) is never
+       disturbed by the export. */
+    machine = spectrum_snapshot_view(spec, &restore_state, &copy, &restore_version);
+    if (machine == NULL)
+    {
         free(data);
         snprintf(error_buffer, error_buffer_size, "Out of memory while creating the Z80 snapshot.");
         return false;
     }
-
-    restore_version = zx_save_snapshot(&spec->machine, restore_state);
-    machine = &spec->machine;
-    /* Snapshot only at an instruction boundary. A partially executed opcode
-       cannot be represented by .z80, and the private chips snapshot lets us
-       put the live emulator back exactly where it was after serialising. */
     for (unsigned ticks = 0; ticks < 128 && !z80_opdone(&machine->cpu); ++ticks)
     {
         machine->pins = _zx_tick(machine, machine->pins);
@@ -1506,6 +1673,11 @@ bool spectrum_save_snapshot_z80_file(
                 spec->model == SPECTRUM_MODEL_PLUS3)
                    ? machine->last_plus3_mem_config
                    : 0;
+    /* Extended-header T-state counter (offsets 55-57) so external
+       loaders resume the frame at the right phase. */
+    data[55] = (uint8_t)(machine->frame_tstate & 0xFFu);
+    data[56] = (uint8_t)((machine->frame_tstate >> 8) & 0xFFu);
+    data[57] = (uint8_t)((machine->frame_tstate >> 16) & 0xFFu);
 
     if (spec->model == SPECTRUM_MODEL_48K)
     {
@@ -1534,8 +1706,7 @@ bool spectrum_save_snapshot_z80_file(
             offset += Z80_PAGE_HEADER_SIZE + SNA_RAM_BANK_SIZE;
         }
     }
-    (void)zx_load_snapshot(&spec->machine, restore_version, restore_state);
-    _aligned_free(restore_state);
+    spectrum_snapshot_view_free(restore_state, copy);
 
     chunk.data = data;
     chunk.size = data_size;
@@ -1667,8 +1838,9 @@ bool spectrum_save_snapshot_sna_file(
     size_t error_buffer_size)
 {
     zx_t *machine;
-    zx_t *restore_state;
-    uint32_t restore_version;
+    zx_t *restore_state = NULL;
+    Spectrum *copy = NULL;
+    uint32_t restore_version = 0;
     uint16_t program_counter;
     uint8_t *data;
     size_t data_size;
@@ -1697,14 +1869,14 @@ bool spectrum_save_snapshot_sna_file(
         return false;
     }
 
-    restore_state = (zx_t *)_aligned_malloc(sizeof(*restore_state), _Alignof(zx_t));
-    if (restore_state == NULL)
+    /* Export from a side-effect-free copy ticked to an instruction
+       boundary; the live machine is never advanced by saving. */
+    machine = spectrum_snapshot_view(spec, &restore_state, &copy, &restore_version);
+    if (machine == NULL)
     {
         snprintf(error_buffer, error_buffer_size, "Out of memory while preparing the snapshot.");
         return false;
     }
-    restore_version = zx_save_snapshot(&spec->machine, restore_state);
-    machine = &spec->machine;
     for (unsigned ticks = 0; ticks < 128 && !z80_opdone(&machine->cpu); ++ticks)
     {
         machine->pins = _zx_tick(machine, machine->pins);
@@ -1721,8 +1893,7 @@ bool spectrum_save_snapshot_sna_file(
     data = (uint8_t *)calloc(1, data_size);
     if (data == NULL)
     {
-        (void)zx_load_snapshot(&spec->machine, restore_version, restore_state);
-        _aligned_free(restore_state);
+        spectrum_snapshot_view_free(restore_state, copy);
         snprintf(error_buffer, error_buffer_size, "Out of memory while creating the snapshot.");
         return false;
     }
@@ -1737,8 +1908,7 @@ bool spectrum_save_snapshot_sna_file(
         if (machine->cpu.sp != 0 && machine->cpu.sp < 0x4002u)
         {
             free(data);
-            (void)zx_load_snapshot(&spec->machine, restore_version, restore_state);
-            _aligned_free(restore_state);
+            spectrum_snapshot_view_free(restore_state, copy);
             snprintf(
                 error_buffer,
                 error_buffer_size,
@@ -1773,8 +1943,7 @@ bool spectrum_save_snapshot_sna_file(
             offset += SNA_RAM_BANK_SIZE;
         }
     }
-    (void)zx_load_snapshot(&spec->machine, restore_version, restore_state);
-    _aligned_free(restore_state);
+    spectrum_snapshot_view_free(restore_state, copy);
 
     chunk.data = data;
     chunk.size = data_size;
@@ -2068,6 +2237,7 @@ bool spectrum_save_snapshot_szx_file(
     case SPECTRUM_MODEL_PLUS2: data[6] = 3; break;
     case SPECTRUM_MODEL_PLUS2A: data[6] = 4; break;
     case SPECTRUM_MODEL_PLUS3: data[6] = 5; break;
+    case SPECTRUM_MODEL_PENTAGON: data[6] = 7; break;
     }
     data[7] = machine->ula_timing == ZX_ULA_TIMING_EARLY ? 1 : 0;
     uint8_t *next = data + SZX_HEADER_SIZE;
@@ -2194,7 +2364,7 @@ bool spectrum_detect_snapshot_szx_model_data(
     {
         return false;
     }
-    /* ZX-State machine IDs 1-5 match the five machines implemented here. */
+    /* ZX-State ID 6 is +3e, ID 7 is Pentagon 128. */
     switch (data[6])
     {
     case 1:
@@ -2208,6 +2378,9 @@ bool spectrum_detect_snapshot_szx_model_data(
         return true;
     case 4:
         *model = SPECTRUM_MODEL_PLUS2A;
+        return true;
+    case 7:
+        *model = SPECTRUM_MODEL_PENTAGON;
         return true;
     case 5:
         *model = SPECTRUM_MODEL_PLUS3;
@@ -2489,7 +2662,7 @@ static bool spectrum_parse_szx(
     {
         const uint32_t frame_tstates = state->model == SPECTRUM_MODEL_48K
                                            ? 312u * 224u
-                                           : 311u * 228u;
+                                           : state->model == SPECTRUM_MODEL_PENTAGON ? 320u * 224u : 311u * 228u;
         if (spectrum_read_u32(state->z80 + 29) >= frame_tstates)
         {
             snprintf(error_buffer, error_buffer_size, "Invalid frame timing in SZX Z80R block.");
@@ -2541,8 +2714,12 @@ static void spectrum_restore_szx_timing(zx_t *machine, const uint8_t *state)
     const uint8_t interrupt_cycles = state[33];
     const uint32_t line_position = frame_tstate % (uint32_t)machine->scanline_period;
 
-    machine->tick_count = frame_tstate;
+    /* tick_count is the monotonic clock the tape player, WD1772 sync
+       and +3 FDC readiness all key off; rewinding it to a frame-relative
+       value would wedge them against deadlines from the old timeline.
+       Only the frame phase is restored. */
     machine->frame_tstate = frame_tstate;
+    memset(&machine->plus3_fdc, 0, sizeof(machine->plus3_fdc));
     machine->scanline_y = (int)(frame_tstate / (uint32_t)machine->scanline_period);
     machine->scanline_counter = machine->scanline_period - (int)line_position;
     machine->int_counter = interrupt_cycles != 0 ? (int)interrupt_cycles - 1 : 0;

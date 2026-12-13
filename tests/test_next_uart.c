@@ -1,6 +1,7 @@
 #include <winsock2.h>
 #include <windows.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "next_wifi.h"
 
@@ -11,6 +12,28 @@
         goto cleanup; \
     } \
 } while (0)
+
+static void send_timed(NextWifi *wifi, uint64_t *ticks, const char *text)
+{
+    while (*text) next_wifi_write_tx(wifi, (uint8_t)*text++);
+    next_wifi_advance(wifi, *ticks += 50000, 28000000);
+}
+
+static bool receive_timed(NextWifi *wifi, uint64_t *ticks, const char *needle)
+{
+    char text[128] = {0};
+    size_t used = 0;
+    for (unsigned wait = 0; wait < 500; ++wait) {
+        Sleep(1);
+        next_wifi_advance(wifi, *ticks += 50000, 28000000);
+        while (next_wifi_read_status(wifi) & 1) {
+            if (used == sizeof(text) - 1) return false;
+            text[used++] = (char)next_wifi_read_rx(wifi);
+        }
+        if (strstr(text, needle)) return true;
+    }
+    return false;
+}
 
 int main(void)
 {
@@ -46,7 +69,9 @@ int main(void)
     next_wifi_write_prescaler(wifi, 17);
     next_wifi_write_frame(wifi, 0x83);
     next_wifi_write_control(wifi, 0);
-    CHECK(next_wifi_read_frame(wifi) == 0x18);
+    CHECK(next_wifi_read_frame(wifi) == 0x98);
+    next_wifi_write_tx(wifi, 'X');
+    CHECK(next_wifi_read_status(wifi) == 0x10);
 
     next_wifi_write_frame(wifi, 0x1D); /* 8E2: 12 bits */
     next_wifi_write_tx(wifi, 'T');
@@ -55,6 +80,11 @@ int main(void)
     next_wifi_advance(wifi, ++ticks, system_clock);
     CHECK((next_wifi_read_status(wifi) & 0x10) == 0x10);
 
+    /* Restart the ESP after the deliberately mismatched 8E2 frame. */
+    next_wifi_reset(wifi);
+    next_wifi_write_frame(wifi, 0x38); /* ESP ignores hardware flow control */
+    next_wifi_write_tx(wifi, 'A');
+    next_wifi_advance(wifi, ticks += 400, system_clock);
     /* The worker echoes these bytes into the timed receive path. */
     CHECK((next_wifi_read_status(wifi) & 0x01) == 0);
     for (unsigned i = 0; i < 200 && (next_wifi_read_status(wifi) & 0x01) == 0; ++i) {
@@ -78,6 +108,36 @@ int main(void)
         (void)next_wifi_read_rx(wifi);
     }
     CHECK((next_wifi_read_status(wifi) & 0x01) == 0);
+
+    /* Check the clocked AT path, not just the worker's direct command API. */
+    next_wifi_esp_reset(wifi, true, false);
+    send_timed(wifi, &ticks, "AT\r\n");
+    CHECK(next_wifi_read_status(wifi) == 0x10);
+    next_wifi_esp_reset(wifi, false, false);
+    CHECK(receive_timed(wifi, &ticks, "ready\r\n"));
+    send_timed(wifi, &ticks, "ATE0\r\n");
+    CHECK(receive_timed(wifi, &ticks, "OK\r\n"));
+    send_timed(wifi, &ticks, "AT+UART_CUR=57600,8,1,0,0\r\n");
+    bool error_seen = false;
+    for (unsigned wait = 0; wait < 500 && !error_seen; ++wait) {
+        Sleep(1);
+        next_wifi_advance(wifi, ticks += 50000, system_clock);
+        error_seen = (next_wifi_read_status(wifi) & 0x40) != 0;
+    }
+    CHECK(error_seen);
+    CHECK(next_wifi_read_status(wifi) == 0x10);
+    send_timed(wifi, &ticks, "AT\r\n");
+    next_wifi_write_prescaler(wifi, 0x83);
+    next_wifi_write_prescaler(wifi, 102); /* 486 clocks per bit */
+    send_timed(wifi, &ticks, "AT+UART_CUR?\r\n");
+    CHECK(receive_timed(wifi, &ticks, "+UART_CUR:57600,8,1,0,0"));
+    next_wifi_esp_reset(wifi, true, false);
+    next_wifi_write_prescaler(wifi, 0x80);
+    next_wifi_write_prescaler(wifi, 0);
+    next_wifi_esp_reset(wifi, false, false);
+    CHECK(receive_timed(wifi, &ticks, "ready\r\n"));
+    send_timed(wifi, &ticks, "AT+UART_CUR?\r\n");
+    CHECK(receive_timed(wifi, &ticks, "+UART_CUR:115200,8,1,0,0"));
 
     struct sockaddr_in address = {0};
     address.sin_family = AF_INET;

@@ -4,6 +4,12 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+/* Sector status flags reported through Wd1772ReadSector's out parameter. */
+enum {
+    WD1772_SECTOR_DELETED = 0x01, /* deleted data address mark (F8) */
+    WD1772_SECTOR_CRC_ERROR = 0x02
+};
+
 typedef bool (*Wd1772ReadSector)(
     void *user_data,
     uint8_t drive,
@@ -12,7 +18,8 @@ typedef bool (*Wd1772ReadSector)(
     uint8_t sector,
     uint8_t *buffer,
     uint32_t buffer_size,
-    uint32_t *data_size);
+    uint32_t *data_size,
+    uint8_t *sector_status);
 typedef bool (*Wd1772WriteSector)(
     void *user_data,
     uint8_t drive,
@@ -51,6 +58,9 @@ typedef struct Wd1772 {
     uint32_t transfer_size;
     uint32_t transfer_pos;
     bool transfer_write;
+    bool transfer_deleted;
+    bool force_index_pending;
+    uint8_t transfer_sector_status;
     bool transfer_missing;
     bool interrupt_request;
     bool single_density;

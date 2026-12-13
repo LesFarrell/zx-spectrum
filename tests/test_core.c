@@ -21,6 +21,9 @@ static int failures;
     } \
 } while (0)
 
+static uint32_t test_crc32(const uint8_t *data, size_t size);
+static uint32_t test_adler32(const uint8_t *data, size_t size);
+
 static void make_tap(uint8_t *tap, size_t *tap_size)
 {
     static const char name[10] = {'T','E','S','T',' ',' ',' ',' ',' ',' '};
@@ -61,17 +64,20 @@ static void make_tap(uint8_t *tap, size_t *tap_size)
 typedef struct FakeFdc {
     uint8_t bytes[4];
     uint32_t writes;
+    uint8_t read_status;
+    uint8_t last_write_drive;
 } FakeFdc;
 
 static bool fake_read(void *user_data, uint8_t drive, uint8_t track,
     uint8_t side, uint8_t sector, uint8_t *buffer, uint32_t buffer_size,
-    uint32_t *data_size)
+    uint32_t *data_size, uint8_t *sector_status)
 {
     FakeFdc *fake = (FakeFdc *)user_data;
     (void)drive; (void)track; (void)side; (void)sector;
     if (buffer_size < sizeof(fake->bytes)) return false;
     memcpy(buffer, fake->bytes, sizeof(fake->bytes));
     *data_size = sizeof(fake->bytes);
+    if (sector_status != NULL) *sector_status = fake->read_status;
     return true;
 }
 
@@ -79,7 +85,8 @@ static bool fake_write(void *user_data, uint8_t drive, uint8_t track,
     uint8_t side, uint8_t sector, const uint8_t *buffer, uint32_t data_size)
 {
     FakeFdc *fake = (FakeFdc *)user_data;
-    (void)drive; (void)track; (void)side; (void)sector;
+    (void)track; (void)side; (void)sector;
+    fake->last_write_drive = drive;
     if (buffer == NULL && data_size == 0) return true;
     if (data_size != sizeof(fake->bytes)) return false;
     memcpy(fake->bytes, buffer, sizeof(fake->bytes));
@@ -98,10 +105,10 @@ static bool fake_sector_position(void *user_data, uint8_t drive, uint8_t track,
 
 static bool fake_two_sector_read(void *user_data, uint8_t drive, uint8_t track,
     uint8_t side, uint8_t sector, uint8_t *buffer, uint32_t buffer_size,
-    uint32_t *data_size)
+    uint32_t *data_size, uint8_t *sector_status)
 {
     return sector >= 1 && sector <= 2 &&
-        fake_read(user_data, drive, track, side, sector, buffer, buffer_size, data_size);
+        fake_read(user_data, drive, track, side, sector, buffer, buffer_size, data_size, sector_status);
 }
 
 static bool fake_read_id(void *user_data, uint8_t drive, uint8_t track,
@@ -119,9 +126,9 @@ static bool fake_read_id(void *user_data, uint8_t drive, uint8_t track,
 
 static bool fake_track_read(void *user_data, uint8_t drive, uint8_t track,
     uint8_t side, uint8_t sector, uint8_t *buffer, uint32_t buffer_size,
-    uint32_t *data_size)
+    uint32_t *data_size, uint8_t *sector_status)
 {
-    (void)user_data; (void)track; (void)side;
+    (void)user_data; (void)track; (void)side; (void)sector_status;
     if (drive != 0 || sector < 1 || sector > 2 || buffer_size < 512) return false;
     memset(buffer, sector, 512);
     *data_size = 512;
@@ -374,6 +381,190 @@ static void test_blank_disk_format(void)
     remove(path);
 }
 
+static void test_scl_expansion_and_td0_duplicates(void)
+{
+    char error[256] = {0};
+    /* SCL: one 1-sector CODE file. The TRD directory entry must start
+       at sector 0 of logical track 1, and the disk-info sector at
+       0800h must describe the resulting disk. */
+    {
+        static uint8_t scl[9 + 14 + 256];
+        DskImage image;
+        memcpy(scl, "SINCLAIR", 8);
+        scl[8] = 1;
+        memcpy(scl + 9, "TEST    C", 9);
+        scl[9 + 9] = 0x00; scl[9 + 10] = 0x80; /* start address 8000h */
+        scl[9 + 11] = 0x00; scl[9 + 12] = 0x01; /* length 256 */
+        scl[9 + 13] = 1;                        /* sectors */
+        for (unsigned i = 0; i < 256; ++i)
+            scl[9 + 14 + i] = (uint8_t)(i ^ 0x5A);
+        dsk_init(&image);
+        CHECK(dsk_load_named_data(&image, scl, sizeof(scl), "test.scl", error, sizeof(error)));
+        CHECK(image.data_size == 80u * 2u * 16u * 256u);
+        CHECK(image.data[14] == 0 && image.data[15] == 1);
+        CHECK(image.data[0x800 + 225] == 1 && image.data[0x800 + 226] == 1);
+        CHECK(image.data[0x800 + 227] == 0x16);
+        CHECK(image.data[0x800 + 228] == 1);
+        CHECK((unsigned)(image.data[0x800 + 229] | (image.data[0x800 + 230] << 8)) == 2543u);
+        CHECK(image.data[0x800 + 231] == 0x10);
+        CHECK(image.data[16u * 256u] == (uint8_t)(0u ^ 0x5A));
+        CHECK(image.data[16u * 256u + 200u] == (uint8_t)(200u ^ 0x5A));
+        dsk_discard(&image);
+    }
+    /* TD0: a duplicated track header must be rejected, not decoded
+       into the same track slot (which overran the owned-data array). */
+    {
+        static uint8_t td0[12 + 2 * (4 + 6 + 3 + 256) + 1];
+        DskImage image;
+        size_t offset = 0;
+        memset(td0, 0, sizeof(td0));
+        td0[0] = 'T'; td0[1] = 'D';
+        offset = 12;
+        for (unsigned track = 0; track < 2; ++track) {
+            td0[offset++] = 1;   /* sectors */
+            td0[offset++] = 0;   /* cylinder */
+            td0[offset++] = 0;   /* side */
+            td0[offset++] = 0;
+            td0[offset++] = 0; td0[offset++] = 0; td0[offset++] = 1;
+            td0[offset++] = 1;   /* size code: 256 bytes */
+            td0[offset++] = 0;   /* flags: data present */
+            td0[offset++] = 0;
+            td0[offset++] = 0x01; td0[offset++] = 0x01; /* encoded size 257 */
+            td0[offset++] = 0;                          /* encoding: raw */
+            memset(td0 + offset, 0xAB, 256);
+            offset += 256;
+        }
+        td0[offset] = 0xFF;
+        dsk_init(&image);
+        CHECK(!dsk_load_data(&image, td0, offset + 1, error, sizeof(error)));
+        dsk_discard(&image);
+        /* The same image with a single track loads fine. */
+        td0[12 + 4 + 6 + 3 + 256] = 0xFF;
+        dsk_init(&image);
+        CHECK(dsk_load_data(&image, td0, 12 + 4 + 6 + 3 + 256 + 1, error, sizeof(error)));
+        dsk_discard(&image);
+    }
+    /* TD0 with a comment block and three 256-byte sectors: encoding 1
+       (count+pattern entries), encoding 2 (literal + 2*n pattern chunks)
+       and a raw sector carrying CRC-error + deleted flags. */
+    {
+        static uint8_t td0[12 + 14 + 4 + (6 + 2 + 5) + (6 + 2 + 11) + (6 + 2 + 257) + 1];
+        DskImage image;
+        uint8_t buffer[256];
+        uint32_t data_size = 0;
+        uint8_t st1 = 0, st2 = 0;
+        size_t offset = 0;
+        memset(td0, 0, sizeof(td0));
+        td0[0] = 'T'; td0[1] = 'D'; td0[4] = 0x15; td0[7] = 0x80; td0[9] = 2;
+        offset = 12;
+        td0[offset++] = 0; td0[offset++] = 0;      /* comment CRC */
+        td0[offset++] = 4; td0[offset++] = 0;      /* comment length */
+        offset += 6;                               /* timestamp */
+        memcpy(td0 + offset, "ABC\0", 4);
+        offset += 4;
+        td0[offset++] = 3;                          /* sectors */
+        td0[offset++] = 0; td0[offset++] = 0; td0[offset++] = 0;
+        /* Sector 1: encoding 1, count 128 of pattern AB CD. */
+        td0[offset++] = 0; td0[offset++] = 0; td0[offset++] = 1;
+        td0[offset++] = 1; td0[offset++] = 0; td0[offset++] = 0;
+        td0[offset++] = 5; td0[offset++] = 0;      /* encoded size incl encoding */
+        td0[offset++] = 1;                          /* encoding 1 */
+        td0[offset++] = 128; td0[offset++] = 0;
+        td0[offset++] = 0xAB; td0[offset++] = 0xCD;
+        /* Sector 2: encoding 2, literal "WXYZ" then 126 repeats of "PQ". */
+        td0[offset++] = 0; td0[offset++] = 0; td0[offset++] = 2;
+        td0[offset++] = 1; td0[offset++] = 0; td0[offset++] = 0;
+        td0[offset++] = 11; td0[offset++] = 0;
+        td0[offset++] = 2;                          /* encoding 2 */
+        td0[offset++] = 0; td0[offset++] = 4;
+        memcpy(td0 + offset, "WXYZ", 4);
+        offset += 4;
+        td0[offset++] = 1; td0[offset++] = 126;
+        td0[offset++] = 'P'; td0[offset++] = 'Q';
+        /* Sector 3: raw, CRC error (02) + deleted DAM (04) flags. */
+        td0[offset++] = 0; td0[offset++] = 0; td0[offset++] = 3;
+        td0[offset++] = 1; td0[offset++] = 0x06; td0[offset++] = 0;
+        td0[offset++] = 0x01; td0[offset++] = 0x01; /* encoded size 257 */
+        td0[offset++] = 0;                          /* encoding: raw */
+        memset(td0 + offset, 0x5A, 256);
+        offset += 256;
+        td0[offset++] = 0xFF;
+        CHECK(offset == sizeof(td0));
+        dsk_init(&image);
+        CHECK(dsk_load_data(&image, td0, offset, error, sizeof(error)));
+        CHECK(dsk_read_sector(&image, 0, 0, 0, 1, 0xFF, buffer, sizeof(buffer), &data_size, &st1, &st2));
+        CHECK(data_size == 256 && buffer[0] == 0xAB && buffer[1] == 0xCD && buffer[254] == 0xAB && buffer[255] == 0xCD);
+        CHECK(st1 == 0 && st2 == 0);
+        CHECK(dsk_read_sector(&image, 0, 0, 0, 2, 0xFF, buffer, sizeof(buffer), &data_size, &st1, &st2));
+        CHECK(memcmp(buffer, "WXYZ", 4) == 0 && buffer[4] == 'P' && buffer[5] == 'Q' && buffer[255] == 'Q');
+        CHECK(dsk_read_sector(&image, 0, 0, 0, 3, 0xFF, buffer, sizeof(buffer), &data_size, &st1, &st2));
+        CHECK(buffer[0] == 0x5A && buffer[255] == 0x5A);
+        CHECK(st1 == 0x20 && st2 == 0x40);
+        dsk_discard(&image);
+    }
+    /* Advanced-compressed TD0 ("td"): LZHUF stream (literal-only here)
+       for a one-track image whose sector is 256 bytes of 0xAB. */
+    {
+        static const uint8_t td0[] = {
+            't', 'd', 0, 0, 0x15, 0, 0, 0, 0, 2, 0, 0,
+            0xC6, 0xE3, 0x31, 0x30, 0xE1, 0xBF, 0x17, 0x05, 0xF7, 0xE0,
+            0xBA, 0xF3, 0x7A, 0xFB, 0x57, 0x6C, 0xB2, 0xDB, 0xA9, 0x5A,
+            0xD6, 0xB6, 0xB5, 0xA6, 0x66, 0x66, 0x6A, 0xAA, 0xAA, 0xAA,
+            0xAA, 0x9B, 0x6D, 0xB9, 0x24, 0x92, 0x49, 0x24, 0x92, 0x49,
+            0x24, 0x92, 0x49, 0x00, 0x01, 0x55, 0x55, 0x55, 0x55, 0x55,
+            0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x7F,
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFC, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00,
+            0x00, 0xD5, 0x80
+        };
+        DskImage image;
+        uint8_t buffer[256];
+        uint32_t data_size = 0;
+        dsk_init(&image);
+        CHECK(dsk_load_data(&image, td0, sizeof(td0), error, sizeof(error)));
+        CHECK(dsk_read_sector(&image, 0, 0, 0, 1, 0xFF, buffer, sizeof(buffer), &data_size, NULL, NULL));
+        CHECK(data_size == 256 && buffer[0] == 0xAB && buffer[255] == 0xAB);
+        dsk_discard(&image);
+        /* A truncated compressed stream must be rejected, not crash. */
+        dsk_init(&image);
+        CHECK(!dsk_load_data(&image, td0, 25, error, sizeof(error)));
+        dsk_discard(&image);
+    }
+    /* FDI: one cylinder/side, one 256-byte sector with the deleted flag. */
+    {
+        static uint8_t fdi[0x0E + 7 + 7 + 256];
+        DskImage image;
+        uint8_t buffer[256];
+        uint32_t data_size = 0;
+        uint8_t st1 = 0, st2 = 0;
+        memset(fdi, 0, sizeof(fdi));
+        memcpy(fdi, "FDI", 3);
+        fdi[3] = 0;                    /* not write-protected */
+        fdi[4] = 1;                    /* cylinders */
+        fdi[6] = 1;                    /* sides */
+        fdi[10] = 0x0E + 7 + 7;        /* data offset */
+        fdi[11] = 0;
+        fdi[12] = 0;                   /* info size */
+        /* Track header at 0x0E: offset 0, sector count 1. */
+        fdi[0x0E + 6] = 1;
+        /* Sector entry: C0 H0 R1 size-code 1 (256), deleted flag, offset 0. */
+        fdi[0x0E + 7 + 0] = 0;
+        fdi[0x0E + 7 + 1] = 0;
+        fdi[0x0E + 7 + 2] = 1;
+        fdi[0x0E + 7 + 3] = 1;
+        fdi[0x0E + 7 + 4] = 0x80;
+        memset(fdi + 0x0E + 7 + 7, 0x7E, 256);
+        dsk_init(&image);
+        CHECK(dsk_load_data(&image, fdi, sizeof(fdi), error, sizeof(error)));
+        CHECK(image.cylinder_count == 1 && image.side_count == 1);
+        CHECK(dsk_read_sector(&image, 0, 0, 0, 1, 0xFF, buffer, sizeof(buffer), &data_size, &st1, &st2));
+        CHECK(data_size == 256 && buffer[0] == 0x7E && buffer[255] == 0x7E);
+        CHECK(st2 == 0x40);
+        dsk_discard(&image);
+    }
+}
+
 static void test_named_disk_geometry(void)
 {
     /* A single-sided D80 has the same byte length as a double-sided OPD. */
@@ -481,6 +672,90 @@ static void test_wd1772(void)
     wd1772_sync(&fdc, 350560, 3500000);
     CHECK(fake.writes == 2 && fake.bytes[0] == 0xAA && fake.bytes[3] == 0);
     CHECK(wd1772_read_register(&fdc, 0) == 4);
+
+    /* Deleted data address marks: a read of a deleted/CRC sector sets
+       the matching status bits, and Write Sector bit 0 (0xA1) reaches
+       the disk layer as the deleted flag on the drive argument. */
+    {
+        FakeFdc fake2 = {{1, 2, 3, 4}, 0};
+        Wd1772 deleted_fdc;
+        wd1772_init(&deleted_fdc, fake_read, fake_write, &fake2);
+        fake2.read_status = WD1772_SECTOR_DELETED;
+        wd1772_write_register(&deleted_fdc, 0, 0x80);
+        for (size_t i = 0; i < sizeof(values); ++i)
+            (void)wd1772_read_register(&deleted_fdc, 3);
+        CHECK((wd1772_read_register(&deleted_fdc, 0) & 0x20) != 0);
+        fake2.read_status = WD1772_SECTOR_CRC_ERROR;
+        wd1772_write_register(&deleted_fdc, 0, 0x80);
+        for (size_t i = 0; i < sizeof(values); ++i)
+            (void)wd1772_read_register(&deleted_fdc, 3);
+        CHECK((wd1772_read_register(&deleted_fdc, 0) & 0x08) != 0);
+        fake2.read_status = 0;
+        wd1772_write_register(&deleted_fdc, 0, 0xA1);
+        for (size_t i = 0; i < sizeof(values); ++i)
+            wd1772_write_register(&deleted_fdc, 3, (uint8_t)(20 + i));
+        CHECK(fake2.writes == 1 && (fake2.last_write_drive & 0x80) != 0);
+        wd1772_write_register(&deleted_fdc, 0, 0xA0);
+        for (size_t i = 0; i < sizeof(values); ++i)
+            wd1772_write_register(&deleted_fdc, 3, (uint8_t)(30 + i));
+        CHECK(fake2.writes == 2 && (fake2.last_write_drive & 0x80) == 0);
+
+        /* Write status comes from the DAM just written, not from the
+           sector that was there before: overwriting a deleted sector
+           with a normal DAM clears S5, and writing a deleted DAM over
+           a normal sector sets it. */
+        fake2.read_status = WD1772_SECTOR_DELETED;
+        wd1772_write_register(&deleted_fdc, 0, 0xA0);
+        for (size_t i = 0; i < sizeof(values); ++i)
+            wd1772_write_register(&deleted_fdc, 3, (uint8_t)(40 + i));
+        CHECK((wd1772_read_register(&deleted_fdc, 0) & 0x20) == 0);
+        fake2.read_status = 0;
+        wd1772_write_register(&deleted_fdc, 0, 0xA1);
+        for (size_t i = 0; i < sizeof(values); ++i)
+            wd1772_write_register(&deleted_fdc, 3, (uint8_t)(50 + i));
+        CHECK((wd1772_read_register(&deleted_fdc, 0) & 0x20) != 0);
+    }
+
+    /* A CRC error terminates a multiple-sector read at that sector. */
+    {
+        FakeFdc fake4 = {{1, 2, 3, 4}, 0};
+        Wd1772 crc_fdc;
+        wd1772_init(&crc_fdc, fake_two_sector_read, fake_write, &fake4);
+        fake4.read_status = WD1772_SECTOR_CRC_ERROR;
+        wd1772_write_register(&crc_fdc, 2, 1);
+        wd1772_write_register(&crc_fdc, 0, 0x90);
+        for (size_t i = 0; i < sizeof(values); ++i)
+            (void)wd1772_read_register(&crc_fdc, 3);
+        CHECK((wd1772_read_register(&crc_fdc, 0) & 0x08) != 0);
+        CHECK((wd1772_read_register(&crc_fdc, 0) & 0x01) == 0);
+        CHECK(wd1772_read_register(&crc_fdc, 2) == 1);
+    }
+
+    /* Force Interrupt preserves status bits other than Busy, Track and
+       Sector writes are ignored while busy, and I2 fires at the next
+       index pulse rather than immediately. */
+    {
+        FakeFdc fake3 = {{1, 2, 3, 4}, 0};
+        Wd1772 force_fdc;
+        wd1772_init(&force_fdc, fake_read, fake_write, &fake3);
+        wd1772_sync(&force_fdc, 100, 3500000);
+        wd1772_write_register(&force_fdc, 0, 0x80);
+        wd1772_sync(&force_fdc, 212, 3500000);
+        CHECK((wd1772_read_register(&force_fdc, 0) & 0x03) == 0x03); /* busy|drq */
+        wd1772_write_register(&force_fdc, 1, 0x55);
+        CHECK(wd1772_read_register(&force_fdc, 1) == 0);
+        wd1772_sync(&force_fdc, 500, 3500000); /* miss bytes: lost data */
+        CHECK((wd1772_read_register(&force_fdc, 0) & 0x05) == 0x05); /* busy|lost */
+        wd1772_write_register(&force_fdc, 0, 0xD0);
+        CHECK(wd1772_read_register(&force_fdc, 0) == 0x04); /* busy cleared, lost kept */
+        CHECK((wd1772_request_lines(&force_fdc) & 0x80) == 0);
+        /* I2: delayed interrupt at the next index pulse. */
+        wd1772_write_register(&force_fdc, 0, 0x80);
+        wd1772_write_register(&force_fdc, 0, 0xD4);
+        CHECK((wd1772_request_lines(&force_fdc) & 0x80) == 0);
+        wd1772_sync(&force_fdc, 700001, 3500000); /* rotation wraps past index */
+        CHECK((wd1772_request_lines(&force_fdc) & 0x80) != 0);
+    }
 }
 
 static void test_tape(void)
@@ -509,6 +784,139 @@ static void test_tape(void)
     CHECK(!tape_load_data_with_options(&player, tap, 3, "bad.tap",
         3500000, error, sizeof(error), NULL));
     tape_discard(&player);
+
+    /* Stop/start resumes the interrupted segment's remaining time
+       instead of replaying it from the start. */
+    tape_init(&player);
+    CHECK(tape_load_data_with_options(&player, tap, tap_size, "test.tap",
+        3500000, error, sizeof(error), NULL));
+    tape_start(&player, 0);
+    (void)tape_input_level(&player, 1000);
+    const uint64_t expected_end = 500000ull + (player.segment_end_tick - 1000);
+    tape_stop(&player);
+    tape_start(&player, 500000);
+    CHECK(player.segment_end_tick == expected_end);
+    tape_start(&player, 999999); /* already playing: no-op */
+    CHECK(player.segment_end_tick == expected_end);
+    tape_discard(&player);
+
+    /* A crafted TAP of empty blocks expands into thousands of pilot
+       pulses each; the decode budget must reject it promptly instead
+       of allocating unbounded segments. */
+    {
+        const size_t crafted_size = 200000;
+        uint8_t *crafted = (uint8_t *)calloc(crafted_size, 1);
+        CHECK(crafted != NULL);
+        tape_init(&player);
+        CHECK(!tape_load_data_with_options(&player, crafted, crafted_size, "crafted.tap",
+            3500000, error, sizeof(error), NULL));
+        tape_discard(&player);
+        free(crafted);
+    }
+
+    /* Kansas City block (TSX 0x4B): 12-byte header (pause, pilot
+       duration/count, zero/one durations, pulses-per-bit 0x24, framing
+       0x54 = 1 start(0) + LSB data + 2 stop(1)), then the data. */
+    {
+        static const uint8_t tzx[] = {
+            'Z', 'X', 'T', 'a', 'p', 'e', '!', 0x1A, 1, 20,
+            0x4B, 14, 0, 0, 0,          /* block length incl. header */
+            0, 0,                       /* pause ms */
+            0xD9, 0x02,                 /* pilot duration 729 */
+            2, 0,                       /* pilot pulses */
+            0xB2, 0x05,                 /* zero duration 1458 */
+            0xD9, 0x02,                 /* one duration 729 */
+            0x24, 0x54,                 /* 2 pulses/0, 4 pulses/1; framing */
+            0x00, 0xFF
+        };
+        tape_init(&player);
+        CHECK(tape_load_data_with_options(&player, tzx, sizeof(tzx), "kc.tzx",
+            3500000, error, sizeof(error), NULL));
+        CHECK(player.segment_count == 70);
+        CHECK(player.segments[0].duration_ticks == 729);
+        CHECK(player.segments[2].duration_ticks == 1458);
+        tape_discard(&player);
+    }
+
+    /* CSW recording blocks: plain RLE and Z-RLE (zlib) pulse counts at a
+       3.5 MHz sample rate, so sample counts equal T-state durations. */
+    {
+        static const uint8_t rate[] = {0x80, 0x65, 0x35}; /* 3500000 */
+        uint8_t tzx[64];
+        size_t offset;
+        /* RLE: three pulses of 100/200/250 samples. */
+        memset(tzx, 0, sizeof(tzx));
+        memcpy(tzx, "ZXTap" "e!" "\x1A\x01\x14", 10);
+        offset = 10;
+        tzx[offset++] = 0x18;
+        tzx[offset++] = 13; tzx[offset++] = 0; tzx[offset++] = 0; tzx[offset++] = 0;
+        tzx[offset++] = 0; tzx[offset++] = 0;              /* pause */
+        memcpy(tzx + offset, rate, 3); offset += 3;
+        tzx[offset++] = 1;                                 /* RLE */
+        tzx[offset++] = 3; tzx[offset++] = 0; tzx[offset++] = 0; tzx[offset++] = 0;
+        tzx[offset++] = 100; tzx[offset++] = 200; tzx[offset++] = 250;
+        tape_init(&player);
+        CHECK(tape_load_data_with_options(&player, tzx, offset, "csw.tzx",
+            3500000, error, sizeof(error), NULL));
+        CHECK(player.segment_count == 3);
+        CHECK(player.segments[0].duration_ticks == 100);
+        CHECK(player.segments[1].duration_ticks == 200);
+        CHECK(player.segments[2].duration_ticks == 250);
+        tape_discard(&player);
+
+        /* Z-RLE: same pulses as a stored-block zlib stream. */
+        {
+            static const uint8_t rle[] = {100, 200, 250};
+            const uint32_t adler = test_adler32(rle, sizeof(rle));
+            uint8_t zlib[] = {0x78, 0x01, 0x01, 3, 0, 0xFC, 0xFF,
+                              100, 200, 250, 0, 0, 0, 0};
+            uint8_t tzx2[64];
+            offset = 0;
+            zlib[10] = (uint8_t)(adler >> 24);
+            zlib[11] = (uint8_t)(adler >> 16);
+            zlib[12] = (uint8_t)(adler >> 8);
+            zlib[13] = (uint8_t)adler;
+            memset(tzx2, 0, sizeof(tzx2));
+            memcpy(tzx2, "ZXTap" "e!" "\x1A\x01\x14", 10);
+            offset = 10;
+            tzx2[offset++] = 0x18;
+            tzx2[offset++] = 10 + (uint8_t)sizeof(zlib);
+            tzx2[offset++] = 0; tzx2[offset++] = 0; tzx2[offset++] = 0;
+            tzx2[offset++] = 0; tzx2[offset++] = 0;
+            memcpy(tzx2 + offset, rate, 3); offset += 3;
+            tzx2[offset++] = 2;                            /* Z-RLE */
+            tzx2[offset++] = 3; tzx2[offset++] = 0; tzx2[offset++] = 0; tzx2[offset++] = 0;
+            memcpy(tzx2 + offset, zlib, sizeof(zlib)); offset += sizeof(zlib);
+            tape_init(&player);
+            CHECK(tape_load_data_with_options(&player, tzx2, offset, "cswz.tzx",
+                3500000, error, sizeof(error), NULL));
+            CHECK(player.segment_count == 3);
+            CHECK(player.segments[0].duration_ticks == 100);
+            CHECK(player.segments[2].duration_ticks == 250);
+            tape_discard(&player);
+        }
+    }
+}
+
+static uint32_t test_crc32(const uint8_t *data, size_t size)
+{
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < size; ++i) {
+        crc ^= data[i];
+        for (int bit = 0; bit < 8; ++bit)
+            crc = (crc >> 1) ^ (0xEDB88320u & (uint32_t)-(int32_t)(crc & 1u));
+    }
+    return crc ^ 0xFFFFFFFFu;
+}
+
+static uint32_t test_adler32(const uint8_t *data, size_t size)
+{
+    uint32_t a = 1, b = 0;
+    for (size_t i = 0; i < size; ++i) {
+        a = (a + data[i]) % 65521u;
+        b = (b + a) % 65521u;
+    }
+    return (b << 16) | a;
 }
 
 static void test_inflate_and_zip(void)
@@ -521,6 +929,103 @@ static void test_inflate_and_zip(void)
     zip_init(&archive);
     CHECK(!zip_open_file(&archive, "tests/does-not-exist.zip", error, sizeof(error)));
     zip_discard(&archive);
+
+    /* Stored-block zlib and raw DEFLATE streams over a 300-byte pattern. */
+    {
+        static uint8_t payload[300];
+        static uint8_t stream[2 + 5 + 300 + 4];
+        uint8_t expanded[300];
+        for (size_t i = 0; i < sizeof(payload); ++i)
+            payload[i] = (uint8_t)(i * 7u + 1u);
+        const uint32_t adler = test_adler32(payload, sizeof(payload));
+        /* Raw: final stored block header, LEN/NLEN, data. */
+        stream[0] = 0x01;
+        stream[1] = (uint8_t)(sizeof(payload) & 0xFFu);
+        stream[2] = (uint8_t)(sizeof(payload) >> 8);
+        stream[3] = (uint8_t)~stream[1];
+        stream[4] = (uint8_t)~stream[2];
+        memcpy(stream + 5, payload, sizeof(payload));
+        CHECK(szx_inflate_raw(stream, 5 + sizeof(payload), expanded, sizeof(expanded)));
+        CHECK(memcmp(expanded, payload, sizeof(payload)) == 0);
+        CHECK(!szx_inflate_raw(stream, 5 + sizeof(payload) - 1, expanded, sizeof(expanded)));
+        /* Zlib: 0x7801 header + raw stream + Adler32 (big-endian). */
+        memmove(stream + 2, stream, 5 + sizeof(payload));
+        stream[0] = 0x78;
+        stream[1] = 0x01;
+        stream[2 + 5 + sizeof(payload) + 0] = (uint8_t)(adler >> 24);
+        stream[2 + 5 + sizeof(payload) + 1] = (uint8_t)(adler >> 16);
+        stream[2 + 5 + sizeof(payload) + 2] = (uint8_t)(adler >> 8);
+        stream[2 + 5 + sizeof(payload) + 3] = (uint8_t)adler;
+        CHECK(szx_inflate_zlib(stream, 2 + 5 + sizeof(payload) + 4, expanded, sizeof(expanded)));
+        CHECK(memcmp(expanded, payload, sizeof(payload)) == 0);
+        stream[2 + 5 + sizeof(payload) + 3] ^= 0xFF; /* corrupt Adler */
+        CHECK(!szx_inflate_zlib(stream, 2 + 5 + sizeof(payload) + 4, expanded, sizeof(expanded)));
+    }
+
+    /* A minimal stored-entry ZIP archive built byte by byte. */
+    {
+        static const char name[] = "file.tap";
+        static const uint8_t payload[] = {'T', 'A', 'P', 'E', 0, 1, 2, 3, 255};
+        const uint32_t crc = test_crc32(payload, sizeof(payload));
+        const uint32_t name_length = (uint32_t)sizeof(name) - 1;
+        const uint32_t local_size = 30 + name_length + (uint32_t)sizeof(payload);
+        const uint32_t central_size = 46 + name_length;
+        uint8_t zip[1024];
+        size_t offset = 0;
+        FILE *file;
+        memset(zip, 0, sizeof(zip));
+        memcpy(zip + offset, "PK\x03\x04", 4); offset += 4;
+        zip[offset++] = 20; zip[offset++] = 0;      /* version needed */
+        offset += 2;                                /* flags */
+        offset += 2;                                /* method: stored */
+        offset += 4;                                /* time/date */
+        memcpy(zip + offset, &crc, 4); offset += 4;
+        memcpy(zip + offset, &(uint32_t){sizeof(payload)}, 4); offset += 4;
+        memcpy(zip + offset, &(uint32_t){sizeof(payload)}, 4); offset += 4;
+        zip[offset++] = (uint8_t)name_length; zip[offset++] = 0;
+        offset += 2;                                /* extra length */
+        memcpy(zip + offset, name, name_length); offset += name_length;
+        memcpy(zip + offset, payload, sizeof(payload)); offset += sizeof(payload);
+        const uint32_t central_offset = (uint32_t)offset;
+        memcpy(zip + offset, "PK\x01\x02", 4); offset += 4;
+        zip[offset++] = 20; zip[offset++] = 0;      /* version made by */
+        zip[offset++] = 20; zip[offset++] = 0;      /* version needed */
+        offset += 2 + 2 + 4;                        /* flags, method, time/date */
+        memcpy(zip + offset, &crc, 4); offset += 4;
+        memcpy(zip + offset, &(uint32_t){sizeof(payload)}, 4); offset += 4;
+        memcpy(zip + offset, &(uint32_t){sizeof(payload)}, 4); offset += 4;
+        zip[offset++] = (uint8_t)name_length; zip[offset++] = 0;
+        offset += 2 + 2 + 2 + 2 + 4 + 4;            /* extra/comment/disk/attrs/offset */
+        memcpy(zip + offset, name, name_length); offset += name_length;
+        memcpy(zip + offset, "PK\x05\x06", 4); offset += 4;
+        offset += 4;                                /* disk numbers */
+        zip[offset++] = 1; zip[offset++] = 0;
+        zip[offset++] = 1; zip[offset++] = 0;
+        memcpy(zip + offset, &central_size, 4); offset += 4;
+        memcpy(zip + offset, &central_offset, 4); offset += 4;
+        offset += 2;                                /* comment length */
+        CHECK(offset == local_size + central_size + 22);
+        file = fopen("tests/test-output.zip", "wb");
+        CHECK(file != NULL);
+        if (file != NULL) {
+            CHECK(fwrite(zip, 1, offset, file) == offset);
+            fclose(file);
+        }
+        zip_init(&archive);
+        CHECK(zip_open_file(&archive, "tests/test-output.zip", error, sizeof(error)));
+        CHECK(archive.entry_count == 1);
+        if (archive.entry_count == 1) {
+            uint8_t *extracted = NULL;
+            size_t extracted_size = 0;
+            CHECK(archive.entries[0].uncompressed_size == sizeof(payload));
+            CHECK(zip_extract_entry(&archive, 0, &extracted, &extracted_size, error, sizeof(error)));
+            CHECK(extracted_size == sizeof(payload) &&
+                  memcmp(extracted, payload, sizeof(payload)) == 0);
+            free(extracted);
+        }
+        zip_discard(&archive);
+        remove("tests/test-output.zip");
+    }
 }
 
 static void test_microdrive(void)
@@ -618,6 +1123,7 @@ int main(void)
     test_mgt_layout();
     test_mgt_file_support();
     test_named_disk_geometry();
+    test_scl_expansion_and_td0_duplicates();
     test_blank_disk_format();
     test_wd1772();
     test_wd1772_extended_commands();

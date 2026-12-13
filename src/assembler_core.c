@@ -56,7 +56,7 @@ static void app_strip_comment(char *text)
         {
             in_double = !in_double;
         }
-        else if (*cursor == ';' && !in_single && !in_double)
+        else if (!in_single && !in_double && (*cursor == ';' || (*cursor == '/' && cursor[1] == '/')))
         {
             *cursor = '\0';
             return;
@@ -235,7 +235,7 @@ static bool app_require_operand_count(
 
 /* Parses a simple assembler numeric literal in decimal, hex, binary, or as a
    quoted character literal such as `'A'`. */
-static bool app_parse_number(const char *text, int *value)
+static bool app_parse_number_limit(const char *text, int *value, long long maximum)
 {
     char token[128];
     char *end = NULL;
@@ -280,7 +280,7 @@ static bool app_parse_number(const char *text, int *value)
         return true;
     }
 
-    if (token[0] == '$')
+    if (token[0] == '$' || token[0] == '#')
     {
         memmove(token, token + 1, strlen(token));
         base = 16;
@@ -320,12 +320,17 @@ static bool app_parse_number(const char *text, int *value)
     {
         parsed = -parsed;
     }
-    if (parsed < INT_MIN || parsed > INT_MAX)
+    if (parsed < INT_MIN || parsed > maximum)
     {
         return false;
     }
-    *value = (int)parsed;
+    *value = (int)(uint32_t)parsed;
     return true;
+}
+
+static bool app_parse_number(const char *text, int *value)
+{
+    return app_parse_number_limit(text, value, INT_MAX);
 }
 
 /* Returns true when the character is valid at the start of a label name. */
@@ -536,7 +541,7 @@ static bool app_parse_equ_definition(
     }
 
     directive_chars = app_read_upper_token(cursor, directive, sizeof(directive));
-    if (directive_chars == 0 || !app_equals_ignore_case(directive, "EQU"))
+    if (directive_chars == 0 || (strcmp(directive, "EQU") && strcmp(directive, ".EQU")))
     {
         return true;
     }
@@ -635,6 +640,30 @@ static bool app_parse_leading_label(char **text, char *label, size_t label_size)
     return true;
 }
 
+/* Normalize directive spellings only in mnemonic position, never in symbols. */
+static size_t app_read_mnemonic(const char *text, char *token, size_t capacity)
+{
+    static const struct { const char *alias; const char *name; } aliases[] = {
+        {"BYTE", "DB"}, {"DEFB", "DB"}, {"DEFM", "DB"}, {"DM", "DB"},
+        {"WORD", "DW"}, {"DEFW", "DW"}, {"BLOCK", "DS"}, {"DEFP", "DP"},
+        {"DWORD", "DD"}, {"DEFD", "DD"}
+    };
+    size_t consumed = app_read_upper_token(text, token, capacity);
+    if (token[0] == '.')
+    {
+        memmove(token, token + 1, strlen(token));
+    }
+    for (size_t i = 0; i < sizeof(aliases) / sizeof(aliases[0]); ++i)
+    {
+        if (strcmp(token, aliases[i].alias) == 0)
+        {
+            snprintf(token, capacity, "%s", aliases[i].name);
+            break;
+        }
+    }
+    return consumed;
+}
+
 /* Scans assembler source for the first explicit ORG directive so assembly can
    start from source-defined addresses without separate UI state. */
 static bool app_assembler_find_source_org(const char *source, uint16_t *out_address)
@@ -725,7 +754,7 @@ static bool app_assembler_find_source_org(const char *source, uint16_t *out_addr
             }
         }
 
-        mnemonic_chars = app_read_upper_token(text, mnemonic, sizeof(mnemonic));
+        mnemonic_chars = app_read_mnemonic(text, mnemonic, sizeof(mnemonic));
         text += mnemonic_chars;
         text = app_trim_inplace(text);
         if (!app_equals_ignore_case(mnemonic, "ORG"))
@@ -1652,13 +1681,16 @@ static bool app_assemble_line(
         }
     }
 
-    mnemonic_chars = app_read_upper_token(operands, mnemonic, sizeof(mnemonic));
+    mnemonic_chars = app_read_mnemonic(operands, mnemonic, sizeof(mnemonic));
     operands += mnemonic_chars;
     operands = app_trim_inplace(operands);
     lhs[0] = '\0';
     rhs[0] = '\0';
     extra[0] = '\0';
-    if (*operands != '\0' && !app_equals_ignore_case(mnemonic, "DB") && !app_equals_ignore_case(mnemonic, "DW"))
+    bool byte_list = !strcmp(mnemonic, "DB") || !strcmp(mnemonic, "DC") ||
+        !strcmp(mnemonic, "DZ") || !strcmp(mnemonic, "DP");
+    size_t width = !strcmp(mnemonic, "DW") ? 2 : !strcmp(mnemonic, "D24") ? 3 : !strcmp(mnemonic, "DD") ? 4 : 0;
+    if (*operands != '\0' && !byte_list && !width)
     {
         char *operand_cursor = operands;
         operand_result = app_read_operand_strict(&operand_cursor, lhs, sizeof(lhs), error_buffer, error_buffer_size);
@@ -1707,17 +1739,26 @@ static bool app_assemble_line(
         return true;
     }
 
-    if (app_equals_ignore_case(mnemonic, "DB"))
+    if (byte_list)
     {
         char *cursor = operands;
         char operand[256];
+        bool length_prefixed = !strcmp(mnemonic, "DP");
+        bool terminated = !strcmp(mnemonic, "DZ");
+        length = length_prefixed ? 1 : 0;
         operand_count = 0;
         while ((operand_result = app_read_operand_strict(&cursor, operand, sizeof(operand), error_buffer, error_buffer_size)) > 0)
         {
             operand_count++;
-            if (!app_assemble_db_item(ctx, operand, bytes, &length, sizeof(bytes), error_buffer, error_buffer_size))
+            size_t before = length;
+            if (!app_assemble_db_item(ctx, operand, bytes, &length, sizeof(bytes) - terminated, error_buffer, error_buffer_size))
             {
                 return false;
+            }
+            if (!strcmp(mnemonic, "DC") && length > before &&
+                (operand[0] == '"' || (operand[0] == '\'' && length - before > 1)))
+            {
+                bytes[length - 1] |= 0x80;
             }
         }
         if (operand_result < 0)
@@ -1726,8 +1767,16 @@ static bool app_assemble_line(
         }
         if (operand_count == 0)
         {
-            snprintf(error_buffer, error_buffer_size, "DB expects at least 1 operand.");
+            snprintf(error_buffer, error_buffer_size, "%s expects at least 1 operand.", mnemonic);
             return false;
+        }
+        if (length_prefixed)
+        {
+            bytes[0] = (uint8_t)(length - 1);
+        }
+        if (terminated)
+        {
+            bytes[length++] = 0;
         }
         if (!app_assemble_write_bytes(ctx, bytes, length, error_buffer, error_buffer_size))
         {
@@ -1737,7 +1786,7 @@ static bool app_assemble_line(
         return true;
     }
 
-    if (app_equals_ignore_case(mnemonic, "DW"))
+    if (width)
     {
         char *cursor = operands;
         char operand[256];
@@ -1745,23 +1794,23 @@ static bool app_assemble_line(
         while ((operand_result = app_read_operand_strict(&cursor, operand, sizeof(operand), error_buffer, error_buffer_size)) > 0)
         {
             operand_count++;
-            if (!app_parse_value(ctx, operand, &value))
+            if ((!app_parse_value(ctx, operand, &value) &&
+                    !(width == 4 && !app_is_symbol_name(operand) && app_parse_number_limit(operand, &value.value, UINT32_MAX))) ||
+                (ctx->pass == 2 && width == 2 && (value.value < -32768 || value.value > 0xFFFF)) ||
+                (ctx->pass == 2 && width == 3 && (value.value < -16777216 || value.value > 0xFFFFFF)))
             {
-                snprintf(error_buffer, error_buffer_size, "Invalid DW value: %s", operand);
+                snprintf(error_buffer, error_buffer_size, "Invalid %s value: %s", mnemonic, operand);
                 return false;
             }
-            if (ctx->pass == 2 && (value.value < -32768 || value.value > 0xFFFF))
-            {
-                snprintf(error_buffer, error_buffer_size, "Invalid DW value: %s", operand);
-                return false;
-            }
-            if (length + 2 > sizeof(bytes))
+            if (length + width > sizeof(bytes))
             {
                 snprintf(error_buffer, error_buffer_size, "Line expands beyond the assembler output buffer.");
                 return false;
             }
-            bytes[length++] = (uint8_t)value.value;
-            bytes[length++] = (uint8_t)(value.value >> 8);
+            for (size_t i = 0; i < width; ++i)
+            {
+                bytes[length++] = (uint8_t)((uint32_t)value.value >> (8 * i));
+            }
         }
         if (operand_result < 0)
         {
@@ -1769,7 +1818,7 @@ static bool app_assemble_line(
         }
         if (operand_count == 0)
         {
-            snprintf(error_buffer, error_buffer_size, "DW expects at least 1 operand.");
+            snprintf(error_buffer, error_buffer_size, "%s expects at least 1 operand.", mnemonic);
             return false;
         }
         if (!app_assemble_write_bytes(ctx, bytes, length, error_buffer, error_buffer_size))
@@ -1780,11 +1829,17 @@ static bool app_assemble_line(
         return true;
     }
 
-    if (app_equals_ignore_case(mnemonic, "DEFS") || app_equals_ignore_case(mnemonic, "DS"))
+    bool align = !strcmp(mnemonic, "ALIGN");
+    if (align || app_equals_ignore_case(mnemonic, "DEFS") || app_equals_ignore_case(mnemonic, "DS"))
     {
         size_t reserve_count;
         uint8_t fill_value = 0;
 
+        if (align && operand_count == 0)
+        {
+            strcpy(lhs, "4");
+            operand_count = 1;
+        }
         if (!app_require_operand_count(mnemonic, operand_count, 1, 2, error_buffer, error_buffer_size))
         {
             return false;
@@ -1795,6 +1850,15 @@ static bool app_assemble_line(
             return false;
         }
         reserve_count = (size_t)value.value;
+        if (align)
+        {
+            if (!reserve_count || reserve_count > 32768 || (reserve_count & (reserve_count - 1)))
+            {
+                snprintf(error_buffer, error_buffer_size, "ALIGN expects a power of two from 1 to 32768.");
+                return false;
+            }
+            reserve_count = (reserve_count - ctx->address % reserve_count) % reserve_count;
+        }
         if (rhs[0] != '\0')
         {
             if (!app_parse_value(ctx, rhs, &fill))
@@ -3889,13 +3953,13 @@ static bool app_assembler_expand_source(
 
             if (*text != '\0')
             {
-                mnemonic_chars = app_read_upper_token(text, mnemonic, sizeof(mnemonic));
+                mnemonic_chars = app_read_mnemonic(text, mnemonic, sizeof(mnemonic));
                 text += mnemonic_chars;
                 text = app_trim_inplace(text);
                 lhs[0] = '\0';
                 rhs[0] = '\0';
 
-                if (*text != '\0')
+                if (*text != '\0' && !strcmp(mnemonic, "INCLUDE"))
                 {
                     char *operand_cursor = text;
                     operand_result = app_read_operand_strict(&operand_cursor, lhs, sizeof(lhs), error_buffer, error_buffer_size);

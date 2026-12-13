@@ -93,6 +93,7 @@ static bool next_sd_write_block(NextSdCard *card, uint32_t lba, const uint8_t *d
         return false;
     if (!next_sd_seek(card->image, offset))
         return false;
+    ++card->write_generation;
     if (fwrite(data, 1, NEXT_SD_BLOCK_SIZE, card->image) != NEXT_SD_BLOCK_SIZE)
         return false;
     return fflush(card->image) == 0;

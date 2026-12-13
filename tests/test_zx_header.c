@@ -4,6 +4,7 @@
 #include "chips/z80.h"
 #include "chips/beeper.h"
 #include "chips/ay38910.h"
+#include "chips/sp0256.h"
 #include "chips/mem.h"
 #include "chips/kbd.h"
 #include "chips/clk.h"

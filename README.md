@@ -24,6 +24,11 @@ Spectrum Next, and includes a debugger, an assembler, and a poke tool.
 
 - 48K model
 - 128K model with ROM switching and RAM paging through port `0x7FFD`
+- Pentagon 128K uses `128p-0.rom` and `128p-1.rom`, a 3.5 MHz clock, 320
+  lines of 224 T-states (71,680 per frame), a 36-T-state interrupt and
+  uncontended RAM. Select it with `Ctrl+7` or `--pentagon`. Z80 and SZX
+  snapshots identify the model. Select Pentagon before loading a 128K SNA
+  because SNA does not distinguish the two machines.
 - Spectrum +2 model with 128K-compatible paging and optional dedicated ROM
 - Spectrum +2A model with four ROM banks, `0x7FFD`/`0x1FFD` paging, and
   all-RAM modes without the +3 floppy controller
@@ -52,6 +57,9 @@ Spectrum Next, and includes a debugger, an assembler, and a poke tool.
 - 128K AY sound through the Windows audio device
 - Optional Fuller Audio Box AY on 48K machines, SpecDrum DAC on port `0xDF`,
   and Covox DAC on port `0xFB`
+- Optional Currah uSpeech speech synthesiser (SP0256-AL2) from the Sound
+  menu; place a 2 KB `uspeech.rom` in `roms` for its BASIC extension
+  (direct allophone output works without it)
 - Multiface 1, Multiface 128, and Multiface 3 ROM/RAM paging with software
   page ports, NMI button, lockout state, and 8 KB or 16 KB RAM modes
 - ZX Spectrum Next with NextZXOS booting from an SD card image, Z80N CPU at
@@ -148,7 +156,7 @@ builds the same executable directly with the installed x64 MSVC toolchain.
 The build uses the static MSVC runtime and writes `zx-spectrum.exe` and
 `Scintilla.dll` to `redist`. It copies the classic ROMs to `redist/roms`,
 packages the offline manual in `redist/help`, and creates `redist/sdcard`
-for importing Next files. Install the NextZXOS boot files separately.
+for importing Next files. Next firmware is in `redist/roms/next`. The writable SD image stays separate.
 
 From the repository root, run the automated tests in PowerShell.
 
@@ -174,16 +182,20 @@ With no arguments, the emulator looks for `plus3.rom`, `plus2a.rom`,
 `plus2.rom`, `128.rom`, and `48.rom` in `.\redist\roms`. It enables Interface 1 on
 48K/128K/+2 machines when `Interface1-v2.rom` is present there. When dedicated +2
 or +2A ROMs are absent, the 128K or +3 ROM set is used as a compatible
-fallback. A plain launch restores the last available model, including the Next
+fallback. Pentagon uses `128.rom` if its dedicated pair is incomplete. Beta Disk uses `trdos.rom`.
+A plain launch restores the last available model, including the Next
 when its boot files are installed. Without a saved model, the classic startup
 order is +3, 128K, then 48K.
 
-The ZX Spectrum Next needs the NextZXOS emulator package unpacked into
+The ZX Spectrum Next needs the SD image from the NextZXOS emulator package in
 `.\redist\nextzxos`; see [docs/spectrum-next.md](docs/spectrum-next.md#setting-up-nextzxos).
-Put Windows files in `redist/sdcard`. At mount, new files and files with newer
-timestamps are imported into `redist/sdcard.img`, where NextZXOS also keeps
-its saves. Restart the emulator to import changes made while the card was
-mounted.
+Put Windows files in `redist/sdcard`: that folder is the SD card you see and
+edit. At mount, new files and files with newer timestamps are imported into
+the guest's working card image (kept in your Windows profile as
+`zxspecemu-next-sdcard.img`, regenerated from the boot template plus the
+folder whenever it is missing), and guest saves are exported back to the
+folder when the emulator closes. Restart the emulator to import changes made
+to the folder while the card was mounted.
 See [Use the Windows SD card folder](docs/spectrum-next.md#use-the-windows-sd-card-folder).
 
 Optional Multiface ROMs are discovered in the same folder as
@@ -311,20 +323,24 @@ Spectrum +3 with one combined 64 KB ROM:
 - A `.tap` file opened from Explorer or the command line starts on the 128K
   (when `128.rom` is available) so the 128K Tape Loader runs it; this does not
   change the saved model. A model flag such as `--48` overrides it
-- `Ctrl+1` through `Ctrl+6` select 48K, 128K, +3, +2, +2A, and the Next
+- `Ctrl+1` through `Ctrl+7` select 48K, 128K, +3, +2, +2A, Next and Pentagon 128K
 - `Machine -> Speed` selects 1x, 2x, 4x, or 8x and remembers the selection
 - `F2` pauses and `F6` cycles through the speed choices
 - On Sinclair models, `Backspace` or `Machine -> Rewind 2 Seconds` rewinds two
   emulated seconds, or to the oldest available half-second checkpoint when less
-  history exists. The Next has no rewind history, so Backspace remains its
-  normal Spectrum DELETE key
+  history exists. On the Next use `Ctrl+Backspace` to rewind and `Backspace` for DELETE.
+- Next supports `Ctrl+S` for Windows profile-protected `.nstate` files and
+  `F7`/`F8` to save/load the selected slot. SD writes persist across restores.
+- Open the Next graphics inspector with `Ctrl+Shift+G` and hardware inspector
+  with `Ctrl+Shift+H`. See [Next controls and limitations](docs/spectrum-next.md).
 - `F11` toggles fullscreen; `Escape` leaves fullscreen
 - `View -> Integer Scaling` keeps the image at a centered whole-number scale
 - `View -> Scanlines` applies a lightweight alternating-line display filter;
   the setting is remembered between runs
 - `Sound -> Mute Sound` or `Ctrl+M` toggles all emulator audio and remembers the choice between runs
-- The Sound menu also enables Fuller AY, SpecDrum, and Covox; the Machine menu
-  attaches the matching Multiface and `Alt+F5` presses its NMI button
+- The Sound menu also enables Fuller AY, SpecDrum, Covox, and the Currah
+  uSpeech; the Machine menu attaches the matching Multiface and `Alt+F5`
+  presses its NMI button
 - `Tools -> Assembler...` (`Ctrl+Shift+A`) opens a small RAM patching
   assembler. Press `Ctrl+F5` to assemble and run, or `Ctrl+Shift+F5` to
   assemble and start paused in the debugger. See [Assembler](docs/assembler.md).

@@ -225,7 +225,8 @@ static bool dsk_parse_fdi_data(DskImage *image, char *error_buffer, size_t error
         uint8_t sector_count;
         size_t sector_table;
         DskTrack *track = &image->tracks[track_index];
-        header = header_offset <= image->data_size ? image->data + header_offset : NULL;
+        header = (header_offset <= image->data_size &&
+                  image->data_size - header_offset >= 7u) ? image->data + header_offset : NULL;
         if (header == NULL) {
             snprintf(error_buffer, error_buffer_size, "FDI track %zu header is truncated.", track_index);
             return false;
@@ -279,6 +280,290 @@ static uint32_t dsk_read_u32(const uint8_t *data) {
         ((uint32_t)data[2] << 16) | ((uint32_t)data[3] << 24);
 }
 
+/* Advanced-compressed TD0 ("td" signature): everything after the
+   12-byte header is one LZSS + adaptive-Huffman (Okumura LZHUF) stream
+   whose dictionary starts filled with spaces. Adapted from the classic
+   Okumura/Yoshizaki decoder as used by MAME's td0_dsk.cpp. */
+enum {
+    TD0_LZH_N = 4096,
+    TD0_LZH_F = 60,
+    TD0_LZH_THRESHOLD = 2,
+    TD0_LZH_N_CHAR = 256 - TD0_LZH_THRESHOLD + TD0_LZH_F,
+    TD0_LZH_T = TD0_LZH_N_CHAR * 2 - 1,
+    TD0_LZH_R = TD0_LZH_T - 1,
+    TD0_LZH_MAX_FREQ = 0x8000,
+    TD0_LZH_MAX_OUTPUT = 16 * 1024 * 1024
+};
+
+static const uint8_t td0_lzh_d_code[256] = {
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02,
+    0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03,
+    0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05,
+    0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07,
+    0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09, 0x09,
+    0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0A, 0x0B, 0x0B, 0x0B, 0x0B, 0x0B, 0x0B, 0x0B, 0x0B,
+    0x0C, 0x0C, 0x0C, 0x0C, 0x0D, 0x0D, 0x0D, 0x0D, 0x0E, 0x0E, 0x0E, 0x0E, 0x0F, 0x0F, 0x0F, 0x0F,
+    0x10, 0x10, 0x10, 0x10, 0x11, 0x11, 0x11, 0x11, 0x12, 0x12, 0x12, 0x12, 0x13, 0x13, 0x13, 0x13,
+    0x14, 0x14, 0x14, 0x14, 0x15, 0x15, 0x15, 0x15, 0x16, 0x16, 0x16, 0x16, 0x17, 0x17, 0x17, 0x17,
+    0x18, 0x18, 0x19, 0x19, 0x1A, 0x1A, 0x1B, 0x1B, 0x1C, 0x1C, 0x1D, 0x1D, 0x1E, 0x1E, 0x1F, 0x1F,
+    0x20, 0x20, 0x21, 0x21, 0x22, 0x22, 0x23, 0x23, 0x24, 0x24, 0x25, 0x25, 0x26, 0x26, 0x27, 0x27,
+    0x28, 0x28, 0x29, 0x29, 0x2A, 0x2A, 0x2B, 0x2B, 0x2C, 0x2C, 0x2D, 0x2D, 0x2E, 0x2E, 0x2F, 0x2F,
+    0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F,
+};
+static const uint8_t td0_lzh_d_len[256] = {
+    0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03,
+    0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03,
+    0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04,
+    0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04,
+    0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04,
+    0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05,
+    0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05,
+    0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05,
+    0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05, 0x05,
+    0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06,
+    0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06,
+    0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06,
+    0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07,
+    0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07,
+    0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07,
+    0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08, 0x08,
+};
+
+typedef struct Td0Lzh {
+    const uint8_t *source;
+    size_t source_size;
+    size_t source_pos;
+    uint16_t getbuf;
+    int getlen;
+    uint16_t freq[TD0_LZH_T + 1];
+    int16_t son[TD0_LZH_T];
+    int16_t prnt[TD0_LZH_T + TD0_LZH_N_CHAR];
+    uint8_t text_buf[TD0_LZH_N + TD0_LZH_F];
+    size_t insert_pos;
+} Td0Lzh;
+
+static int td0_lzh_next_word(Td0Lzh *lzh, int needed)
+{
+    while (lzh->getlen <= 8) {
+        if (lzh->source_pos >= lzh->source_size) {
+            return lzh->getlen >= needed ? 0 : -1;
+        }
+        lzh->getbuf = (uint16_t)(lzh->getbuf |
+            (uint16_t)((uint16_t)lzh->source[lzh->source_pos++] << (8 - lzh->getlen)));
+        lzh->getlen += 8;
+    }
+    return 0;
+}
+
+static int td0_lzh_get_bit(Td0Lzh *lzh)
+{
+    uint16_t i;
+    if (td0_lzh_next_word(lzh, 1) < 0) return -1;
+    i = lzh->getbuf;
+    lzh->getbuf = (uint16_t)(lzh->getbuf << 1);
+    lzh->getlen--;
+    return (i & 0x8000u) != 0 ? 1 : 0;
+}
+
+static int td0_lzh_get_byte(Td0Lzh *lzh)
+{
+    uint16_t i;
+    if (td0_lzh_next_word(lzh, 8) != 0) return -1;
+    i = lzh->getbuf;
+    lzh->getbuf = (uint16_t)(lzh->getbuf << 8);
+    lzh->getlen -= 8;
+    return (int)(i >> 8);
+}
+
+static void td0_lzh_start_huff(Td0Lzh *lzh)
+{
+    int i, j;
+    for (i = 0; i < TD0_LZH_N_CHAR; i++) {
+        lzh->freq[i] = 1;
+        lzh->son[i] = (int16_t)(i + TD0_LZH_T);
+        lzh->prnt[i + TD0_LZH_T] = (int16_t)i;
+    }
+    i = 0;
+    j = TD0_LZH_N_CHAR;
+    while (j <= TD0_LZH_R) {
+        lzh->freq[j] = (uint16_t)(lzh->freq[i] + lzh->freq[i + 1]);
+        lzh->son[j] = (int16_t)i;
+        lzh->prnt[i] = lzh->prnt[i + 1] = (int16_t)j;
+        i += 2;
+        j++;
+    }
+    lzh->freq[TD0_LZH_T] = 0xFFFF;
+    lzh->prnt[TD0_LZH_R] = 0;
+}
+
+static void td0_lzh_reconst(Td0Lzh *lzh)
+{
+    int i, j, k;
+    uint16_t f, l;
+    j = 0;
+    for (i = 0; i < TD0_LZH_T; i++) {
+        if (lzh->son[i] >= TD0_LZH_T) {
+            lzh->freq[j] = (uint16_t)((lzh->freq[i] + 1) / 2);
+            lzh->son[j] = lzh->son[i];
+            j++;
+        }
+    }
+    for (i = 0, j = TD0_LZH_N_CHAR; j < TD0_LZH_T; i += 2, j++) {
+        k = i + 1;
+        f = (uint16_t)(lzh->freq[i] + lzh->freq[k]);
+        lzh->freq[j] = f;
+        for (k = j - 1; f < lzh->freq[k]; k--) {}
+        k++;
+        l = (uint16_t)((j - k) * 2);
+        memmove(&lzh->freq[k + 1], &lzh->freq[k], l * sizeof(lzh->freq[0]));
+        lzh->freq[k] = f;
+        memmove(&lzh->son[k + 1], &lzh->son[k], l * sizeof(lzh->son[0]));
+        lzh->son[k] = (int16_t)i;
+    }
+    for (i = 0; i < TD0_LZH_T; i++) {
+        if ((k = lzh->son[i]) >= TD0_LZH_T) {
+            lzh->prnt[k] = (int16_t)i;
+        } else {
+            lzh->prnt[k] = lzh->prnt[k + 1] = (int16_t)i;
+        }
+    }
+}
+
+static void td0_lzh_update(Td0Lzh *lzh, int c)
+{
+    int i, j, k, l;
+    if (lzh->freq[TD0_LZH_R] == TD0_LZH_MAX_FREQ) {
+        td0_lzh_reconst(lzh);
+    }
+    c = lzh->prnt[c + TD0_LZH_T];
+    do {
+        k = ++lzh->freq[c];
+        if (k > lzh->freq[l = c + 1]) {
+            while (k > lzh->freq[++l]) {}
+            l--;
+            lzh->freq[c] = lzh->freq[l];
+            lzh->freq[l] = (uint16_t)k;
+            i = lzh->son[c];
+            lzh->prnt[i] = (int16_t)l;
+            if (i < TD0_LZH_T) lzh->prnt[i + 1] = (int16_t)l;
+            j = lzh->son[l];
+            lzh->son[l] = (int16_t)i;
+            lzh->prnt[j] = (int16_t)c;
+            if (j < TD0_LZH_T) lzh->prnt[j + 1] = (int16_t)c;
+            lzh->son[c] = (int16_t)j;
+            c = l;
+        }
+    } while ((c = lzh->prnt[c]) != 0);
+}
+
+static int td0_lzh_decode_char(Td0Lzh *lzh)
+{
+    int bit;
+    uint16_t c = (uint16_t)lzh->son[TD0_LZH_R];
+    while (c < TD0_LZH_T) {
+        if ((bit = td0_lzh_get_bit(lzh)) < 0) return -1;
+        c = (uint16_t)lzh->son[c + (unsigned)bit];
+    }
+    c = (uint16_t)(c - TD0_LZH_T);
+    td0_lzh_update(lzh, (int)c);
+    return (int)c;
+}
+
+static int td0_lzh_decode_position(Td0Lzh *lzh)
+{
+    int bit;
+    uint16_t i, c;
+    int j;
+    if ((bit = td0_lzh_get_byte(lzh)) < 0) return -1;
+    i = (uint16_t)bit;
+    c = (uint16_t)(td0_lzh_d_code[i] << 6);
+    j = td0_lzh_d_len[i] - 2;
+    while (j-- > 0) {
+        if ((bit = td0_lzh_get_bit(lzh)) < 0) return -1;
+        i = (uint16_t)((i << 1) + (unsigned)bit);
+    }
+    return (int)(c | (i & 0x3F));
+}
+
+static bool td0_lzh_decompress(const uint8_t *source, size_t source_size,
+                               uint8_t **output, size_t *output_size)
+{
+    Td0Lzh *lzh = (Td0Lzh *)calloc(1, sizeof(*lzh));
+    uint8_t *buffer = NULL;
+    size_t capacity = 0, length = 0, first_space;
+    int bufpos = 0, bufcnt = 0, bufndx = 0;
+    bool ok = false;
+    if (lzh == NULL) return false;
+    lzh->source = source;
+    lzh->source_size = source_size;
+    td0_lzh_start_huff(lzh);
+    first_space = (size_t)(TD0_LZH_N - TD0_LZH_F);
+    memset(lzh->text_buf, ' ', first_space);
+    lzh->insert_pos = first_space;
+    for (;;) {
+        int c;
+        if (bufcnt == 0) {
+            if ((c = td0_lzh_decode_char(lzh)) < 0) break;
+            if (c < 256) {
+                if (length >= (size_t)TD0_LZH_MAX_OUTPUT) goto done;
+                if (length == capacity) {
+                    size_t new_capacity = capacity != 0 ? capacity * 2 : 65536;
+                    uint8_t *grown;
+                    if (new_capacity > (size_t)TD0_LZH_MAX_OUTPUT)
+                        new_capacity = TD0_LZH_MAX_OUTPUT;
+                    grown = (uint8_t *)realloc(buffer, new_capacity);
+                    if (grown == NULL) goto done;
+                    buffer = grown;
+                    capacity = new_capacity;
+                }
+                buffer[length++] = (uint8_t)c;
+                lzh->text_buf[lzh->insert_pos++] = (uint8_t)c;
+                lzh->insert_pos &= (size_t)(TD0_LZH_N - 1);
+            } else {
+                int pos = td0_lzh_decode_position(lzh);
+                if (pos < 0) break;
+                bufpos = (int)((lzh->insert_pos - (size_t)pos - 1) &
+                               (size_t)(TD0_LZH_N - 1));
+                bufcnt = c - 255 + TD0_LZH_THRESHOLD;
+                bufndx = 0;
+            }
+        } else {
+            while (bufndx < bufcnt) {
+                uint8_t byte = lzh->text_buf[(bufpos + bufndx) & (TD0_LZH_N - 1)];
+                if (length >= (size_t)TD0_LZH_MAX_OUTPUT) goto done;
+                if (length == capacity) {
+                    size_t new_capacity = capacity != 0 ? capacity * 2 : 65536;
+                    uint8_t *grown;
+                    if (new_capacity > (size_t)TD0_LZH_MAX_OUTPUT)
+                        new_capacity = TD0_LZH_MAX_OUTPUT;
+                    grown = (uint8_t *)realloc(buffer, new_capacity);
+                    if (grown == NULL) goto done;
+                    buffer = grown;
+                    capacity = new_capacity;
+                }
+                buffer[length++] = byte;
+                bufndx++;
+                lzh->text_buf[lzh->insert_pos++] = byte;
+                lzh->insert_pos &= (size_t)(TD0_LZH_N - 1);
+            }
+            bufndx = bufcnt = 0;
+        }
+    }
+    ok = buffer != NULL;
+done:
+    free(lzh);
+    if (!ok) {
+        free(buffer);
+        return false;
+    }
+    *output = buffer;
+    *output_size = length;
+    return true;
+}
+
 static bool dsk_td0_decode_sector(
     const uint8_t *encoded,
     size_t encoded_size,
@@ -294,38 +579,45 @@ static bool dsk_td0_decode_sector(
         return true;
     }
     if (encoding == 1) {
-        if (encoded_size < 4 || dsk_read_u16(encoded) != destination_size) return false;
-        const uint16_t count = dsk_read_u16(encoded + 2);
-        if (count > destination_size / 2 || 4u + 2u > encoded_size) return false;
-        while (output + 2 <= destination_size) {
-            destination[output++] = encoded[4];
-            destination[output++] = encoded[5];
+        /* Repeated 2-byte pattern: entries of (count u16, pattern[2]),
+           possibly several until the sector is full (Dunfield TD0 notes). */
+        while (output < destination_size) {
+            uint16_t count;
+            if (source + 4 > encoded_size) return false;
+            count = dsk_read_u16(encoded + source);
+            if ((size_t)count * 2u > destination_size - output) return false;
+            for (uint16_t repeat = 0; repeat < count; ++repeat) {
+                destination[output++] = encoded[source + 2];
+                destination[output++] = encoded[source + 3];
+            }
+            source += 4;
         }
-        return count == destination_size / 2;
+        return true;
     }
     if (encoding != 2) return false;
+    /* RLE fragments: a zero code is followed by a 1-byte literal length;
+       any other code n is followed by a repeat count and a pattern of
+       2*n bytes. */
     while (output < destination_size) {
-        uint8_t count;
+        uint8_t code;
         if (source >= encoded_size) return false;
-        count = encoded[source++];
-        if (count == 0) {
-            uint16_t literal;
-            if (source + 2 > encoded_size) return false;
-            literal = dsk_read_u16(encoded + source);
-            source += 2;
+        code = encoded[source++];
+        if (code == 0) {
+            size_t literal;
+            if (source >= encoded_size) return false;
+            literal = encoded[source++];
             if (literal > destination_size - output || literal > encoded_size - source) return false;
             memcpy(destination + output, encoded + source, literal);
             source += literal;
             output += literal;
         } else {
-            const size_t pattern_size = (size_t)1u << (count & 7u);
-            uint16_t repeats;
-            if (source + 2 > encoded_size || pattern_size > destination_size - output) return false;
-            repeats = dsk_read_u16(encoded + source);
-            source += 2;
-            if (source + pattern_size > encoded_size ||
-                (size_t)repeats * pattern_size > destination_size - output) return false;
-            for (uint16_t repeat = 0; repeat < repeats; ++repeat) {
+            const size_t pattern_size = (size_t)code * 2u;
+            size_t repeats;
+            if (source >= encoded_size) return false;
+            repeats = encoded[source++];
+            if (pattern_size > encoded_size - source ||
+                repeats * pattern_size > destination_size - output) return false;
+            for (size_t repeat = 0; repeat < repeats; ++repeat) {
                 memcpy(destination + output, encoded + source, pattern_size);
                 output += pattern_size;
             }
@@ -347,19 +639,43 @@ static bool dsk_load_td0_data(
     size_t track_count = 0;
     DskTrack *tracks;
 
-    if (image->data_size < 12 || (data[0] != 'T' && data[0] != 't') || data[1] != 'D') {
+    if (image->data_size < 12 ||
+        !((data[0] == 'T' && data[1] == 'D') || (data[0] == 't' && data[1] == 'd'))) {
         snprintf(error_buffer, error_buffer_size, "File is not a TD0 image.");
         return false;
     }
     if (data[0] == 't') {
-        snprintf(error_buffer, error_buffer_size, "Advanced-compressed TD0 images are not supported yet.");
-        return false;
+        /* Decompress the payload after the 12-byte header and parse the
+           result as a plain TD0 image (image->data is owned by us). */
+        uint8_t *payload = NULL;
+        size_t payload_size = 0;
+        uint8_t *joined;
+        if (!td0_lzh_decompress(data + 12, image->data_size - 12,
+                                &payload, &payload_size)) {
+            snprintf(error_buffer, error_buffer_size, "TD0 compressed data is malformed.");
+            return false;
+        }
+        joined = (uint8_t *)malloc(12 + payload_size);
+        if (joined == NULL) {
+            free(payload);
+            snprintf(error_buffer, error_buffer_size, "Out of memory while decompressing TD0 image.");
+            return false;
+        }
+        memcpy(joined, data, 12);
+        joined[0] = 'T';
+        memcpy(joined + 12, payload, payload_size);
+        free(payload);
+        free(image->data);
+        image->data = joined;
+        image->data_size = 12 + payload_size;
+        data = image->data;
     }
     if ((data[7] & 0x80) != 0) {
-        if (offset + 4 > image->data_size) return false;
+        /* Comment block: crc u16 + length u16 + 6 timestamp bytes + data. */
+        if (offset + 10 > image->data_size) return false;
         const uint16_t comment_size = dsk_read_u16(data + offset + 2);
-        if ((size_t)comment_size + 4 > image->data_size - offset) return false;
-        offset += 4 + comment_size;
+        if ((size_t)comment_size > image->data_size - offset - 10) return false;
+        offset += 10 + comment_size;
     }
     while (offset + 4 <= image->data_size && data[offset] != 0xFF) {
         const uint8_t sectors = data[offset];
@@ -382,11 +698,14 @@ static bool dsk_load_td0_data(
                 return false;
             }
             offset += 6;
-            if ((flags & 0x12) == 0) {
+            /* A data block follows unless flags 0x10/0x20 are set (or the
+               size code is out of range); its length includes the
+               encoding byte, so advance 2 + encoded_size in total. */
+            if ((flags & 0x30) == 0 && size_code <= 6) {
                 if (offset + 3 > image->data_size) return false;
                 const uint16_t encoded_size = dsk_read_u16(data + offset);
-                if (encoded_size < 1 || offset + 3u + encoded_size > image->data_size) return false;
-                offset += 3u + encoded_size;
+                if (encoded_size < 1 || offset + 2u + encoded_size > image->data_size) return false;
+                offset += 2u + encoded_size;
             }
         }
     }
@@ -408,12 +727,19 @@ static bool dsk_load_td0_data(
     image->side_count = (uint8_t)(max_side + 1);
     image->track_slot_count = (size_t)image->cylinder_count * image->side_count;
     offset = 12;
-    if ((data[7] & 0x80) != 0) offset += 4 + dsk_read_u16(data + 14);
+    if ((data[7] & 0x80) != 0) {
+        if (offset + 10 > image->data_size) return false;
+        offset += 10 + dsk_read_u16(data + 14);
+    }
     while (offset + 4 <= image->data_size && data[offset] != 0xFF) {
         const uint8_t count = data[offset];
         const uint8_t cylinder = data[offset + 1];
         const uint8_t side = data[offset + 2] & 1;
         DskTrack *track = &tracks[(size_t)cylinder * image->side_count + side];
+        if (track->sectors != NULL) {
+            snprintf(error_buffer, error_buffer_size, "TD0 duplicate track %u/%u.", cylinder, side);
+            return false;
+        }
         track->c = cylinder; track->h = side; track->sector_count = count;
         track->sectors = count ? (DskSector *)calloc(count, sizeof(*track->sectors)) : NULL;
         if (count != 0 && track->sectors == NULL) {
@@ -432,15 +758,17 @@ static bool dsk_load_td0_data(
             DskSector *sector = &track->sectors[i];
             sector->c = header[0]; sector->h = header[1]; sector->r = header[2]; sector->n = header[3];
             sector->size = size; sector->stored_size = size;
+            sector->st1 = (flags & 0x02) != 0 ? 0x20 : 0; /* CRC error */
+            sector->st2 = (flags & 0x04) != 0 ? 0x40 : 0; /* deleted DAM */
             offset += 6;
-            if ((flags & 0x12) == 0 && size != 0) {
+            if ((flags & 0x30) == 0 && header[3] <= 6 && size != 0) {
                 if (offset + 3 > image->data_size) {
                     snprintf(error_buffer, error_buffer_size, "TD0 sector data is truncated.");
                     return false;
                 }
                 const uint16_t encoded_size = dsk_read_u16(data + offset);
                 const uint8_t encoding = data[offset + 2];
-                if (encoded_size < 1 || offset + 3u + encoded_size > image->data_size) {
+                if (encoded_size < 1 || offset + 2u + encoded_size > image->data_size) {
                     snprintf(error_buffer, error_buffer_size, "TD0 sector data is malformed.");
                     return false;
                 }
@@ -449,8 +777,14 @@ static bool dsk_load_td0_data(
                     free(decoded); snprintf(error_buffer, error_buffer_size, "TD0 sector data is malformed."); return false;
                 }
                 sector->data = decoded;
+                if (image->owned_sector_count >=
+                    (size_t)(max_cylinder + 1) * (max_side + 1) * 64u) {
+                    free(decoded);
+                    snprintf(error_buffer, error_buffer_size, "TD0 decoded sector count exceeds its geometry.");
+                    return false;
+                }
                 image->owned_sector_data[image->owned_sector_count++] = decoded;
-                offset += 3 + encoded_size;
+                offset += 2 + encoded_size;
             }
         }
     }
@@ -562,6 +896,11 @@ static bool dsk_load_scl_data(
         return false;
     }
     file_count = data[8];
+    if (file_count > 128) {
+        /* A TR-DOS directory holds 128 entries (track 0, sectors 0-7). */
+        snprintf(error_buffer, error_buffer_size, "SCL image has more than 128 files.");
+        return false;
+    }
     if (directory_offset + ((size_t)file_count * 14u) > data_size) {
         snprintf(error_buffer, error_buffer_size, "SCL directory is truncated.");
         return false;
@@ -585,11 +924,28 @@ static bool dsk_load_scl_data(
             return false;
         }
         memcpy(entry, source, 14);
-        entry[14] = (uint8_t)(next_sector % 16u + 1u);
+        entry[14] = (uint8_t)(next_sector % 16u);
         entry[15] = (uint8_t)(next_sector / 16u);
         memcpy(trd + disk_offset, data + data_offset, file_bytes);
         next_sector += source[13];
         data_offset += file_bytes;
+    }
+    {
+        /* Disk-info sector (track 0, sector 8): first free sector/track,
+           disk type 0x16 (80 tracks, double-sided), file count, free
+           sector count and the TR-DOS ID marker. Without it TR-DOS
+           reports a blank/unformatted disk. */
+        uint8_t *info = trd + 0x800;
+        const uint32_t free_sectors =
+            (uint32_t)(TRD_IMAGE_SIZE / 256u) - (uint32_t)next_sector;
+        info[225] = (uint8_t)(next_sector % 16u);
+        info[226] = (uint8_t)(next_sector / 16u);
+        info[227] = 0x16;
+        info[228] = file_count;
+        info[229] = (uint8_t)(free_sectors & 0xFFu);
+        info[230] = (uint8_t)((free_sectors >> 8) & 0xFFu);
+        info[231] = 0x10;
+        memset(info + 233, 0x20, 9);
     }
     if (!dsk_load_data_ordered(image, trd, TRD_IMAGE_SIZE, error_buffer, error_buffer_size, false)) {
         free(trd);
@@ -686,10 +1042,11 @@ static DskTrack *dsk_find_track(DskImage *image, uint8_t c, uint8_t h) {
 }
 
 /*
-    c and h select the physical track under the head.  The controller has
-    already matched the command's full C/H/R/N against the ID fields on that
-    track, so only R and N are needed to pick the sector here; the ID C/H of
-    protected sectors may legitimately differ from the physical position.
+    c and h select the physical track under the head, and the WD1772
+    Type II search then compares the ID field's C byte against the Track
+    register and its R byte against the Sector register (the ID H byte is
+    not compared), so match C/R/N here. (Loaders that synthesize IDs set
+    them equal to the physical position.)
 */
 static DskSector *dsk_find_sector(
     DskImage *image,
@@ -704,7 +1061,8 @@ static DskSector *dsk_find_sector(
     }
     for (uint8_t index = 0; index < track->sector_count; ++index) {
         DskSector *sector = &track->sectors[index];
-        if (sector->r == r && (sector->n == n || n == 0xFF)) {
+        if (sector->c == c && sector->r == r &&
+            (sector->n == n || n == 0xFF)) {
             return sector;
         }
     }
@@ -741,8 +1099,9 @@ static bool dsk_parse_owned_data(
     if (image->data_size >= 16 && memcmp(image->data, "UDI!", 4) == 0) {
         return dsk_load_udi_standard(image, error_buffer, error_buffer_size);
     }
-    if (image->data_size >= 12 && image->data[1] == 'D' &&
-        (image->data[0] == 'T' || image->data[0] == 't')) {
+    if (image->data_size >= 12 &&
+        ((image->data[0] == 'T' && image->data[1] == 'D') ||
+         (image->data[0] == 't' && image->data[1] == 'd'))) {
         return dsk_load_td0_data(image, error_buffer, error_buffer_size);
     }
     if (image->data_size < DSK_HEADER_SIZE) {

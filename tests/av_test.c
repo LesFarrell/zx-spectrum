@@ -1,4 +1,5 @@
 #include <math.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -102,6 +103,66 @@ static void test_classic_flash_load(void)
     tape_discard(&tape);
 }
 
+static bool read_rom(const char *path, uint8_t *data, size_t size)
+{
+    FILE *file = fopen(path, "rb");
+    if (!file) return false;
+    const bool ok = fread(data, 1, size, file) == size && fgetc(file) == EOF && !ferror(file);
+    fclose(file);
+    return ok;
+}
+
+static void test_machine_roms(void)
+{
+    static Spectrum spec;
+    static NextMachine next;
+    static const struct {
+        SpectrumModel model;
+        const char *first, *second;
+        unsigned banks;
+    } machines[] = {
+        {SPECTRUM_MODEL_48K, "src/roms/48.rom", NULL, 1},
+        {SPECTRUM_MODEL_128K, "src/roms/128.rom", NULL, 2},
+        {SPECTRUM_MODEL_PLUS2, "src/roms/plus2.rom", NULL, 2},
+        {SPECTRUM_MODEL_PLUS2A, "src/roms/plus2a.rom", NULL, 4},
+        {SPECTRUM_MODEL_PLUS3, "src/roms/plus3.rom", NULL, 4},
+        {SPECTRUM_MODEL_PENTAGON, "src/roms/128p-0.rom", "src/roms/128p-1.rom", 2}
+    };
+    char error[256];
+    for (size_t i = 0; i < sizeof(machines) / sizeof(machines[0]); ++i) {
+        spectrum_init(&spec, machines[i].model);
+        if (!spectrum_load_roms(&spec, machines[i].first, machines[i].second, error, sizeof(error))) {
+            fprintf(stderr, "%s\n", error);
+            CHECK(false);
+            continue;
+        }
+        for (unsigned bank = 0; bank < machines[i].banks; ++bank) {
+            CHECK(spec.rom_loaded[bank]);
+            CHECK(memcmp(spec.machine.rom[bank], spec.rom[bank], 0x4000) == 0);
+        }
+        spectrum_exec_ticks(&spec, 1024);
+        CHECK(spec.machine.frame_tstate == 1024);
+    }
+    CHECK(spectrum_load_beta_rom(&spec, "src/roms/trdos.rom", error, sizeof(error)));
+    CHECK(spec.beta_rom_loaded);
+
+    static uint8_t rom[NEXT_ROM_SIZE], divmmc[NEXT_BOOT_ROM_SIZE], loader[NEXT_BOOT_ROM_SIZE];
+    CHECK(read_rom("src/roms/next/enNextZX.rom", rom, sizeof(rom)));
+    CHECK(read_rom("src/roms/next/enNxtmmc.rom", divmmc, sizeof(divmmc)));
+    CHECK(read_rom("src/roms/next/tbblue_loader.rom", loader, sizeof(loader)));
+    if (!next_machine_init(&next, error, sizeof(error))) {
+        CHECK(false);
+        return;
+    }
+    CHECK(!next_machine_load_rom_data(&next, rom, sizeof(rom) - 1, divmmc, sizeof(divmmc), error, sizeof(error)));
+    CHECK(next_machine_load_rom_data(&next, rom, sizeof(rom), divmmc, sizeof(divmmc), error, sizeof(error)));
+    CHECK(next_machine_load_loader_rom_data(&next, loader, sizeof(loader), error, sizeof(error)));
+    CHECK(next.loader_active && next_machine_read_memory(&next, 0) == loader[0]);
+    next_machine_exec_frame(&next);
+    CHECK(next.frame_count == 1);
+    next_machine_discard(&next);
+}
+
 static void test_snapshot_round_trips(void)
 {
     static Spectrum source, restored;
@@ -115,17 +176,28 @@ static void test_snapshot_round_trips(void)
         {"build/tests/roundtrip.z80", spectrum_save_snapshot_z80_file, spectrum_load_snapshot_z80_data},
         {"build/tests/roundtrip.szx", spectrum_save_snapshot_szx_file, spectrum_load_snapshot_szx_data}
     };
-    for (unsigned model = 0; model < 2; ++model) {
-        const SpectrumModel type = model == 0 ? SPECTRUM_MODEL_48K : SPECTRUM_MODEL_128K;
-        const char *rom = model == 0 ? "src/roms/48.rom" : "src/roms/128.rom";
+    const SpectrumModel models[] = {SPECTRUM_MODEL_48K, SPECTRUM_MODEL_128K,
+                                    SPECTRUM_MODEL_PENTAGON, SPECTRUM_MODEL_PLUS2A,
+                                    SPECTRUM_MODEL_PLUS3};
+    for (unsigned model = 0; model < sizeof(models) / sizeof(models[0]); ++model) {
+        const SpectrumModel type = models[model];
+        const char *rom = type == SPECTRUM_MODEL_PENTAGON ? "src/roms/128p-0.rom" :
+            type == SPECTRUM_MODEL_PLUS2A ? "src/roms/plus2a.rom" :
+            type == SPECTRUM_MODEL_PLUS3 ? "src/roms/plus3.rom" :
+            model == 0 ? "src/roms/48.rom" : "src/roms/128.rom";
+        const char *second = type == SPECTRUM_MODEL_PENTAGON ? "src/roms/128p-1.rom" : NULL;
         char error[256];
         spectrum_init(&source, type);
         spectrum_init(&restored, type);
-        if (!spectrum_load_roms(&source, rom, NULL, error, sizeof(error)) ||
-            !spectrum_load_roms(&restored, rom, NULL, error, sizeof(error))) {
+        if (!spectrum_load_roms(&source, rom, second, error, sizeof(error)) ||
+            !spectrum_load_roms(&restored, rom, second, error, sizeof(error))) {
             fprintf(stderr, "%s\n", error);
             CHECK(false);
             return;
+        }
+        if (type == SPECTRUM_MODEL_PENTAGON) {
+            CHECK(source.machine.pentagon);
+            zx_exec_ticks(&source.machine, 71500);
         }
         source.machine.cpu.sp = 0xB000;
         source.machine.cpu.bc = 0x1234;
@@ -134,6 +206,8 @@ static void test_snapshot_round_trips(void)
         mem_wr(&source.machine.mem, 0xA000, 0xA5);
         source.machine.pins = z80_prefetch(&source.machine.cpu, 0x9000);
         for (size_t i = 0; i < sizeof(formats) / sizeof(formats[0]); ++i) {
+            if (i == 0 && (type == SPECTRUM_MODEL_PLUS2A || type == SPECTRUM_MODEL_PLUS3))
+                continue; /* SNA cannot store +2A/+3 paging */
             if (!formats[i].save(&source, formats[i].path, error, sizeof(error))) {
                 fprintf(stderr, "%s\n", error);
                 CHECK(false);
@@ -146,6 +220,18 @@ static void test_snapshot_round_trips(void)
                 CHECK(size < sizeof(data) && feof(file));
                 fclose(file);
                 if (formats[i].load(&restored, data, size, error, sizeof(error))) {
+                    if (type == SPECTRUM_MODEL_PENTAGON) {
+                        CHECK(restored.machine.pentagon);
+                        if (i == 1) CHECK(data[34] == 9);
+                        if (i == 2) {
+                            /* SZX capture advances a copy to the next instruction boundary. */
+                            const uint8_t *time = data + 8 + 8 + 29;
+                            const uint32_t saved = time[0] | ((uint32_t)time[1] << 8) |
+                                ((uint32_t)time[2] << 16) | ((uint32_t)time[3] << 24);
+                            CHECK(data[6] == 7 && saved >= 71500 && saved < 71680);
+                            CHECK(restored.machine.frame_tstate == saved);
+                        }
+                    }
                     CHECK(restored.machine.cpu.sp == 0xB000);
                     CHECK(restored.machine.cpu.bc == 0x1234);
                     CHECK(restored.machine.border_color == 5);
@@ -340,6 +426,154 @@ static void capture_ticks(void *user_data, uint64_t pins)
         ++timing->irq_ticks;
 }
 
+static void drive_pi_frame(NextMachine *next, uint8_t data, bool parity)
+{
+    /* 8E1, GPIO14, divisor 240. Drive the pin for exactly 30 ticks per bit. */
+    const unsigned frame = (data << 1) | ((unsigned)parity << 9) | (1u << 10);
+    for (unsigned i = 0; i < 11; ++i) {
+        next_machine_set_pi_inputs(next, 1u << 14, ((frame >> i) & 1) << 14);
+        next->tape_ticks += 30;
+    }
+}
+
+static uint8_t pi_spi_loopback(void *user_data, unsigned chip, uint8_t data)
+{
+    uint8_t *latch = user_data;
+    const uint8_t previous = latch[chip];
+    latch[chip] = data;
+    return previous;
+}
+
+static void test_next_serial_hardware(void)
+{
+    static NextMachine next;
+    char error[128];
+    if (!next_machine_init(&next, error, sizeof(error))) {
+        CHECK(false);
+        return;
+    }
+    next_machine_set_host_networking(&next, true);
+    for (unsigned clock = 0; clock < 8; ++clock) {
+        for (unsigned uart = 0; uart < 2; ++uart) {
+            next_machine_reset(&next);
+            next_machine_write_nextreg(&next, 0x11, (uint8_t)clock);
+            next_machine_write_port(&next, 0x153B, (uint8_t)(uart << 6));
+            next_machine_write_port(&next, 0x143B, 0x81);
+            next_machine_write_port(&next, 0x143B, 112);
+            next_machine_write_port(&next, 0x133B, 'A');
+            next.tape_ticks += 299;
+            CHECK(!(next_machine_read_port(&next, 0x133B) & 16));
+            ++next.tape_ticks;
+            CHECK(next_machine_read_port(&next, 0x133B) & 16);
+            next_machine_write_port(&next, 0x163B, 0x98);
+            next_machine_write_port(&next, 0x133B, 'X');
+            CHECK(next_machine_read_port(&next, 0x163B) == 0x98);
+            CHECK(next_machine_read_port(&next, 0x133B) == 16);
+        }
+    }
+
+    next_machine_reset(&next);
+    CHECK(next_machine_read_nextreg(&next, 0x98) == 255);
+    next_machine_write_nextreg(&next, 0x98, 0);
+    CHECK(next_machine_read_nextreg(&next, 0x98) == 255);
+    next_machine_write_nextreg(&next, 0x90, 255);
+    CHECK(next_machine_read_nextreg(&next, 0x90) == 252);
+    CHECK(next_machine_read_nextreg(&next, 0x98) == 3);
+    next_machine_write_nextreg(&next, 0x93, 255);
+    CHECK(next_machine_read_nextreg(&next, 0x93) == 15);
+    next_machine_write_nextreg(&next, 0xA0, 9);
+    next_machine_write_port(&next, 0x103B, 0);
+    CHECK(!(next_machine_read_nextreg(&next, 0x98) & 8));
+    next_machine_write_port(&next, 0x103B, 1);
+    next_machine_set_pi_inputs(&next, 4, 0);
+    CHECK(!(next_machine_read_port(&next, 0x113B) & 1));
+    next_machine_set_pi_inputs(&next, 4, 4);
+    CHECK(next_machine_read_port(&next, 0x113B) & 1);
+    uint8_t latch[2] = {0};
+    next.pi_spi_exchange = pi_spi_loopback;
+    next.pi_spi_user_data = latch;
+    next_machine_write_port(&next, 0xE7, 0xFB);
+    CHECK(!(next_machine_read_nextreg(&next, 0x99) & 1));
+    next_machine_write_port(&next, 0xEB, 0xAA);
+    next_machine_write_port(&next, 0xE7, 0xF7);
+    CHECK(!(next_machine_read_nextreg(&next, 0x98) & 0x80));
+    next_machine_write_port(&next, 0xEB, 0x55);
+    CHECK(next_machine_read_port(&next, 0xEB) == 0x55);
+    next_machine_write_port(&next, 0xE7, 0xFB);
+    CHECK(next_machine_read_port(&next, 0xEB) == 0xAA);
+    next_machine_write_port(&next, 0xE7, 0xFF);
+    next_machine_write_nextreg(&next, 0xA0, 0x30);
+    next_machine_write_port(&next, 0x153B, 0x40);
+    next_machine_write_port(&next, 0x143B, 0x81);
+    next_machine_write_port(&next, 0x143B, 112);
+    next_machine_write_port(&next, 0x163B, 0x1C);
+    drive_pi_frame(&next, 0xA5, true);
+    CHECK(next_machine_read_port(&next, 0x133B) == 0x50);
+    CHECK(next_machine_read_port(&next, 0x133B) == 0x10);
+    drive_pi_frame(&next, 0xA5, false);
+    CHECK(next_machine_read_port(&next, 0x133B) == 0x31);
+    CHECK(next_machine_read_port(&next, 0x143B) == 0xA5);
+    next_machine_set_pi_inputs(&next, 1u << 14, 0);
+    next.tape_ticks += 599;
+    CHECK(!(next_machine_read_port(&next, 0x133B) & 128));
+    ++next.tape_ticks;
+    CHECK(next_machine_read_port(&next, 0x133B) & 128);
+    next_machine_set_pi_inputs(&next, 1u << 14, 1u << 14);
+    CHECK(!(next_machine_read_port(&next, 0x133B) & 128));
+    next_machine_write_port(&next, 0x163B, 0x58);
+    CHECK((next_machine_read_nextreg(&next, 0x99) & 0xC0) == 0x40);
+    next_machine_write_nextreg(&next, 0xA0, 0x20);
+    CHECK((next_machine_read_nextreg(&next, 0x99) & 0xC0) == 0x80);
+    next_machine_write_port(&next, 0x163B, 0x38);
+    next_machine_set_pi_inputs(&next, 1u << 17, 1u << 17);
+    next_machine_write_port(&next, 0x133B, 0x55);
+    next.tape_ticks += 500;
+    CHECK(!(next_machine_read_port(&next, 0x133B) & 16));
+    next_machine_set_pi_inputs(&next, 1u << 17, 0);
+    next.tape_ticks += 300;
+    CHECK(next_machine_read_port(&next, 0x133B) & 16);
+
+    next_machine_write_nextreg(&next, 0xA8, 0xFF);
+    next_machine_write_nextreg(&next, 0xA9, 0);
+    CHECK(next_machine_read_nextreg(&next, 0xA8) == 1);
+    CHECK(next_machine_read_nextreg(&next, 0xA9) == 4);
+    /* Release ESP reset with GPIO0 low. Check ROM auto-baud sync and ID. */
+    next_machine_write_nextreg(&next, 2, 0x80);
+    next_machine_write_nextreg(&next, 2, 0);
+    next_machine_write_port(&next, 0x153B, 0);
+    next_machine_write_port(&next, 0x143B, 0x81);
+    next_machine_write_port(&next, 0x143B, 112);
+    uint8_t sync[46] = {0xC0, 0, 8, 36, 0, 0, 0, 0, 0, 7, 7, 0x12, 0x20};
+    memset(sync + 13, 0x55, 32);
+    sync[45] = 0xC0;
+    for (size_t i = 0; i < sizeof(sync); ++i) next_machine_write_port(&next, 0x133B, sync[i]);
+    next.tape_ticks += 300 * sizeof(sync);
+    CHECK(next_machine_read_port(&next, 0x133B) == 16);
+    next.tape_ticks += 300 * 96;
+    const uint8_t reply[] = {0xC0, 1, 8, 2, 0, 7, 7, 0x12, 0x20, 0, 0, 0xC0};
+    for (unsigned i = 0; i < 96; ++i)
+        CHECK(next_machine_read_port(&next, 0x143B) == reply[i % sizeof(reply)]);
+    const uint8_t id[] = {0xC0, 0, 10, 4, 0, 0, 0, 0, 0, 0, 0x10, 0, 0x40, 0xC0};
+    for (size_t i = 0; i < sizeof(id); ++i) next_machine_write_port(&next, 0x133B, id[i]);
+    next.tape_ticks += 300 * sizeof(id);
+    CHECK(next_machine_read_port(&next, 0x133B) == 16);
+    next.tape_ticks += 300 * 13;
+    const uint8_t id_reply[] = {0xC0, 1, 10, 2, 0, 1, 0xC1, 0xF0, 0xFF, 0, 0, 0xC0};
+    for (size_t i = 0; i < sizeof(id_reply); ++i)
+        CHECK(next_machine_read_port(&next, 0x143B) == id_reply[i]);
+    next_machine_write_nextreg(&next, 2, 1);
+    CHECK(next_machine_read_nextreg(&next, 0xA0) == 0);
+    CHECK(next_machine_read_nextreg(&next, 0xA9) == 5);
+    next_machine_write_nextreg(&next, 2, 0x80);
+    next_machine_write_port(&next, 0x153B, 0);
+    next_machine_write_port(&next, 0x133B, 'A');
+    CHECK(next_machine_read_port(&next, 0x133B) == 16);
+    next_machine_write_nextreg(&next, 2, 0);
+    next_machine_write_port(&next, 0x133B, 'A');
+    CHECK(!(next_machine_read_port(&next, 0x133B) & 16));
+    next_machine_discard(&next);
+}
+
 static void test_next_av(void)
 {
     static NextMachine next;
@@ -349,6 +583,44 @@ static void test_next_av(void)
         ++failures;
         return;
     }
+
+    next_machine_write_nextreg(&next, 3, 0x92);
+    next_machine_write_nextreg(&next, 3, 0xC3);
+    CHECK(!next.config_mode && next_machine_read_nextreg(&next, 3) == 0x42);
+    next_machine_write_nextreg(&next, 3, 7);
+    CHECK(!next.config_mode && next_machine_read_nextreg(&next, 3) == 0x42);
+    next_machine_write_nextreg(&next, 3, 8);
+    next_machine_write_nextreg(&next, 3, 0xA0);
+    CHECK(next_machine_read_nextreg(&next, 3) == 0x4A);
+    next_machine_write_nextreg(&next, 3, 8);
+    next_machine_write_nextreg(&next, 3, 0xA0);
+    next_machine_write_port(&next, 0x3FFD, 3);
+    CHECK(next.port_7ffd == 3);
+    next_machine_write_port(&next, 0x1FFD, 4);
+    CHECK(next.port_1ffd == 4 && next.port_7ffd == 3);
+    next_machine_write_nextreg(&next, 3, 0xB0);
+    next_machine_write_port(&next, 0x3FFD, 6);
+    CHECK(next.port_7ffd == 3);
+    next_machine_write_port(&next, 0x7FFD, 5);
+    CHECK(next.port_7ffd == 5);
+    next_machine_write_nextreg(&next, 0x82, 0);
+    next_machine_write_port(&next, 0x7FFD, 0x26);
+    next_machine_write_port(&next, 0x1FFD, 1);
+    next_machine_write_port(&next, 0xDFFD, 1);
+    CHECK(next.port_7ffd == 5 && next.port_1ffd == 4 && !next.port_dffd && !next.paging_locked);
+    for (unsigned mode = 1; mode <= 4; ++mode) {
+        next_machine_reset(&next);
+        next_machine_write_nextreg(&next, 3, (uint8_t)(0x82 | (mode << 4)));
+        next_machine_write_nextreg(&next, 0x82, 0xFD);
+        next_machine_write_port(&next, 0x7FFD, 0x27);
+        CHECK(!next.port_7ffd && !next.paging_locked);
+        next_machine_write_nextreg(&next, 0x82, 0xFF);
+        next_machine_write_port(&next, 0x7FFD, 0x27);
+        CHECK(next.port_7ffd == 0x27 && next.paging_locked);
+        next_machine_write_port(&next, 0x7FFD, 0);
+        CHECK(next.port_7ffd == 0x27);
+    }
+    next_machine_reset(&next);
 
     uint8_t *screen = next.ram + 5 * NEXT_NEX_BANK_SIZE;
     screen[0] = 0x20;
@@ -665,9 +937,14 @@ static void test_next_divmmc_automap_exit(void)
     next.rom[0x0050] = 0x3E; /* LD A, 0x11 in the system ROM. */
     next.rom[0x0051] = 0x11;
     next.rom[0x0052] = 0x76;
+    next.rom[0x0053] = 0x18; /* JR $: a frame interrupt ends HALT even with
+                                IFF1 clear (it is not taken), so park here. */
+    next.rom[0x0054] = 0xFE;
     next.divmmc_rom[0x0050] = 0x3E; /* LD A, 0x22 in the divMMC ROM. */
     next.divmmc_rom[0x0051] = 0x22;
     next.divmmc_rom[0x0052] = 0x76;
+    next.divmmc_rom[0x0053] = 0x18;
+    next.divmmc_rom[0x0054] = 0xFE;
     next.divmmc_rom[0x1FF9] = 0xC9; /* RET from the divMMC exit window. */
     for (unsigned exit_enabled = 0; exit_enabled <= 1; ++exit_enabled) {
         next.divmmc_automap = true;
@@ -698,18 +975,45 @@ static void test_next_input_ports(void)
     CHECK(next_machine_read_port(&next, 0xFBDF) == 253);
     CHECK(next_machine_read_port(&next, 0xFFDF) == 5);
     CHECK(next_machine_read_port(&next, 0xFADF) == 0xFD);
-    CHECK(next_machine_read_port(&next, 0xFADF) == 0x0D);
+    CHECK(next_machine_read_port(&next, 0xFADF) == 0xFD); /* wheel is cumulative */
     next_machine_write_nextreg(&next, 0x0A, 0x19);
-    CHECK(next_machine_read_port(&next, 0xFADF) == 0x0E);
+    CHECK(next_machine_read_port(&next, 0xFADF) == 0xFE);
 
     next_machine_set_joystick_mask(&next, 0, 0x81);
     next_machine_set_joystick_mask(&next, 1, 0x64);
     next_machine_write_nextreg(&next, 0x05, 0x43);
-    CHECK(next_machine_read_port(&next, 0x001F) == 1);
+    CHECK(next_machine_read_port(&next, 0x001F) == 1); /* Next Kempston ports read active-high. */
     CHECK(next_machine_read_port(&next, 0x0037) == 0x24);
     next_machine_write_nextreg(&next, 0x05, 0x6B);
     CHECK(next_machine_read_port(&next, 0x001F) == 0x81);
     CHECK(next_machine_read_port(&next, 0x0037) == 0x64);
+    /* $0B I/O mode exposes raw pins only: MD A/START bits read clear. */
+    next_machine_write_nextreg(&next, 0x0B, 0xFF);
+    CHECK(next_machine_read_nextreg(&next, 0x0B) == 0xB1);
+    CHECK(next_machine_read_port(&next, 0x001F) == 0x01);
+    CHECK(next_machine_read_port(&next, 0x0037) == 0x24);
+    next_machine_write_nextreg(&next, 0x0B, 0x01);
+    CHECK(next_machine_read_port(&next, 0x001F) == 0x81);
+    /* $DF aliases joystick 1 only with the mouse disabled (bit 13 clear)
+       and the $DF DAC/alias enable (bit 23) set. */
+    CHECK(next_machine_read_port(&next, 0x00DF) == 0xFF);
+    next_machine_write_nextreg(&next, 0x83, 0xDF);
+    CHECK(next_machine_read_port(&next, 0x00DF) == 0x81);
+    next_machine_write_nextreg(&next, 0x84, 0x7F);
+    CHECK(next_machine_read_port(&next, 0x00DF) == 0xFF);
+    next_machine_write_nextreg(&next, 0x84, 0xFF);
+    next_machine_write_nextreg(&next, 0x83, 0xFF);
+    /* Mode 111 is per-stick user-defined keys, stored and read back
+       verbatim (pin I/O mode is $0B). Here joy1=111 UDK, joy2=010
+       Cursor, so neither joystick port is decoded and both read 0xFF,
+       while the Cursor stick still generates its keys (down = '6'). */
+    next_machine_write_nextreg(&next, 0x05, 0xED);
+    CHECK(next_machine_read_nextreg(&next, 0x05) == 0xED);
+    CHECK(next_machine_read_port(&next, 0x001F) == 0xFF);
+    CHECK(next_machine_read_port(&next, 0x0037) == 0xFF);
+    CHECK((next_machine_read_port(&next, 0xEFFE) & 0x10) == 0);
+    next_machine_write_nextreg(&next, 0x05, 0x63); /* joy1=Kempston1, joy2=MD2 */
+    CHECK(next_machine_read_port(&next, 0x001F) == 1);
     next_machine_write_nextreg(&next, 0x05, 0x71);
     CHECK((next_machine_read_port(&next, 0xEFFE) & 4) == 0); /* Sinclair 1 down is 8. */
     next_machine_write_nextreg(&next, 0x05, 0xF9);
@@ -717,6 +1021,17 @@ static void test_next_input_ports(void)
     next_machine_write_nextreg(&next, 0x29, 0);
     next_machine_write_nextreg(&next, 0x2B, 0x08); /* Right presses A. */
     CHECK((next_machine_read_port(&next, 0xFDFE) & 1) == 0);
+    /* $0B I/O mode also suppresses keyboard-type joystick readings. */
+    next_machine_write_nextreg(&next, 0x05, 0x71);
+    CHECK((next_machine_read_port(&next, 0xEFFE) & 4) == 0);
+    next_machine_write_nextreg(&next, 0x0B, 0x81);
+    CHECK((next_machine_read_port(&next, 0xEFFE) & 4) != 0);
+    next_machine_write_nextreg(&next, 0x0B, 0x01);
+    CHECK((next_machine_read_port(&next, 0xEFFE) & 4) == 0);
+    /* $B2 order is X,Z,Y,MODE per pad (FPGA JOY(10:8) & JOY(11)). */
+    next_machine_set_joystick_mask(&next, 0, 1u << 10); /* left X */
+    next_machine_set_joystick_mask(&next, 1, 1u << 11); /* right MODE */
+    CHECK(next_machine_read_nextreg(&next, 0xB2) == 0x18);
     next_machine_discard(&next);
 }
 
@@ -729,7 +1044,11 @@ static void test_next_ctc(void)
         return;
     }
     next_machine_write_memory(&next, 0x8000, 0x76); /* HALT */
-    next_machine_write_memory(&next, 0x8001, 0x76);
+    next_machine_write_memory(&next, 0x8001, 0x76); /* HALT */
+    next_machine_write_memory(&next, 0x8002, 0x18); /* JR -3 back to HALT: the
+        CTC interrupt ends HALT even after RETI clears IFF1, so park here
+        instead of sliding through the zero-filled RAM after the HALTs. */
+    next_machine_write_memory(&next, 0x8003, 0xFD);
     next_machine_write_memory(&next, 0x8100, 0x34); /* INC (HL) */
     next_machine_write_memory(&next, 0x8101, 0xED); /* RETI */
     next_machine_write_memory(&next, 0x8102, 0x4D);
@@ -767,6 +1086,28 @@ static void next_dma_program(NextMachine *next, uint16_t port,
 {
     for (size_t i = 0; i < count; ++i)
         next_machine_write_port(next, port, commands[i]);
+}
+
+/* Copper $63 16-bit writes: MSB first, committed atomically on the
+   second write, pointer auto-incrementing per write. */
+static void test_next_copper_data16(void)
+{
+    static NextMachine next;
+    char error[256];
+    if (!next_machine_init(&next, error, sizeof(error))) {
+        CHECK(false);
+        return;
+    }
+    next_machine_write_nextreg(&next, 0x61, 0);
+    next_machine_write_nextreg(&next, 0x62, 0);
+    next_machine_write_nextreg(&next, 0x63, 0x14); /* MOVE $14 */
+    next_machine_write_nextreg(&next, 0x63, 0x42); /* value 0x42 */
+    next_machine_write_nextreg(&next, 0x63, 0x00); /* NOOP */
+    next_machine_write_nextreg(&next, 0x63, 0x00);
+    next_machine_write_nextreg(&next, 0x62, 0x40); /* start from zero */
+    next_machine_exec_frame(&next);
+    CHECK(next_machine_read_nextreg(&next, 0x14) == 0x42);
+    next_machine_discard(&next);
 }
 
 static void test_next_blitter(void)
@@ -1250,18 +1591,68 @@ static void test_next_bus_io(void)
     next_machine_discard(&next);
 }
 
+static void test_next_state(void)
+{
+    static NextMachine a, b;
+    char error[256];
+    NextState *state = malloc(next_state_size());
+    CHECK(state && next_machine_init(&a, error, sizeof(error)) &&
+          next_machine_init(&b, error, sizeof(error)));
+    if (state && a.initialized && b.initialized)
+    {
+        next_machine_exec_frame(&a);
+        a.ram[NEXT_RAM_SIZE - 1] = 83;
+        next_machine_key_down(&a, 'a');
+        a.sprites.pattern[1234] = 91;
+        a.copper_state.program[71] = 0x8123;
+        a.sd_card.command_length = 2;
+        a.dma.cur_a = 1234;
+        next_machine_write_nextreg(&a, 0x55, 17);
+        CHECK(next_state_capture(&a, state));
+        uint32_t preview[50 * 40];
+        CHECK(next_state_thumbnail(state, preview));
+        CHECK(preview[0] == (a.framebuffer[3 * a.framebuffer_width + a.framebuffer_width / 100] | 0xff000000u));
+        b.sd_card.image_size++;
+        CHECK(!next_state_restore(&b, state));
+        b.sd_card.image_size--;
+        ((unsigned char *)state)[0] ^= 1;
+        CHECK(!next_state_thumbnail(state, preview));
+        CHECK(!next_state_restore(&b, state));
+        CHECK(next_state_capture(&a, state));
+        CHECK(next_state_restore(&b, state));
+        CHECK(kbd_test_lines(&b.keyboard, 0xff) == 0);
+        next_machine_key_up(&a, 'a');
+        CHECK(b.ram != a.ram && b.ram[NEXT_RAM_SIZE - 1] == 83);
+        CHECK(b.cpu.z80n_user_data == &b && b.cpu.pc == a.cpu.pc);
+        CHECK(b.sprites.pattern[1234] == 91 && b.copper_state.program[71] == 0x8123);
+        CHECK(b.sd_card.command_length == 2 && b.dma.cur_a == 1234 && b.mmu[5] == 17);
+        next_machine_exec_frame(&a);
+        next_machine_exec_frame(&b);
+        CHECK(a.ticks == b.ticks && a.cpu.pc == b.cpu.pc);
+        CHECK(!memcmp(a.framebuffer, b.framebuffer, a.framebuffer_width * 256 * sizeof(uint32_t)));
+        CHECK(!memcmp(a.ram, b.ram, NEXT_RAM_SIZE));
+    }
+    if (a.initialized) next_machine_discard(&a);
+    if (b.initialized) next_machine_discard(&b);
+    free(state);
+}
+
 int main(void)
 {
+    test_next_state();
     test_classic_flash_load();
+    test_machine_roms();
     test_snapshot_round_trips();
     test_classic_video();
     test_classic_live_fetch();
+    test_next_serial_hardware();
     test_next_av();
     test_next_peripheral_ports();
     test_next_nmi_button();
     test_next_divmmc_automap_exit();
     test_next_input_ports();
     test_next_ctc();
+    test_next_copper_data16();
     test_next_blitter();
     test_next_blitter_bus_handoff();
     test_next_sd_slot_persistence();

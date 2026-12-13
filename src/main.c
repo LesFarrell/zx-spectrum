@@ -1,5 +1,8 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <wincrypt.h>
+#include <io.h>
+#pragma comment(lib, "crypt32.lib")
 #include <commdlg.h>
 #include <commctrl.h>
 #include <mmsystem.h>
@@ -95,16 +98,25 @@ enum
     APP_MENU_SOUND_FULLER_AY = 1102,
     APP_MENU_SOUND_SPECDRUM = 1103,
     APP_MENU_SOUND_COVOX = 1104,
+    APP_MENU_SOUND_USPEECH = 1105,
     APP_MENU_TOOLS_ASSEMBLER = 1301,
     APP_MENU_TOOLS_DEBUGGER = 1302,
     APP_MENU_TOOLS_POKE = 1303,
     APP_MENU_HELP_CONTENTS = 1304,
+    APP_MENU_GRAPHICS = 1305,
+    APP_MENU_HARDWARE = 1306,
+    APP_MENU_QUICK_SAVE = 1307,
+    APP_MENU_QUICK_LOAD = 1308,
+    APP_MENU_SLOT = 1310,
+    APP_MENU_NEXT_AUTOSAVE = 1320,
+    APP_MENU_NEXT_RESUME = 1321,
     APP_MENU_MACHINE_48K = 1201,
     APP_MENU_MACHINE_128K = 1202,
     APP_MENU_MACHINE_PLUS3 = 1203,
     APP_MENU_MACHINE_PLUS2 = 1204,
     APP_MENU_MACHINE_PLUS2A = 1205,
     APP_MENU_MACHINE_NEXT = 1206,
+    APP_MENU_MACHINE_PENTAGON = 1207,
     APP_MENU_MACHINE_PAUSE = 1210,
     APP_MENU_MACHINE_SPEED_1X = 1211,
     APP_MENU_MACHINE_SPEED_2X = 1213,
@@ -237,7 +249,9 @@ typedef struct AudioState
     size_t ring_read;
     size_t ring_write;
     size_t ring_count;
-    unsigned decimation_phase;
+    float decimation_fraction;
+    float drift_drop_accum;
+    ULONGLONG next_open_retry_tick;
     bool enabled;
     bool muted;
 } AudioState;
@@ -341,6 +355,9 @@ typedef enum KeyboardJoystickPreset
 typedef struct RewindState
 {
     zx_t *snapshots;
+    NextState *next_states[APP_REWIND_SLOT_COUNT];
+    uint64_t writes[2];
+    bool is_next;
     uint32_t versions[APP_REWIND_SLOT_COUNT];
     SpectrumModel models[APP_REWIND_SLOT_COUNT];
     size_t next;
@@ -523,6 +540,7 @@ struct RomSelection
     SpectrumModel model;
     RomSet rom_48k;
     RomSet rom_128k;
+    RomSet rom_pentagon;
     RomSet rom_plus2;
     RomSet rom_plus2a;
     RomSet rom_plus3;
@@ -544,6 +562,8 @@ struct RomSelection
     bool has_didaktik_rom;
     char opus_rom[MAX_PATH];
     bool has_opus_rom;
+    char uspeech_rom[MAX_PATH];
+    bool has_uspeech_rom;
 };
 
 typedef struct AppTapeRecording
@@ -594,11 +614,18 @@ struct AppState
     AppTapeRecording tape_recording;
     AppIf1Serial if1_serial;
     bool next_sd_override;
+    bool next_sd_folder_backed;
+    char next_sd_folder[MAX_PATH];
+    char next_sd_image[MAX_PATH];
     TapePlayer tape;
     DskImage disk;
     DskImage disk2;
     MicrodriveBank microdrives;
     RewindState rewind;
+    unsigned quick_slot;
+    bool next_autosave;
+    HBITMAP slot_images[10];
+    HWND inspectors[2];
     DebugState debug;
     WINDOWPLACEMENT window_placement;
     LONG windowed_style;
@@ -622,6 +649,7 @@ struct AppState
     bool fuller_audio_enabled;
     bool specdrum_enabled;
     bool covox_enabled;
+    bool uspeech_enabled;
     bool multiface_enabled;
     bool host_networking_enabled;
     uint8_t mouse_x;
@@ -878,6 +906,7 @@ static bool app_read_file_all(
 static RomSet *app_rom_set_for_model(RomSelection *selection, SpectrumModel model);
 static const RomSet *app_rom_set_for_model_const(const RomSelection *selection, SpectrumModel model);
 static bool app_rom_set_is_available(const RomSet *set);
+static bool app_find_rom(char *out_path, size_t out_size, const char *filename);
 static void app_rom_set_set_paths(RomSet *set, const char *rom_a, const char *rom_b);
 static bool app_load_model_roms(
     AppState *app,
@@ -961,6 +990,7 @@ static void app_controller_init(AppState *app);
 static void app_controller_shutdown(AppState *app);
 static void app_controller_poll(AppState *app);
 static void app_audio_flush(AppState *app);
+static bool app_audio_init(AppState *app);
 static void app_release_all_keys(AppState *app);
 static bool app_debug_has_breakpoint(const AppState *app, uint16_t address);
 static void app_debug_refresh_points_list(AppState *app);
@@ -1220,6 +1250,18 @@ static HMENU app_create_menu(void)
 
     AppendMenuA(file_menu, MF_STRING, APP_MENU_FILE_OPEN_SNAPSHOT, "&Open Media or Snapshot...\tCtrl+O");
     AppendMenuA(file_menu, MF_STRING, APP_MENU_FILE_SAVE_SNAPSHOT, "&Save Snapshot...\tCtrl+S");
+    AppendMenuA(file_menu, MF_STRING, APP_MENU_QUICK_SAVE, "Next Quick Save\tF7");
+    AppendMenuA(file_menu, MF_STRING, APP_MENU_QUICK_LOAD, "Next Quick Load\tF8");
+    HMENU slots = CreatePopupMenu();
+    for (unsigned i = 0; i < 10; ++i)
+    {
+        char label[24];
+        snprintf(label, sizeof(label), "Slot %u", i + 1);
+        AppendMenuA(slots, MF_STRING, APP_MENU_SLOT + i, label);
+    }
+    AppendMenuA(file_menu, MF_POPUP, (UINT_PTR)slots, "Next Save Slot");
+    AppendMenuA(file_menu, MF_STRING, APP_MENU_NEXT_AUTOSAVE, "Save Next State on Exit");
+    AppendMenuA(file_menu, MF_STRING, APP_MENU_NEXT_RESUME, "Restore Next Exit State");
     AppendMenuA(file_menu, MF_STRING, APP_MENU_FILE_SAVE_SCREEN, "Save Sc&reen...");
     for (int recent = 0; recent < APP_RECENT_MEDIA_COUNT; ++recent)
     {
@@ -1315,6 +1357,7 @@ static HMENU app_create_menu(void)
     AppendMenuA(machine_menu, MF_STRING, APP_MENU_MACHINE_PLUS2A, "+2&A\tCtrl+5");
     AppendMenuA(machine_menu, MF_STRING, APP_MENU_MACHINE_PLUS3, "+&3\tCtrl+3");
     AppendMenuA(machine_menu, MF_STRING, APP_MENU_MACHINE_NEXT, "ZX Spectrum &Next\tCtrl+6");
+    AppendMenuA(machine_menu, MF_STRING, APP_MENU_MACHINE_PENTAGON, "&Pentagon 128K\tCtrl+7");
     AppendMenuA(machine_menu, MF_SEPARATOR, 0, NULL);
     AppendMenuA(machine_menu, MF_STRING, APP_MENU_MACHINE_PAUSE, "&Pause\tF2");
     AppendMenuA(machine_menu, MF_STRING, APP_MENU_FILE_RESET, "&Reset\tCtrl+R");
@@ -1354,8 +1397,11 @@ static HMENU app_create_menu(void)
     AppendMenuA(sound_menu, MF_STRING, APP_MENU_SOUND_FULLER_AY, "Fuller &AY (48K)");
     AppendMenuA(sound_menu, MF_STRING, APP_MENU_SOUND_SPECDRUM, "&SpecDrum DAC");
     AppendMenuA(sound_menu, MF_STRING, APP_MENU_SOUND_COVOX, "&Covox DAC");
+    AppendMenuA(sound_menu, MF_STRING, APP_MENU_SOUND_USPEECH, "Currah &uSpeech");
     AppendMenuA(tools_menu, MF_STRING, APP_MENU_TOOLS_ASSEMBLER, "&Assembler...\tCtrl+Shift+A");
     AppendMenuA(tools_menu, MF_STRING, APP_MENU_TOOLS_DEBUGGER, "&Debugger...\tCtrl+Shift+D");
+    AppendMenuA(tools_menu, MF_STRING, APP_MENU_GRAPHICS, "Next &Graphics Inspector\tCtrl+Shift+G");
+    AppendMenuA(tools_menu, MF_STRING, APP_MENU_HARDWARE, "Next &Hardware Inspector\tCtrl+Shift+H");
     AppendMenuA(tools_menu, MF_STRING, APP_MENU_TOOLS_POKE, "&Poke...\tCtrl+Shift+P");
     AppendMenuA(help_menu, MF_STRING, APP_MENU_HELP_CONTENTS, "Help &Contents\tF1");
     AppendMenuA(menu_bar, MF_POPUP, (UINT_PTR)file_menu, "&File");
@@ -1456,7 +1502,6 @@ static HMENU app_window_menu(HWND hwnd)
 /* Commands that act on the classic Spectrum only. They are greyed while the
    Next is active and their hotkeys are ignored. */
 static const UINT app_classic_only_commands[] = {
-    APP_MENU_FILE_SAVE_SNAPSHOT,
     APP_MENU_FILE_SAVE_SCREEN,
     APP_MENU_FILE_SAVE_PROGRAM_TAPE,
     APP_MENU_FILE_SAVE_RAM_TAPE,
@@ -1469,7 +1514,6 @@ static const UINT app_classic_only_commands[] = {
     APP_MENU_DISK2_OPEN,
     APP_MENU_DISK2_SAVE,
     APP_MENU_DISK2_EJECT,
-    APP_MENU_MACHINE_REWIND,
     APP_MENU_MACHINE_MULTIFACE,
     APP_MENU_MACHINE_MULTIFACE_NMI,
     APP_MENU_TOOLS_POKE};
@@ -1499,6 +1543,7 @@ static void app_update_sound_menu(HWND hwnd, const AppState *app)
     CheckMenuItem(menu, APP_MENU_SOUND_FULLER_AY, MF_BYCOMMAND | (app->fuller_audio_enabled ? MF_CHECKED : MF_UNCHECKED));
     CheckMenuItem(menu, APP_MENU_SOUND_SPECDRUM, MF_BYCOMMAND | (app->specdrum_enabled ? MF_CHECKED : MF_UNCHECKED));
     CheckMenuItem(menu, APP_MENU_SOUND_COVOX, MF_BYCOMMAND | (app->covox_enabled ? MF_CHECKED : MF_UNCHECKED));
+    CheckMenuItem(menu, APP_MENU_SOUND_USPEECH, MF_BYCOMMAND | (app->uspeech_enabled ? MF_CHECKED : MF_UNCHECKED));
 }
 
 static void app_update_disk_menu(HWND hwnd, bool inserted, bool writable)
@@ -1592,6 +1637,8 @@ static const char *app_model_name(SpectrumModel model)
         return "+2A";
     case SPECTRUM_MODEL_PLUS2:
         return "+2";
+    case SPECTRUM_MODEL_PENTAGON:
+        return "Pentagon 128K";
     case SPECTRUM_MODEL_128K:
         return "128K";
     case SPECTRUM_MODEL_48K:
@@ -1610,6 +1657,8 @@ static UINT app_model_menu_id(SpectrumModel model)
         return APP_MENU_MACHINE_PLUS2A;
     case SPECTRUM_MODEL_PLUS2:
         return APP_MENU_MACHINE_PLUS2;
+    case SPECTRUM_MODEL_PENTAGON:
+        return APP_MENU_MACHINE_PENTAGON;
     case SPECTRUM_MODEL_128K:
         return APP_MENU_MACHINE_128K;
     case SPECTRUM_MODEL_48K:
@@ -1628,6 +1677,8 @@ static const char *app_model_settings_value(SpectrumModel model)
         return "plus2a";
     case SPECTRUM_MODEL_PLUS2:
         return "plus2";
+    case SPECTRUM_MODEL_PENTAGON:
+        return "pentagon";
     case SPECTRUM_MODEL_128K:
         return "128";
     case SPECTRUM_MODEL_48K:
@@ -1687,10 +1738,19 @@ static void app_update_runtime_menu(HWND hwnd, const AppState *app)
     CheckMenuItem(menu, APP_MENU_MACHINE_SPEED_2X, MF_BYCOMMAND | (app->speed_multiplier == 2 ? MF_CHECKED : MF_UNCHECKED));
     CheckMenuItem(menu, APP_MENU_MACHINE_SPEED_4X, MF_BYCOMMAND | (app->speed_multiplier == 4 ? MF_CHECKED : MF_UNCHECKED));
     CheckMenuItem(menu, APP_MENU_MACHINE_SPEED_8X, MF_BYCOMMAND | (app->speed_multiplier == 8 ? MF_CHECKED : MF_UNCHECKED));
+    const UINT next_flags = MF_BYCOMMAND | (app->machine_kind == APP_MACHINE_NEXT ? MF_ENABLED : MF_GRAYED);
+    EnableMenuItem(menu, APP_MENU_QUICK_SAVE, next_flags);
+    EnableMenuItem(menu, APP_MENU_QUICK_LOAD, next_flags);
+    CheckMenuItem(menu, APP_MENU_NEXT_AUTOSAVE, MF_BYCOMMAND | (app->next_autosave ? MF_CHECKED : MF_UNCHECKED));
+    EnableMenuItem(menu, APP_MENU_GRAPHICS, next_flags);
+    EnableMenuItem(menu, APP_MENU_HARDWARE, next_flags);
+    CheckMenuRadioItem(menu, APP_MENU_SLOT, APP_MENU_SLOT + 9, APP_MENU_SLOT + app->quick_slot, MF_BYCOMMAND);
+    ModifyMenuA(menu, APP_MENU_MACHINE_REWIND, MF_BYCOMMAND | MF_STRING, APP_MENU_MACHINE_REWIND,
+                app->machine_kind == APP_MACHINE_NEXT ? "&Rewind 2 Seconds\tCtrl+Backspace" : "&Rewind 2 Seconds\tBackspace");
     EnableMenuItem(
         menu,
         APP_MENU_MACHINE_REWIND,
-        MF_BYCOMMAND | (app->machine_kind == APP_MACHINE_CLASSIC && app->rewind.count > 0
+        MF_BYCOMMAND | (app->rewind.count > 0
                             ? MF_ENABLED
                             : MF_GRAYED));
     CheckMenuItem(menu, APP_MENU_MACHINE_MULTIFACE, MF_BYCOMMAND | (app->multiface_enabled ? MF_CHECKED : MF_UNCHECKED));
@@ -1908,6 +1968,11 @@ static void app_rewind_discard(AppState *app)
     {
         return;
     }
+    for (size_t i = 0; i < APP_REWIND_SLOT_COUNT; ++i)
+    {
+        free(app->rewind.next_states[i]);
+        app->rewind.next_states[i] = NULL;
+    }
     _aligned_free(app->rewind.snapshots);
     app->rewind.snapshots = NULL;
     app_rewind_clear(app);
@@ -1922,6 +1987,23 @@ static void app_rewind_capture(AppState *app)
     {
         return;
     }
+    const bool next = app->machine_kind == APP_MACHINE_NEXT;
+    if (app->rewind.is_next != next)
+        app_rewind_clear(app);
+    app->rewind.is_next = next;
+    if (next)
+    {
+        if (app->next_nexload.active || app->tape.playing || app->tape_recording.active)
+        {
+            if (app->rewind.count) app_rewind_clear(app);
+            return;
+        }
+        if (app->rewind.writes[0] != app->next.sd_card.write_generation ||
+            app->rewind.writes[1] != app->next.sd_card_2.write_generation)
+            app_rewind_clear(app);
+        app->rewind.writes[0] = app->next.sd_card.write_generation;
+        app->rewind.writes[1] = app->next.sd_card_2.write_generation;
+    }
     if (app->rewind.frames_until_capture > 1)
     {
         app->rewind.frames_until_capture--;
@@ -1934,7 +2016,14 @@ static void app_rewind_capture(AppState *app)
         return;
     }
     slot = app->rewind.next;
-    if (!spectrum_save_runtime_state(
+    if (next)
+    {
+        if (!app->rewind.next_states[slot])
+            app->rewind.next_states[slot] = malloc(next_state_size());
+        if (!next_state_capture(&app->next, app->rewind.next_states[slot]))
+            return;
+    }
+    else if (!spectrum_save_runtime_state(
             &app->spec,
             &app->rewind.snapshots[slot],
             &app->rewind.versions[slot]))
@@ -1966,7 +2055,22 @@ static bool app_rewind_restore_oldest(AppState *app)
     }
     slot = (app->rewind.next + APP_REWIND_SLOT_COUNT - app->rewind.count) %
            APP_REWIND_SLOT_COUNT;
-    if (!spectrum_load_runtime_state(
+    if (app->rewind.is_next != (app->machine_kind == APP_MACHINE_NEXT))
+        return false;
+    if (app->rewind.is_next)
+    {
+        if (app->tape.playing || app->tape_recording.active || app->next_nexload.active ||
+            app->rewind.writes[0] != app->next.sd_card.write_generation ||
+            app->rewind.writes[1] != app->next.sd_card_2.write_generation ||
+            !next_state_restore(&app->next, app->rewind.next_states[slot]))
+        {
+            app_rewind_clear(app);
+            return false;
+        }
+        app->emulation_accumulator_ms = 0;
+        QueryPerformanceCounter(&app->last_tick);
+    }
+    else if (!spectrum_load_runtime_state(
             &app->spec,
             app->rewind.models[slot],
             &app->rewind.snapshots[slot],
@@ -2475,7 +2579,7 @@ static int16_t app_audio_to_pcm(float sample)
    duplicated to both channels. When playback falls far behind, the oldest
    frames are discarded. */
 static void app_audio_push_frames(AppState *app, const float *samples, int num_frames, int channels,
-                                  unsigned stride)
+                                  float stride)
 {
     AudioState *audio = &app->audio;
 
@@ -2483,10 +2587,25 @@ static void app_audio_push_frames(AppState *app, const float *samples, int num_f
     {
         return;
     }
-
-    int i = (int)(audio->decimation_phase % stride);
-    for (; i < num_frames; i += (int)stride)
+    if (stride < 1.0f)
     {
+        stride = 1.0f;
+    }
+
+    /* Fractional decimation: emit one frame per `stride` input frames
+       on average, preserving the achieved-speed ratio (an integer
+       stride starves or floods the ring whenever the host runs at a
+       non-integer multiple of real time). */
+    const float step = 1.0f / stride;
+    float phase = audio->decimation_fraction;
+    for (int i = 0; i < num_frames; ++i)
+    {
+        phase += step;
+        if (phase < 1.0f)
+        {
+            continue;
+        }
+        phase -= 1.0f;
         const float left = samples[i * channels];
         const float right = samples[i * channels + channels - 1];
 
@@ -2500,14 +2619,14 @@ static void app_audio_push_frames(AppState *app, const float *samples, int num_f
         audio->ring_write = (audio->ring_write + 1) % APP_AUDIO_RING_SAMPLES;
         audio->ring_count++;
     }
-    audio->decimation_phase = (unsigned)(i - num_frames);
+    audio->decimation_fraction = phase;
 }
 
 /* Faster emulation produces proportionally more frames. Decimating the
    stream keeps waveOut fed at real time while naturally raising pitch. */
 static void app_audio_receive(AppState *app, const float *samples, int num_frames, int channels)
 {
-    unsigned multiplier;
+    float multiplier = 1.0f;
 
     if (app == NULL || app->tape_warp_active)
     {
@@ -2515,13 +2634,14 @@ static void app_audio_receive(AppState *app, const float *samples, int num_frame
     }
     /* Decimate by the speed actually reached, not the one requested, so a
        machine that cannot run at the selected speed still fills the stream. */
-    multiplier = app->speed_multiplier > 1
-                     ? (unsigned)(app->achieved_speed + 0.5)
-                     : 1;
-    if (multiplier < 1)
-        multiplier = 1;
-    if (multiplier > app->speed_multiplier)
-        multiplier = app->speed_multiplier;
+    if (app->speed_multiplier > 1)
+    {
+        multiplier = (float)app->achieved_speed;
+        if (multiplier < 1.0f)
+            multiplier = 1.0f;
+        if (multiplier > (float)app->speed_multiplier)
+            multiplier = (float)app->speed_multiplier;
+    }
     app_audio_push_frames(app, samples, num_frames, channels, multiplier);
 }
 
@@ -2541,7 +2661,8 @@ static void app_audio_callback_stereo(const float *samples, int num_frames, void
    Partly filled buffers are only sent when the device would otherwise run
    dry, so normal frame-to-frame jitter never inserts silence mid-stream.
    If the ring builds up beyond a few buffers (host and sound-card clocks
-   drift apart), one frame in 64 is skipped until latency recovers. */
+   drift apart), frames are dropped at a rate proportional to the excess
+   so latency recovers gradually instead of in periodic 1-in-64 steps. */
 static void app_audio_service(AppState *app)
 {
     AudioState *audio = &app->audio;
@@ -2549,6 +2670,14 @@ static void app_audio_service(AppState *app)
 
     if (!audio->enabled)
     {
+        /* Retry opening the device periodically (it may have been busy
+           or absent at startup, e.g. exclusive-mode or VM audio). */
+        const ULONGLONG now = GetTickCount64();
+        if (now >= audio->next_open_retry_tick)
+        {
+            audio->next_open_retry_tick = now + 2000;
+            (void)app_audio_init(app);
+        }
         return;
     }
 
@@ -2576,10 +2705,17 @@ static void app_audio_service(AppState *app)
 
         for (size_t frame = 0; frame < APP_AUDIO_BUFFER_SAMPLES; ++frame)
         {
-            if (excess && frame % 64 == 63 && audio->ring_count > 1)
+            if (excess && audio->ring_count > 1)
             {
-                audio->ring_read = (audio->ring_read + 1) % APP_AUDIO_RING_SAMPLES;
-                audio->ring_count--;
+                audio->drift_drop_accum +=
+                    (float)(audio->ring_count - (size_t)APP_AUDIO_BUFFER_SAMPLES * 3) /
+                    1048576.0f;
+                while (audio->drift_drop_accum >= 1.0f && audio->ring_count > 1)
+                {
+                    audio->drift_drop_accum -= 1.0f;
+                    audio->ring_read = (audio->ring_read + 1) % APP_AUDIO_RING_SAMPLES;
+                    audio->ring_count--;
+                }
             }
             if (audio->ring_count > 0)
             {
@@ -2601,7 +2737,13 @@ static void app_audio_service(AppState *app)
         buffer->header.dwUser = 0;
         buffer->header.dwFlags &= ~WHDR_DONE;
         buffer->header.dwLoops = 0;
-        waveOutWrite(audio->device, &buffer->header, sizeof(buffer->header));
+        if (waveOutWrite(audio->device, &buffer->header, sizeof(buffer->header)) != MMSYSERR_NOERROR)
+        {
+            /* Device went away or wedged: reset it so the buffers are
+               released and submission can resume on the next service. */
+            waveOutReset(audio->device);
+            break;
+        }
         ++queued;
     }
 }
@@ -2615,7 +2757,8 @@ static void app_audio_flush(AppState *app)
     audio->ring_read = 0;
     audio->ring_write = 0;
     audio->ring_count = 0;
-    audio->decimation_phase = 0;
+    audio->decimation_fraction = 0.0f;
+    audio->drift_drop_accum = 0.0f;
     if (audio->device != NULL)
     {
         waveOutReset(audio->device);
@@ -4317,6 +4460,9 @@ static bool app_start_bundled_snx(
     return true;
 }
 
+#include "next_state_ui.c"
+#include "next_inspect.c"
+
 /* Routes a media path through the same loaders used by the Open dialog. */
 static bool app_load_media_path(
     HWND hwnd,
@@ -4328,6 +4474,12 @@ static bool app_load_media_path(
 {
     const char *extension = strrchr(path, '.');
 
+    if (extension && !_stricmp(extension, ".nstate"))
+    {
+        if (!app_load_next_state(hwnd, app, path, error_buffer, error_buffer_size)) return false;
+        app_add_recent_media(app, path);
+        return true;
+    }
     if (extension != NULL &&
         (_stricmp(extension, ".nex") == 0 ||
          _stricmp(extension, ".snx") == 0))
@@ -4479,7 +4631,7 @@ static bool app_load_media_path(
     snprintf(
         error_buffer,
         error_buffer_size,
-        "Unsupported file type. Open or drop a .nex, .snx, .zip, .tap, .tzx, .pzx, .mdr, .rmd, .dsk, .mgt, .img, .d40, .d80, .trd, .scl, .sad, .sdf, .opd, .opu, .fdi, .udi, .td0, .scr, .z80, .sna, or .szx file.");
+        "Unsupported file type. Open or drop a .nstate, .nex, .snx, .zip, .tap, .tzx, .pzx, .mdr, .rmd, .dsk, .mgt, .img, .d40, .d80, .trd, .scl, .sad, .sdf, .opd, .opu, .fdi, .udi, .td0, .scr, .z80, .sna, or .szx file.");
     return false;
 }
 
@@ -4567,6 +4719,8 @@ static bool app_apply_loaded_tape(
             }
         }
 
+        if (app->spec.model == SPECTRUM_MODEL_PENTAGON && autoload_model == SPECTRUM_MODEL_128K)
+            autoload_model = SPECTRUM_MODEL_PENTAGON;
         if (autoload_model != app->spec.model)
         {
             const RomSet *set = app_rom_set_for_model_const(&app->roms, autoload_model);
@@ -4613,7 +4767,7 @@ static bool app_apply_loaded_snapshot(
     const bool model_changed =
         job->model != app->spec.model &&
         !(job->model == SPECTRUM_MODEL_128K &&
-          app->spec.model == SPECTRUM_MODEL_PLUS2);
+          (app->spec.model == SPECTRUM_MODEL_PLUS2 || app->spec.model == SPECTRUM_MODEL_PENTAGON));
     Spectrum *previous_spec;
 
     /* Spectrum embeds the emulated RAM and framebuffer, so a transactional
@@ -5164,6 +5318,30 @@ static bool app_find_next_asset(
     return false;
 }
 
+/* Prefer the user's NextZXOS package over the bundled firmware. */
+static bool app_find_next_rom(const char *filename, char *out_path, size_t out_size)
+{
+    char relative[MAX_PATH];
+    return app_find_next_asset(filename, out_path, out_size) ||
+           (app_join_path(relative, sizeof(relative), "next", filename) &&
+            app_find_rom(out_path, out_size, relative));
+}
+
+/* Exports guest SD changes to the sdcard folder and closes the card.
+   No-op unless the folder-backed working image is currently open. */
+static void app_next_sd_flush_folder(AppState *app)
+{
+    char error[256] = {0};
+    if (app == NULL || !app->next_sd_folder_backed ||
+        app->next_sd_image[0] == '\0' || app->next.sd_card.image == NULL)
+    {
+        return;
+    }
+    next_sd_close(&app->next.sd_card);
+    (void)next_sd_export_folder(app->next_sd_folder, app->next_sd_image,
+                                error, sizeof(error));
+}
+
 static bool app_prepare_next(
     AppState *app,
     bool require_boot_media,
@@ -5203,18 +5381,20 @@ static bool app_prepare_next(
             0.20f);
     }
     const bool found_image = app->next_sd_override ||
+        app_find_next_asset("zxspecemu-next-boot.img", image_path, sizeof(image_path)) ||
         app_find_next_asset("cspect-next-*-fixed.img", image_path, sizeof(image_path)) ||
         app_find_next_asset("cspect-next-*.img", image_path, sizeof(image_path));
 
-    if (!app_find_next_asset("enNextZX.rom", rom_path, sizeof(rom_path)) ||
-        !app_find_next_asset("enNxtmmc.rom", divmmc_path, sizeof(divmmc_path)) ||
-        !app_find_next_asset("tbblue_loader.rom", loader_path, sizeof(loader_path)) ||
+    if (!app_find_next_rom("enNextZX.rom", rom_path, sizeof(rom_path)) ||
+        !app_find_next_rom("enNxtmmc.rom", divmmc_path, sizeof(divmmc_path)) ||
+        !app_find_next_rom("tbblue_loader.rom", loader_path, sizeof(loader_path)) ||
         !found_image)
     {
         if (!require_boot_media)
             return true;
         snprintf(error_buffer, error_buffer_size,
-                 "NextZXOS files were not found beside the emulator in nextzxos\\. Re-download the official emulator package.");
+                 found_image ? "Missing Next firmware. Check roms\\next or nextzxos beside the emulator."
+                             : "Missing NextZXOS SD image. Place zxspecemu-next-boot.img or cspect-next-*.img in nextzxos beside the emulator.");
         return false;
     }
     if (!app_read_file_all(rom_path, &rom, &rom_size,
@@ -5236,19 +5416,35 @@ static bool app_prepare_next(
     if (!app->next_sd_override && app->next.sd_card.image == NULL)
     {
         char directory[MAX_PATH];
-        char folder_image[MAX_PATH];
+        char folder[MAX_PATH];
+        char working_image[MAX_PATH];
+        char settings_path[MAX_PATH];
         if (!app_get_module_file_name(directory, sizeof(directory)) || !app_parent_dir(directory))
         {
             snprintf(error_buffer, error_buffer_size, "Could not locate the Next SD card folder.");
             goto cleanup;
         }
-        if (!next_sd_prepare_folder(directory, image_path, folder_image, sizeof(folder_image),
+        /* The sdcard folder beside the emulator is the user-visible card;
+           the guest's working FAT image is a cache in the settings
+           directory (regenerated from the boot template plus the folder
+           whenever it is missing). */
+        if (snprintf(folder, sizeof(folder), "%s\\sdcard", directory) >= (int)sizeof(folder) ||
+            !app_settings_path(settings_path, sizeof(settings_path)) || !app_parent_dir(settings_path) ||
+            snprintf(working_image, sizeof(working_image), "%s\\zxspecemu-next-sdcard.img", settings_path) >= (int)sizeof(working_image))
+        {
+            snprintf(error_buffer, error_buffer_size, "Could not locate the Next SD card working image.");
+            goto cleanup;
+        }
+        if (!next_sd_prepare_folder(folder, working_image, image_path,
                                     error_buffer, error_buffer_size) ||
-            !next_machine_open_sd_image(&app->next, folder_image, true,
+            !next_machine_open_sd_image(&app->next, working_image, true,
                                         error_buffer, error_buffer_size))
         {
             goto cleanup;
         }
+        strcpy_s(app->next_sd_folder, sizeof(app->next_sd_folder), folder);
+        strcpy_s(app->next_sd_image, sizeof(app->next_sd_image), working_image);
+        app->next_sd_folder_backed = true;
     }
     loaded = true;
 
@@ -5409,13 +5605,14 @@ static void app_activate_next(HWND hwnd, AppState *app)
     app_audio_flush(app);
     app_stop_tape(app);
     app->machine_kind = APP_MACHINE_NEXT;
+    app_rewind_clear(app);
     app->next.tape_output = app_tape_record_edge;
     app->next.tape_input = app_next_tape_input;
     app->next.tape_load_trap = app_next_tape_load_trap;
     app->next.tape_user_data = app;
     app_sync_tape_stop_mode(app);
     tape_rewind(&app->tape, 3500000);
-    CheckMenuRadioItem(menu, APP_MENU_MACHINE_48K, APP_MENU_MACHINE_NEXT,
+    CheckMenuRadioItem(menu, APP_MENU_MACHINE_48K, APP_MENU_MACHINE_PENTAGON,
                        APP_MENU_MACHINE_NEXT, MF_BYCOMMAND);
     for (size_t i = 0; i < sizeof(app_classic_only_commands) / sizeof(app_classic_only_commands[0]); ++i)
     {
@@ -5479,7 +5676,7 @@ static void app_switch_model(HWND hwnd, AppState *app, SpectrumModel model)
         app_show_error(error_buffer);
         if (app->machine_kind == APP_MACHINE_NEXT)
         {
-            CheckMenuRadioItem(app_window_menu(hwnd), APP_MENU_MACHINE_48K, APP_MENU_MACHINE_NEXT,
+            CheckMenuRadioItem(app_window_menu(hwnd), APP_MENU_MACHINE_48K, APP_MENU_MACHINE_PENTAGON,
                                APP_MENU_MACHINE_NEXT, MF_BYCOMMAND);
         }
         else
@@ -5490,6 +5687,7 @@ static void app_switch_model(HWND hwnd, AppState *app, SpectrumModel model)
         return;
     }
     app->machine_kind = APP_MACHINE_CLASSIC;
+    app_rewind_clear(app);
     if (app->disk.inserted && app_disk_controller_available(&app->spec, app->disk.controller))
     {
         app_select_disk_controller(&app->spec.machine, app->disk.controller);
@@ -5753,6 +5951,7 @@ static void app_tick_emulator(AppState *app)
                     next_machine_exec_frame(&app->next);
                 }
                 app_run_next_nexload(app);
+                app_rewind_capture(app);
                 app->emulation_accumulator_ms -= frame_ms;
                 rendered = true;
                 ++frames_run;
@@ -6026,7 +6225,8 @@ static LRESULT CALLBACK app_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
                                      _stricmp(extension, ".sna") == 0 ||
                                      _stricmp(extension, ".szx") == 0);
             bool can_load = true;
-            if (wants_128k)
+            if (wants_128k && (app->machine_kind != APP_MACHINE_CLASSIC ||
+                               app->spec.model != SPECTRUM_MODEL_PENTAGON))
             {
                 /* Treat drag-and-drop TZX/PZX and snapshot media as
                    targeting a 128K Spectrum unless the media loader
@@ -6158,6 +6358,14 @@ static LRESULT CALLBACK app_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
             const bool shift_down = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
             const bool alt_down = (GetKeyState(VK_MENU) & 0x8000) != 0;
 
+            if (app->machine_kind == APP_MACHINE_NEXT &&
+                (wparam == VK_F7 || wparam == VK_F8 || (ctrl_down && wparam == VK_BACK)))
+            {
+                if (!(lparam & (1L << 30)))
+                    SendMessageA(hwnd, WM_COMMAND, wparam == VK_F7 ? APP_MENU_QUICK_SAVE :
+                        wparam == VK_F8 ? APP_MENU_QUICK_LOAD : APP_MENU_MACHINE_REWIND, 0);
+                return 0;
+            }
             if (ctrl_down && shift_down)
             {
                 switch ((UINT)wparam)
@@ -6168,6 +6376,14 @@ static LRESULT CALLBACK app_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
                 case 'D':
                     app_open_debugger_window(app);
                     return 0;
+                case 'G':
+                case 'H':
+                    if (app->machine_kind == APP_MACHINE_NEXT)
+                    {
+                        app_open_inspector(app, wparam == 'H');
+                        return 0;
+                    }
+                    break;
                 case 'P':
                     app_open_poke_window(app);
                     return 0;
@@ -6214,6 +6430,10 @@ static LRESULT CALLBACK app_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
                 case '6':
                 case VK_NUMPAD6:
                     SendMessageA(hwnd, WM_COMMAND, APP_MENU_MACHINE_NEXT, 0);
+                    return 0;
+                case '7':
+                case VK_NUMPAD7:
+                    SendMessageA(hwnd, WM_COMMAND, APP_MENU_MACHINE_PENTAGON, 0);
                     return 0;
                 default:
                     break;
@@ -6331,6 +6551,7 @@ static LRESULT CALLBACK app_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
         if (app != NULL)
         {
             app_update_runtime_menu(hwnd, app);
+            app_slot_previews(app, (HMENU)wparam);
         }
         break;
     case WM_EXITMENULOOP:
@@ -6468,8 +6689,30 @@ static LRESULT CALLBACK app_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
         }
         if (app != NULL)
         {
+            if (LOWORD(wparam) >= APP_MENU_SLOT && LOWORD(wparam) < APP_MENU_SLOT + 10)
+            {
+                app->quick_slot = LOWORD(wparam) - APP_MENU_SLOT;
+                app_update_runtime_menu(hwnd, app);
+                return 0;
+            }
             switch (LOWORD(wparam))
             {
+            case APP_MENU_GRAPHICS:
+            case APP_MENU_HARDWARE:
+                app_open_inspector(app, LOWORD(wparam) == APP_MENU_HARDWARE);
+                return 0;
+            case APP_MENU_QUICK_SAVE:
+            case APP_MENU_QUICK_LOAD:
+                app_quick_state(hwnd, app, LOWORD(wparam) == APP_MENU_QUICK_SAVE, app->quick_slot);
+                return 0;
+            case APP_MENU_NEXT_AUTOSAVE:
+                app->next_autosave = !app->next_autosave;
+                app_save_toggle("next_autosave", app->next_autosave);
+                app_update_runtime_menu(hwnd, app);
+                return 0;
+            case APP_MENU_NEXT_RESUME:
+                app_quick_state(hwnd, app, false, 10);
+                return 0;
             case APP_MENU_TAPE_OPEN:
             case APP_MENU_FILE_OPEN_SNAPSHOT:
             {
@@ -6483,8 +6726,8 @@ static LRESULT CALLBACK app_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
                 ofn.lStructSize = sizeof(ofn);
                 ofn.hwndOwner = hwnd;
                 ofn.lpstrFilter =
-                    "ZX Spectrum Files (*.nex;*.snx;*.zip;*.tap;*.tzx;*.pzx;*.mdr;*.rmd;*.dsk;*.mgt;*.img;*.d40;*.d80;*.trd;*.scl;*.sad;*.sdf;*.opd;*.opu;*.fdi;*.udi;*.td0;*.scr;*.z80;*.sna;*.szx)\0*.nex;*.snx;*.zip;*.tap;*.tzx;*.pzx;*.mdr;*.rmd;*.dsk;*.mgt;*.img;*.d40;*.d80;*.trd;*.scl;*.sad;*.sdf;*.opd;*.opu;*.fdi;*.udi;*.td0;*.scr;*.z80;*.sna;*.szx\0"
-                    "ZX Spectrum Next Programs (*.nex;*.snx)\0*.nex;*.snx\0"
+                    "ZX Spectrum Files (*.nex;*.snx;*.nstate;*.zip;*.tap;*.tzx;*.pzx;*.mdr;*.rmd;*.dsk;*.mgt;*.img;*.d40;*.d80;*.trd;*.scl;*.sad;*.sdf;*.opd;*.opu;*.fdi;*.udi;*.td0;*.scr;*.z80;*.sna;*.szx)\0*.nex;*.snx;*.nstate;*.zip;*.tap;*.tzx;*.pzx;*.mdr;*.rmd;*.dsk;*.mgt;*.img;*.d40;*.d80;*.trd;*.scl;*.sad;*.sdf;*.opd;*.opu;*.fdi;*.udi;*.td0;*.scr;*.z80;*.sna;*.szx\0"
+                    "ZX Spectrum Next Programs (*.nex;*.snx;*.nstate)\0*.nex;*.snx;*.nstate\0"
                     "ZIP Archives (*.zip)\0*.zip\0"
                     "Tape Images (*.tap;*.tzx;*.pzx)\0*.tap;*.tzx;*.pzx\0"
                     "Microdrive Cartridges (*.mdr;*.rmd)\0*.mdr;*.rmd\0"
@@ -6543,7 +6786,8 @@ static LRESULT CALLBACK app_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
                 ZeroMemory(error_buffer, sizeof(error_buffer));
                 ofn.lStructSize = sizeof(ofn);
                 ofn.hwndOwner = hwnd;
-                ofn.lpstrFilter =
+                ofn.lpstrFilter = app->machine_kind == APP_MACHINE_NEXT ?
+                    "Next state (*.nstate)\0*.nstate\0" :
                     "Z80 Snapshots (*.z80)\0*.z80\0"
                     "SNA Snapshots (*.sna)\0*.sna\0"
                     "ZX-State Snapshots (*.szx)\0*.szx\0"
@@ -6554,11 +6798,13 @@ static LRESULT CALLBACK app_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
                     OFN_OVERWRITEPROMPT |
                     OFN_PATHMUSTEXIST |
                     OFN_NOCHANGEDIR;
-                ofn.lpstrDefExt = "z80";
+                ofn.lpstrDefExt = app->machine_kind == APP_MACHINE_NEXT ? "nstate" : "z80";
                 if (GetSaveFileNameA(&ofn))
                 {
                     const char *extension = strrchr(path, '.');
-                    bool saved = extension != NULL &&
+                    bool saved = app->machine_kind == APP_MACHINE_NEXT ?
+                        app_save_next_state(app, path, error_buffer, sizeof(error_buffer)) :
+                        extension != NULL &&
                                          _stricmp(extension, ".sna") == 0
                                      ? spectrum_save_snapshot_sna_file(
                                            &app->spec, path, error_buffer, sizeof(error_buffer))
@@ -6696,10 +6942,16 @@ static LRESULT CALLBACK app_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
                 if (GetOpenFileNameA(&ofn))
                 {
                     const bool second = LOWORD(wparam) == APP_MENU_NEXT_SD2_OPEN;
+                    if (!second && app->next_sd_folder_backed)
+                    {
+                        app_next_sd_flush_folder(app);
+                        app->next_sd_folder_backed = false;
+                    }
                     NextSdCard *card = second ? &app->next.sd_card_2 : &app->next.sd_card;
                     if (next_sd_open_image(card, path, true, error_buffer, sizeof(error_buffer)) ||
                         next_sd_open_image(card, path, false, error_buffer, sizeof(error_buffer)))
                     {
+                        app_rewind_clear(app);
                         if (second)
                         {
                             next_machine_write_port(&app->next, 0xE7, app->next.sd_chip_select);
@@ -6722,6 +6974,7 @@ static LRESULT CALLBACK app_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
                 if (app->machine_kind == APP_MACHINE_NEXT)
                 {
                     next_sd_close(&app->next.sd_card_2);
+                    app_rewind_clear(app);
                     app_update_runtime_menu(hwnd, app);
                 }
                 return 0;
@@ -6814,6 +7067,7 @@ static LRESULT CALLBACK app_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
                 if (app->machine_kind == APP_MACHINE_NEXT)
                 {
                     next_machine_reset(&app->next);
+                    app_rewind_clear(app);
                     tape_rewind(&app->tape, 3500000);
                     app_debug_machine_changed(app);
                 }
@@ -6872,8 +7126,18 @@ static LRESULT CALLBACK app_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
                 app_rewind_clear(app);
                 app_update_sound_menu(hwnd, app);
                 return 0;
+            case APP_MENU_SOUND_USPEECH:
+                app->uspeech_enabled = !app->uspeech_enabled;
+                spectrum_set_uspeech_enabled(&app->spec, app->uspeech_enabled);
+                app_save_toggle("uspeech", app->uspeech_enabled);
+                app_rewind_clear(app);
+                app_update_sound_menu(hwnd, app);
+                return 0;
             case APP_MENU_MACHINE_48K:
                 app_switch_model(hwnd, app, SPECTRUM_MODEL_48K);
+                return 0;
+            case APP_MENU_MACHINE_PENTAGON:
+                app_switch_model(hwnd, app, SPECTRUM_MODEL_PENTAGON);
                 return 0;
             case APP_MENU_MACHINE_128K:
                 app_switch_model(hwnd, app, SPECTRUM_MODEL_128K);
@@ -6932,6 +7196,7 @@ static LRESULT CALLBACK app_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
                     app->speed_multiplier = 1;
                 }
                 app->emulation_accumulator_ms = 0.0;
+                app->achieved_speed = (double)app->speed_multiplier;
                 app_audio_flush(app);
                 QueryPerformanceCounter(&app->last_tick);
                 app_save_speed_multiplier(app->speed_multiplier);
@@ -7367,6 +7632,18 @@ static LRESULT CALLBACK app_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
                 return 0;
             }
         }
+        if (app && app->next_autosave && app->machine_kind == APP_MACHINE_NEXT)
+        {
+            char path[MAX_PATH], error[512] = "Cannot locate the Next exit save.";
+            if (!app_slot_path(10, path, sizeof(path)) ||
+                !app_save_next_state(app, path, error, sizeof(error)))
+            {
+                char prompt[640];
+                snprintf(prompt, sizeof(prompt), "%s\n\nExit without saving?", error);
+                if (MessageBoxA(hwnd, prompt, "Next exit save", MB_YESNO | MB_DEFBUTTON2 |
+                                MB_ICONWARNING) != IDYES) return 0;
+            }
+        }
         DestroyWindow(hwnd);
         return 0;
     case WM_DESTROY:
@@ -7431,6 +7708,12 @@ static bool app_parse_args(
             continue;
         }
 
+        if (strcmp(argv[i], "--pentagon") == 0)
+        {
+            *model = SPECTRUM_MODEL_PENTAGON;
+            *model_explicit = true;
+            continue;
+        }
         if (strcmp(argv[i], "--128") == 0)
         {
             *model = SPECTRUM_MODEL_128K;
@@ -7462,7 +7745,7 @@ static bool app_parse_args(
             continue;
         }
         extension = strrchr(argv[i], '.');
-        if (app_is_supported_media_name(argv[i]) ||
+        if (app_is_supported_media_name(argv[i]) || (extension && _stricmp(extension, ".nstate") == 0) ||
             (extension != NULL && _stricmp(extension, ".zip") == 0))
         {
             if (*media_path != NULL)
@@ -7540,6 +7823,7 @@ static void app_print_usage(void)
     fprintf(stderr, "  zx-spectrum.exe --48  <48k.rom>\n");
     fprintf(stderr, "  zx-spectrum.exe --128 <128k-0.rom> <128k-1.rom>\n");
     fprintf(stderr, "  zx-spectrum.exe --128 <128k-combined-32k.rom>\n");
+    fprintf(stderr, "  zx-spectrum.exe --pentagon [<128p-0.rom> <128p-1.rom>]\n");
     fprintf(stderr, "  zx-spectrum.exe --plus2 <plus2-combined-32k.rom>\n");
     fprintf(stderr, "  zx-spectrum.exe --plus2a <plus2a-combined-64k.rom>\n");
     fprintf(stderr, "  zx-spectrum.exe --plus3 <plus3-combined-64k.rom>\n");
@@ -7635,6 +7919,11 @@ static bool app_load_saved_model(SpectrumModel *model)
     if (strcmp(value, "plus3") == 0)
     {
         *model = SPECTRUM_MODEL_PLUS3;
+        return true;
+    }
+    if (strcmp(value, "pentagon") == 0)
+    {
+        *model = SPECTRUM_MODEL_PENTAGON;
         return true;
     }
     if (strcmp(value, "128") == 0)
@@ -8082,6 +8371,8 @@ static RomSet *app_rom_set_for_model(RomSelection *selection, SpectrumModel mode
         return &selection->rom_plus2a;
     case SPECTRUM_MODEL_PLUS2:
         return &selection->rom_plus2;
+    case SPECTRUM_MODEL_PENTAGON:
+        return &selection->rom_pentagon;
     case SPECTRUM_MODEL_128K:
         return &selection->rom_128k;
     case SPECTRUM_MODEL_48K:
@@ -8102,6 +8393,8 @@ static const RomSet *app_rom_set_for_model_const(const RomSelection *selection, 
         return &selection->rom_plus2a;
     case SPECTRUM_MODEL_PLUS2:
         return &selection->rom_plus2;
+    case SPECTRUM_MODEL_PENTAGON:
+        return &selection->rom_pentagon;
     case SPECTRUM_MODEL_128K:
         return &selection->rom_128k;
     case SPECTRUM_MODEL_48K:
@@ -8168,7 +8461,7 @@ static const char *app_multiface_rom_for_model(
     {
         return selection->has_multiface1_rom ? selection->multiface1_rom : NULL;
     }
-    if (model == SPECTRUM_MODEL_128K || model == SPECTRUM_MODEL_PLUS2)
+    if (model == SPECTRUM_MODEL_128K || model == SPECTRUM_MODEL_PENTAGON || model == SPECTRUM_MODEL_PLUS2)
     {
         return selection->has_multiface128_rom ? selection->multiface128_rom : NULL;
     }
@@ -8311,6 +8604,16 @@ static bool app_load_model_roms(
         free(previous_spec);
         return false;
     }
+    if (!spectrum_load_uspeech_rom(
+            &app->spec,
+            app->roms.has_uspeech_rom ? app->roms.uspeech_rom : NULL,
+            error_buffer,
+            error_buffer_size))
+    {
+        app->spec = *previous_spec;
+        free(previous_spec);
+        return false;
+    }
     if (!spectrum_load_roms(
             &app->spec,
             set->rom_a,
@@ -8341,6 +8644,7 @@ static bool app_load_model_roms(
         app->specdrum_enabled,
         app->covox_enabled);
     spectrum_set_multiface_enabled(&app->spec, app->multiface_enabled);
+    spectrum_set_uspeech_enabled(&app->spec, app->uspeech_enabled);
     spectrum_set_mouse(
         &app->spec, app->mouse_x, app->mouse_y, app->mouse_buttons);
     app_apply_joystick_mask(app);
@@ -8650,6 +8954,12 @@ static bool app_resolve_roms(
         snprintf(selection->opus_rom, sizeof(selection->opus_rom), "%s", rom_path);
         selection->has_opus_rom = true;
     }
+    if (app_find_rom(rom_path, sizeof(rom_path), "uspeech.rom") ||
+        app_find_rom(rom_path, sizeof(rom_path), "currah.rom"))
+    {
+        snprintf(selection->uspeech_rom, sizeof(selection->uspeech_rom), "%s", rom_path);
+        selection->has_uspeech_rom = true;
+    }
     if (rom_a != NULL)
     {
         target_set = app_rom_set_for_model(selection, model);
@@ -8669,6 +8979,16 @@ static bool app_resolve_roms(
     if (app_find_rom(rom_path, sizeof(rom_path), "128.rom"))
     {
         app_rom_set_set_paths(&selection->rom_128k, rom_path, NULL);
+    }
+    char pentagon_basic[MAX_PATH];
+    if (app_find_rom(rom_path, sizeof(rom_path), "128p-0.rom") &&
+        app_find_rom(pentagon_basic, sizeof(pentagon_basic), "128p-1.rom"))
+    {
+        app_rom_set_set_paths(&selection->rom_pentagon, rom_path, pentagon_basic);
+    }
+    else
+    {
+        selection->rom_pentagon = selection->rom_128k;
     }
     if (app_find_rom(rom_path, sizeof(rom_path), "plus2.rom"))
     {
@@ -8758,6 +9078,7 @@ int main(int argc, char **argv)
     bool saved_fuller_audio_enabled = false;
     bool saved_specdrum_enabled = false;
     bool saved_covox_enabled = false;
+    bool saved_uspeech_enabled = false;
     bool saved_multiface_enabled = false;
     bool has_saved_model;
     bool has_saved_tape_autoload;
@@ -8771,6 +9092,7 @@ int main(int argc, char **argv)
     bool has_saved_fuller_audio_enabled;
     bool has_saved_specdrum_enabled;
     bool has_saved_covox_enabled;
+    bool has_saved_uspeech_enabled;
     bool has_saved_multiface_enabled;
     char rom_error[512] = {0};
     INITCOMMONCONTROLSEX common_controls;
@@ -8794,6 +9116,8 @@ int main(int argc, char **argv)
         app_load_saved_toggle("specdrum", &saved_specdrum_enabled);
     has_saved_covox_enabled =
         app_load_saved_toggle("covox", &saved_covox_enabled);
+    has_saved_uspeech_enabled =
+        app_load_saved_toggle("uspeech", &saved_uspeech_enabled);
     has_saved_multiface_enabled =
         app_load_saved_toggle("multiface", &saved_multiface_enabled);
     if (!app_resolve_roms(
@@ -8850,6 +9174,9 @@ int main(int argc, char **argv)
     app.covox_enabled = has_saved_covox_enabled
                             ? saved_covox_enabled
                             : false;
+    app.uspeech_enabled = has_saved_uspeech_enabled
+                              ? saved_uspeech_enabled
+                              : false;
     app.multiface_enabled = has_saved_multiface_enabled
                                 ? saved_multiface_enabled
                                 : false;
@@ -8972,6 +9299,7 @@ int main(int argc, char **argv)
 
     app.main_hwnd = hwnd;
     app.main_menu = menu;
+    app_load_saved_toggle("next_autosave", &app.next_autosave);
     (void)app_rewind_init(&app);
     app_rewind_capture(&app);
     app_update_title(hwnd, &app.spec);
@@ -9105,7 +9433,10 @@ int main(int argc, char **argv)
     dsk_discard(&app.disk);
     dsk_discard(&app.disk2);
     microdrive_bank_discard(&app.microdrives);
+    app_next_sd_flush_folder(&app);
     next_machine_discard(&app.next);
+    for (unsigned i = 0; i < 10; ++i)
+        if (app.slot_images[i]) DeleteObject(app.slot_images[i]);
     app_rewind_discard(&app);
     app_debug_free_storage(&app);
     free(app.crt_framebuffer);

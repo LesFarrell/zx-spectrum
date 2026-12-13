@@ -37,6 +37,12 @@ Name: "{app}\sdcard"; Flags: uninsneveruninstall
 Source: "{#ReleaseDir}\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#ReleaseDir}\Scintilla.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#ReleaseDir}\roms\*.rom"; DestDir: "{app}\roms"; Flags: ignoreversion
+Source: "{#ReleaseDir}\roms\*.bin"; DestDir: "{app}\roms"; Flags: ignoreversion
+Source: "{#ReleaseDir}\roms\Fuse-ROM-notices.txt"; DestDir: "{app}\roms"; Flags: ignoreversion
+Source: "{#ReleaseDir}\roms\next\*"; DestDir: "{app}\roms\next"; Flags: ignoreversion
+; Bundled Next boot SD template (renamed official cspect-next-1gb-fixed.img).
+; It must exist at redist\nextzxos\zxspecemu-next-boot.img before compiling.
+Source: "{#ReleaseDir}\nextzxos\zxspecemu-next-boot.img"; DestDir: "{app}\nextzxos"; Flags: ignoreversion
 Source: "{#ReleaseDir}\help\*.html"; DestDir: "{app}\help"; Flags: ignoreversion
 Source: "{#ReleaseDir}\help\help.css"; DestDir: "{app}\help"; Flags: ignoreversion
 Source: "{#ReleaseDir}\help\search.js"; DestDir: "{app}\help"; Flags: ignoreversion

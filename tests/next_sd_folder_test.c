@@ -61,6 +61,28 @@ static long find_data(const char *path)
     return -1;
 }
 
+static bool set_file_times(const char *path, const SYSTEMTIME *when, bool creation)
+{
+    HANDLE file = CreateFileA(path, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (file == INVALID_HANDLE_VALUE)
+        return false;
+    FILETIME value;
+    const bool converted = SystemTimeToFileTime(when, &value) != 0;
+    const bool set = converted &&
+        SetFileTime(file, creation ? &value : NULL, NULL, creation ? NULL : &value) != 0;
+    return CloseHandle(file) != 0 && set;
+}
+
+static bool file_starts_with(const char *path, int chr)
+{
+    FILE *file = fopen(path, "rb");
+    if (file == NULL)
+        return false;
+    const int got = fgetc(file);
+    fclose(file);
+    return got == chr;
+}
+
 int main(void)
 {
     char directory[MAX_PATH], boot[MAX_PATH], folder[MAX_PATH], nested[MAX_PATH], host[MAX_PATH];
@@ -73,8 +95,9 @@ int main(void)
     snprintf(folder, sizeof(folder), "%s\\sdcard", directory);
     snprintf(nested, sizeof(nested), "%s\\Games and Demos", folder);
     snprintf(host, sizeof(host), "%s\\A long file name.txt", nested);
+    snprintf(image, sizeof(image), "%s\\cache.img", directory);
     bool ok = make_boot_image(boot) && _mkdir(folder) == 0 && _mkdir(nested) == 0 &&
-              write_host_file(host) && next_sd_prepare_folder(directory, boot, image, sizeof(image), error, sizeof(error));
+              write_host_file(host) && next_sd_prepare_folder(folder, image, boot, error, sizeof(error));
     const long offset = ok ? find_data(image) : -1;
     ok = ok && offset >= 0 && find_data(boot) < 0;
     if (ok)
@@ -86,16 +109,43 @@ int main(void)
             ok = fseek(guest, offset, SEEK_SET) == 0 && fputc('G', guest) != EOF;
             ok = fclose(guest) == 0 && ok;
         }
-        ok = ok && next_sd_prepare_folder(directory, boot, image, sizeof(image), error, sizeof(error)) &&
+        ok = ok && next_sd_prepare_folder(folder, image, boot, error, sizeof(error)) &&
              find_data(image) < 0;
+    }
+    if (ok)
+    {
+        /* Export direction: a card file newer than its folder copy wins
+           over the folder (the guest flipped its first byte above, and
+           making the folder copy look older must not undo the guest's
+           change). A guest-created file (no folder copy, timestamp not
+           older than the card image) is exported into the folder. */
+        const SYSTEMTIME old_time = {2020, 1, 1, 1, 12, 0, 0, 0};
+        ok = set_file_times(host, &old_time, false) &&
+             next_sd_prepare_folder(folder, image, boot, error, sizeof(error)) &&
+             find_data(image) < 0 && file_starts_with(host, 'G');
+        ok = ok && remove(host) == 0 &&
+             set_file_times(image, &old_time, true) &&
+             next_sd_prepare_folder(folder, image, boot, error, sizeof(error)) &&
+             file_starts_with(host, 'G');
     }
     if (ok)
     {
         /* A conflicting directory cannot replace the guest file. The
            previous image is retained and becomes usable again on retry. */
         ok = remove(host) == 0 && _mkdir(host) == 0 &&
-             !next_sd_prepare_folder(directory, boot, image, sizeof(image), error, sizeof(error)) &&
-             _rmdir(host) == 0 && next_sd_prepare_folder(directory, boot, image, sizeof(image), error, sizeof(error));
+             !next_sd_prepare_folder(folder, image, boot, error, sizeof(error)) &&
+             _rmdir(host) == 0 && next_sd_prepare_folder(folder, image, boot, error, sizeof(error));
+    }
+    if (ok)
+    {
+        /* A legacy sdcard.img beside the folder migrates to the working
+           image path and disappears. */
+        char legacy[MAX_PATH];
+        snprintf(legacy, sizeof(legacy), "%s\\sdcard.img", directory);
+        FILE *legacy_file = fopen(legacy, "rb");
+        ok = rename(image, legacy) == 0 && legacy_file == NULL &&
+             next_sd_prepare_folder(folder, image, boot, error, sizeof(error)) &&
+             fopen(legacy, "rb") == NULL && file_starts_with(host, 'G');
     }
     if (!ok)
         fprintf(stderr, "Next SD folder test failed: %s\n", error);
