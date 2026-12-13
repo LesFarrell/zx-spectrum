@@ -1,5 +1,7 @@
 #if defined(_WIN32)
 #include <windows.h>
+#include <io.h>
+#include <fcntl.h>
 #endif
 
 #include "tape.h"
@@ -178,7 +180,34 @@ bool tape_write_tap(
             memcpy(directory, path, directory_length);
             directory[directory_length] = '\0';
         }
-        if (GetTempFileNameA(directory, "zxt", 0, temporary_path) == 0) {
+        /* Create the temporary file with CREATE_NEW under a generated
+           name, so a planted symlink cannot redirect the write. */
+        file = NULL;
+        for (unsigned attempt = 0; attempt < 100; ++attempt) {
+            HANDLE handle;
+            if (snprintf(temporary_path, sizeof(temporary_path),
+                         "%szxt%lu%llu%u.tmp", directory,
+                         (unsigned long)GetCurrentProcessId(),
+                         (unsigned long long)GetTickCount64(), attempt) >=
+                (int)sizeof(temporary_path)) {
+                snprintf(error_buffer, error_buffer_size, "The tape file path is too long.");
+                return false;
+            }
+            handle = CreateFileA(temporary_path, GENERIC_WRITE, 0, NULL,
+                                 CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (handle != INVALID_HANDLE_VALUE) {
+                file = _fdopen(_open_osfhandle((intptr_t)handle, _O_BINARY), "wb");
+                if (file == NULL) {
+                    CloseHandle(handle);
+                    tape_remove_file(temporary_path);
+                }
+                break;
+            }
+            if (GetLastError() != ERROR_FILE_EXISTS) {
+                break;
+            }
+        }
+        if (file == NULL) {
             snprintf(error_buffer, error_buffer_size, "Could not create a temporary tape file.");
             return false;
         }
@@ -213,7 +242,9 @@ bool tape_write_tap(
     }
     header[18] = checksum;
 
+#if !defined(_WIN32)
     file = fopen(temporary_path, "wb");
+#endif
     if (file == NULL) {
         tape_remove_file(temporary_path);
         snprintf(error_buffer, error_buffer_size, "Could not open the tape file for writing.");

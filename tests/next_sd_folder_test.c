@@ -138,6 +138,25 @@ int main(void)
     }
     if (ok)
     {
+        /* A guest-created subdirectory absent from the host folder is
+           created on export, along with the file inside it. */
+        char guest_dir[MAX_PATH], guest_file[MAX_PATH];
+        const SYSTEMTIME old_time = {2020, 1, 1, 1, 12, 0, 0, 0};
+        snprintf(guest_dir, sizeof(guest_dir), "%s\\GuestDir", folder);
+        snprintf(guest_file, sizeof(guest_file), "%s\\Inner file.txt", guest_dir);
+        ok = _mkdir(guest_dir) == 0 && write_host_file(guest_file) &&
+             next_sd_prepare_folder(folder, image, boot, error, sizeof(error)) &&
+             remove(guest_file) == 0 && _rmdir(guest_dir) == 0 &&
+             set_file_times(image, &old_time, true) &&
+             next_sd_prepare_folder(folder, image, boot, error, sizeof(error)) &&
+             GetFileAttributesA(guest_dir) != INVALID_FILE_ATTRIBUTES &&
+             file_starts_with(guest_file, 'N');
+        remove(guest_file);
+        _rmdir(guest_dir);
+        ok = ok && GetFileAttributesA(guest_dir) == INVALID_FILE_ATTRIBUTES;
+    }
+    if (ok)
+    {
         /* A legacy sdcard.img beside the folder migrates to the working
            image path and disappears. */
         char legacy[MAX_PATH];

@@ -4,6 +4,7 @@
 #include "file_util.h"
 
 #include <io.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -13,8 +14,12 @@ static void file_remove_temporary(const char *path) {
     }
 }
 
-static bool file_make_temporary_path(
+/* Builds one candidate temporary path beside the destination. The
+   caller creates it with CREATE_NEW, so a planted symlink at a
+   predictable name cannot redirect the write. */
+static bool file_make_temporary_candidate(
     const char *path,
+    unsigned attempt,
     char temporary_path[MAX_PATH],
     const char *description,
     char *error_buffer,
@@ -40,8 +45,10 @@ static bool file_make_temporary_path(
         memcpy(directory, path, directory_length);
         directory[directory_length] = '\0';
     }
-    if (GetTempFileNameA(directory, "zxs", 0, temporary_path) == 0) {
-        snprintf(error_buffer, error_buffer_size, "Could not create a temporary %s.", description);
+    if (snprintf(temporary_path, MAX_PATH, "%szxs%lu%llu%u.tmp", directory,
+                 (unsigned long)GetCurrentProcessId(),
+                 (unsigned long long)GetTickCount64(), attempt) >= MAX_PATH) {
+        snprintf(error_buffer, error_buffer_size, "The %s path is too long.", description);
         return false;
     }
     return true;
@@ -63,20 +70,34 @@ bool file_write_atomic(
         snprintf(error_buffer, error_buffer_size, "No %s destination was supplied.", description);
         return false;
     }
-    if (!file_make_temporary_path(
-            path,
-            temporary_path,
-            description,
-            error_buffer,
-            error_buffer_size)) {
-        return false;
-    }
-
-    file = fopen(temporary_path, "wb");
-    if (file == NULL) {
-        file_remove_temporary(temporary_path);
-        snprintf(error_buffer, error_buffer_size, "Could not open the temporary %s.", description);
-        return false;
+    {
+        HANDLE handle = INVALID_HANDLE_VALUE;
+        for (unsigned attempt = 0; attempt < 100; ++attempt) {
+            if (!file_make_temporary_candidate(
+                    path, attempt, temporary_path, description,
+                    error_buffer, error_buffer_size)) {
+                return false;
+            }
+            handle = CreateFileA(temporary_path, GENERIC_WRITE, 0, NULL,
+                                 CREATE_NEW, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (handle != INVALID_HANDLE_VALUE) {
+                break;
+            }
+            if (GetLastError() != ERROR_FILE_EXISTS) {
+                break;
+            }
+        }
+        if (handle == INVALID_HANDLE_VALUE) {
+            snprintf(error_buffer, error_buffer_size, "Could not open the temporary %s.", description);
+            return false;
+        }
+        file = _fdopen(_open_osfhandle((intptr_t)handle, _O_BINARY), "wb");
+        if (file == NULL) {
+            CloseHandle(handle);
+            file_remove_temporary(temporary_path);
+            snprintf(error_buffer, error_buffer_size, "Could not open the temporary %s.", description);
+            return false;
+        }
     }
     for (size_t i = 0; i < chunk_count; ++i) {
         if (chunks[i].size == 0) {

@@ -249,6 +249,30 @@ static bool next_sd_host_stamp(const wchar_t *path, uint32_t *stamp, bool *missi
     return next_sd_filetime_to_dos_stamp(&attributes.ftLastWriteTime, stamp);
 }
 
+/* A FAT entry name must be a single safe path component before it is
+   joined onto the host folder: no separators, drive colons, control
+   characters, or dot-only components (including trailing-dot/space
+   variants that Windows would normalise away). */
+static bool next_sd_entry_name_is_safe(const char *name)
+{
+    size_t length = strlen(name);
+    while (length > 0 && (name[length - 1] == ' ' || name[length - 1] == '.'))
+        --length;
+    if (length == 0)
+        return false;
+    if (length == 1 && name[0] == '.')
+        return false;
+    if (length == 2 && name[0] == '.' && name[1] == '.')
+        return false;
+    for (size_t i = 0; name[i] != '\0'; ++i)
+    {
+        const unsigned char ch = (unsigned char)name[i];
+        if (ch < 0x20 || ch == '/' || ch == '\\' || ch == ':')
+            return false;
+    }
+    return true;
+}
+
 static FRESULT next_sd_export_file(const char *fat_path, const wchar_t *host_path,
                                    WORD date, WORD time, char *error, size_t error_size)
 {
@@ -257,13 +281,25 @@ static FRESULT next_sd_export_file(const char *fat_path, const wchar_t *host_pat
     if (opened != FR_OK)
         return opened;
     wchar_t stage[MAX_PATH];
-    if (swprintf(stage, _countof(stage), L"%ls.next-tmp", host_path) < 0)
+    HANDLE output = INVALID_HANDLE_VALUE;
+    /* Unique stage name opened CREATE_NEW so a planted symlink at a
+       predictable path cannot redirect the export. */
+    for (unsigned attempt = 0; attempt < 100; ++attempt)
     {
-        f_close(&input);
-        return FR_INVALID_NAME;
+        if (swprintf(stage, _countof(stage), L"%ls.%lu.%llu.%u.next-tmp", host_path,
+                     (unsigned long)GetCurrentProcessId(),
+                     (unsigned long long)GetTickCount64(), attempt) < 0)
+        {
+            f_close(&input);
+            return FR_INVALID_NAME;
+        }
+        output = CreateFileW(stage, GENERIC_WRITE, 0, NULL, CREATE_NEW,
+                             FILE_ATTRIBUTE_NORMAL, NULL);
+        if (output != INVALID_HANDLE_VALUE)
+            break;
+        if (GetLastError() != ERROR_FILE_EXISTS)
+            break;
     }
-    HANDLE output = CreateFileW(stage, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
-                                FILE_ATTRIBUTE_NORMAL, NULL);
     if (output == INVALID_HANDLE_VALUE)
     {
         f_close(&input);
@@ -338,6 +374,11 @@ static FRESULT next_sd_export_tree(const char *fat_directory, const wchar_t *hos
         if (strcmp(entry.fname, ".") != 0 && strcmp(entry.fname, "..") != 0 &&
             (entry.fattrib & 0x08) == 0) /* not a volume label */
         {
+            if (!next_sd_entry_name_is_safe(entry.fname))
+            {
+                result = FR_INVALID_NAME;
+                break;
+            }
             const int fat_length = snprintf(fat_path, sizeof(fat_path), "%s/%s", fat_directory, entry.fname);
             if (fat_length < 0 || (size_t)fat_length >= sizeof(fat_path) ||
                 !MultiByteToWideChar(CP_UTF8, 0, entry.fname, -1,
@@ -347,11 +388,29 @@ static FRESULT next_sd_export_tree(const char *fat_directory, const wchar_t *hos
                 result = FR_INVALID_NAME;
                 break;
             }
+            {
+                /* Defence in depth: the joined path must stay inside
+                   the export directory. */
+                const size_t directory_length = wcslen(host_directory);
+                const bool trailing_separator =
+                    directory_length > 0 && host_directory[directory_length - 1] == L'\\';
+                const size_t prefix_length = trailing_separator ?
+                                             directory_length : directory_length + 1;
+                if (wcslen(host_path) <= prefix_length ||
+                    _wcsnicmp(host_path, host_directory,
+                              trailing_separator ? directory_length : directory_length) != 0 ||
+                    (!trailing_separator && host_path[directory_length] != L'\\'))
+                {
+                    result = FR_INVALID_NAME;
+                    break;
+                }
+            }
             if ((entry.fattrib & AM_DIR) != 0)
             {
                 uint32_t stamp = 0;
                 bool missing = false, is_dir = false;
-                if (next_sd_host_stamp(host_path, &stamp, &missing, &is_dir) && !is_dir)
+                const bool known = next_sd_host_stamp(host_path, &stamp, &missing, &is_dir);
+                if (known && !missing && !is_dir)
                     continue; /* Import reports the file/dir conflict. */
                 if (missing && !CreateDirectoryW(host_path, NULL) && GetLastError() != ERROR_ALREADY_EXISTS)
                 {
