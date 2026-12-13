@@ -1594,8 +1594,9 @@ static void app_update_disk2_menu(HWND hwnd, const DskImage *disk)
 static void app_update_microdrive_menu(HWND hwnd, const AppState *app)
 {
     HMENU menu = app_window_menu(hwnd);
+    const bool classic = app != NULL && app->machine_kind == APP_MACHINE_CLASSIC;
     const bool available =
-        app != NULL &&
+        classic &&
         app->roms.has_interface1_rom &&
         app->spec.model != SPECTRUM_MODEL_PLUS2A &&
         app->spec.model != SPECTRUM_MODEL_PLUS3;
@@ -1603,6 +1604,18 @@ static void app_update_microdrive_menu(HWND hwnd, const AppState *app)
     if (menu == NULL || app == NULL)
     {
         return;
+    }
+    /* Interface 1 serial operates the classic machine only. */
+    EnableMenuItem(menu, APP_MENU_IF1_SERIAL_INPUT,
+        MF_BYCOMMAND | (classic ? MF_ENABLED : MF_GRAYED));
+    EnableMenuItem(menu, APP_MENU_IF1_SERIAL_OUTPUT,
+        MF_BYCOMMAND | (classic ? MF_ENABLED : MF_GRAYED));
+    EnableMenuItem(menu, APP_MENU_IF1_SERIAL_CLEAR,
+        MF_BYCOMMAND | (classic ? MF_ENABLED : MF_GRAYED));
+    for (UINT baud = 0; baud < 5; ++baud)
+    {
+        EnableMenuItem(menu, APP_MENU_IF1_BAUD_BASE + baud,
+            MF_BYCOMMAND | (classic ? MF_ENABLED : MF_GRAYED));
     }
     for (int drive = 0; drive < MICRODRIVE_COUNT; ++drive)
     {
@@ -1872,7 +1885,17 @@ static void app_update_recent_menu(HWND hwnd, const AppState *app)
         char label[MAX_PATH + 16];
         if ((size_t)i < app->recent_media_count)
         {
-            snprintf(label, sizeof(label), "&%d %s", i + 1, app->recent_media[i]);
+            /* Escape '&' so paths cannot create accidental mnemonics. */
+            char escaped[MAX_PATH * 2];
+            size_t used = 0;
+            for (const char *p = app->recent_media[i]; *p != '\0' && used + 2 < sizeof(escaped); ++p)
+            {
+                if (*p == '&')
+                    escaped[used++] = '&';
+                escaped[used++] = *p;
+            }
+            escaped[used] = '\0';
+            snprintf(label, sizeof(label), "&%d %s", i + 1, escaped);
             ModifyMenuA(
                 menu,
                 APP_MENU_RECENT_MEDIA_BASE + i,
@@ -5638,6 +5661,7 @@ static void app_activate_next(HWND hwnd, AppState *app)
     }
     SetWindowTextA(hwnd, "ZX Spectrum Emulator (Next)");
     app_save_machine_is_next(true);
+    app_update_microdrive_menu(hwnd, app);
     app_update_runtime_menu(hwnd, app);
     InvalidateRect(hwnd, NULL, FALSE);
 }
