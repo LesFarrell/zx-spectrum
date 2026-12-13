@@ -5786,19 +5786,6 @@ static void app_load_custom_rom(HWND hwnd, AppState *app)
    bundle assigned to that model, then persists the user's choice. */
 static void app_switch_model(HWND hwnd, AppState *app, SpectrumModel model)
 {
-    static const UINT classic_commands[] = {
-        APP_MENU_FILE_SAVE_SNAPSHOT,
-        APP_MENU_FILE_SAVE_SCREEN,
-        APP_MENU_FILE_SAVE_PROGRAM_TAPE,
-        APP_MENU_FILE_SAVE_RAM_TAPE,
-        APP_MENU_FILE_AUTOLOAD_TAPES,
-        APP_MENU_FILE_FAST_TAPE_LOADING,
-        APP_MENU_DISK_SAVE,
-        APP_MENU_DISK_EJECT,
-        APP_MENU_DISK_OPEN,
-        APP_MENU_DISK_NEW,
-        APP_MENU_TOOLS_DEBUGGER,
-        APP_MENU_TOOLS_POKE};
     char error_buffer[256];
     const RomSet *set = app_rom_set_for_model_const(&app->roms, model);
 
@@ -5838,9 +5825,11 @@ static void app_switch_model(HWND hwnd, AppState *app, SpectrumModel model)
         spectrum_reset(&app->spec);
         app_apply_joystick_mask(app);
     }
-    for (size_t i = 0; i < sizeof(classic_commands) / sizeof(classic_commands[0]); ++i)
+    /* Re-enable exactly the commands Next activation greys, so the two
+       lists cannot drift apart (Load Custom ROM was missing here). */
+    for (size_t i = 0; i < sizeof(app_classic_only_commands) / sizeof(app_classic_only_commands[0]); ++i)
     {
-        EnableMenuItem(app_window_menu(hwnd), classic_commands[i], MF_BYCOMMAND | MF_ENABLED);
+        EnableMenuItem(app_window_menu(hwnd), app_classic_only_commands[i], MF_BYCOMMAND | MF_ENABLED);
     }
     app_sync_tape_stop_mode(app);
     tape_rewind(&app->tape, (uint32_t)app->spec.machine.freq_hz);
