@@ -1293,6 +1293,58 @@ static bool app_debug_point_covers(const AppDebugPoint *point, uint16_t address)
     return address >= point->start && address <= point->end;
 }
 
+/* True when two points of the same kind share at least one address. Only
+   one breakpoint per address (per kind) is allowed: an exec breakpoint
+   and a write watchpoint may coexist at an address, but two exec points
+   may not overlap. Port byte ranges (end <= FFh) match on the low byte,
+   so they also conflict with wider port ranges covering that low byte. */
+static bool app_debug_points_overlap(const AppDebugPoint *a, const AppDebugPoint *b) {
+    const AppDebugPoint *byte_point = NULL;
+    const AppDebugPoint *other = NULL;
+
+    if (a->kind != b->kind) {
+        return false;
+    }
+    if (a->start <= b->end && b->start <= a->end) {
+        return true;
+    }
+    if (a->kind != APP_DEBUG_POINT_IN && a->kind != APP_DEBUG_POINT_OUT) {
+        return false;
+    }
+    if (a->end <= 0xFF && b->end > 0xFF) {
+        byte_point = a;
+        other = b;
+    }
+    else if (b->end <= 0xFF && a->end > 0xFF) {
+        byte_point = b;
+        other = a;
+    }
+    else {
+        return false;
+    }
+    if ((uint32_t)other->end - other->start >= 255) {
+        return true;
+    }
+    for (uint32_t address = other->start;; ++address) {
+        if (app_debug_point_covers(byte_point, (uint16_t)address)) {
+            return true;
+        }
+        if (address == other->end) {
+            break;
+        }
+    }
+    return false;
+}
+
+static int app_debug_find_point_conflict(const AppState *app, const AppDebugPoint *point) {
+    for (size_t i = 0; i < app->debug.point_count; ++i) {
+        if (app_debug_points_overlap(&app->debug.points[i], point)) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
 /* Formats a point as the command that recreates it; used for the list, the
    saved settings and hit messages. */
 static void app_debug_format_point(const AppDebugPoint *point, char *out, size_t out_size) {
@@ -1340,6 +1392,9 @@ static bool app_debug_reserve_points(AppState *app, size_t required_count) {
 }
 
 static bool app_debug_add_point(AppState *app, const AppDebugPoint *point) {
+    if (app_debug_find_point_conflict(app, point) >= 0) {
+        return false;
+    }
     if (!app_debug_reserve_points(app, app->debug.point_count + 1)) {
         return false;
     }
@@ -1374,8 +1429,7 @@ static bool app_debug_toggle_simple_point(AppState *app, AppDebugPointKind kind,
 
     for (size_t i = 0; i < app->debug.point_count; ++i) {
         const AppDebugPoint *existing = &app->debug.points[i];
-        if (existing->kind == kind && existing->start == address && existing->end == address &&
-            existing->condition[0] == '\0' && existing->hit_target == 0 && existing->value < 0) {
+        if (existing->kind == kind && existing->start == address && existing->end == address) {
             app_debug_remove_point(app, i);
             return true;
         }
@@ -2504,6 +2558,15 @@ static bool app_debug_run_command(AppState *app, const char *text, char *error_b
             long ignored;
             /* Reject conditions that will never parse. */
             if (!app_debug_evaluate(app, point.condition, 0, 0, 0, &ignored, error_buffer, error_buffer_size)) {
+                return false;
+            }
+        }
+        {
+            const int conflict = app_debug_find_point_conflict(app, &point);
+            if (conflict >= 0) {
+                snprintf(error_buffer, error_buffer_size,
+                         "A breakpoint already covers that address (point %d).",
+                         conflict + 1);
                 return false;
             }
         }

@@ -255,6 +255,47 @@ static void test_debugger_points(void)
     CHECK(!app_debug_parse_point("bp ZZZZ", &point, error, sizeof(error)));
     CHECK(!app_debug_parse_point("bp", &point, error, sizeof(error)));
     CHECK(!app_debug_parse_point("bp 9000-8000", &point, error, sizeof(error)));
+
+    /* Only one breakpoint per address (per kind): duplicates and
+       overlapping ranges are rejected, other kinds may coexist. */
+    {
+        static AppState points_app;
+        AppDebugPoint duplicate;
+
+        CHECK(app_debug_parse_point("bp 8000", &point, error, sizeof(error)));
+        CHECK(app_debug_add_point(&points_app, &point));
+        CHECK(points_app.debug.point_count == 1);
+        CHECK(app_debug_parse_point("bp 8000", &duplicate, error, sizeof(error)));
+        CHECK(!app_debug_add_point(&points_app, &duplicate));
+        CHECK(app_debug_parse_point("bp 8000 if A==42", &duplicate, error, sizeof(error)));
+        CHECK(!app_debug_add_point(&points_app, &duplicate));
+        CHECK(app_debug_parse_point("bp 8000-8001", &duplicate, error, sizeof(error)));
+        CHECK(!app_debug_add_point(&points_app, &duplicate));
+        CHECK(points_app.debug.point_count == 1);
+        /* The command box reports the conflict instead of stacking. */
+        CHECK(!app_debug_run_command(&points_app, "bp 8000", error, sizeof(error)));
+        CHECK(strstr(error, "already covers") != NULL);
+        /* A different kind at the same address is a different point. */
+        CHECK(app_debug_parse_point("bw 8000", &duplicate, error, sizeof(error)));
+        CHECK(app_debug_add_point(&points_app, &duplicate));
+        CHECK(points_app.debug.point_count == 2);
+        /* Port byte range conflicts with the same low byte wide range. */
+        CHECK(app_debug_parse_point("bo FE", &duplicate, error, sizeof(error)));
+        CHECK(app_debug_add_point(&points_app, &duplicate));
+        CHECK(app_debug_parse_point("bo 12FE", &duplicate, error, sizeof(error)));
+        CHECK(!app_debug_add_point(&points_app, &duplicate));
+        CHECK(points_app.debug.point_count == 3);
+        /* Toggle removes the existing single-address point, including a
+           conditional one, instead of adding a second breakpoint. */
+        CHECK(app_debug_toggle_simple_point(&points_app, APP_DEBUG_POINT_EXEC, 0x8000));
+        CHECK(points_app.debug.point_count == 2);
+        CHECK(app_debug_parse_point("bp 8000 if A==42", &duplicate, error, sizeof(error)));
+        CHECK(app_debug_add_point(&points_app, &duplicate));
+        CHECK(app_debug_toggle_simple_point(&points_app, APP_DEBUG_POINT_EXEC, 0x8000));
+        CHECK(points_app.debug.point_count == 2);
+        CHECK(app_debug_toggle_simple_point(&points_app, APP_DEBUG_POINT_EXEC, 0x8000));
+        CHECK(points_app.debug.point_count == 3);
+    }
 }
 
 static void test_debugger_disassembly(void)
