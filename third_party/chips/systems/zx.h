@@ -98,7 +98,11 @@ typedef enum {
     ZX_TYPE_PLUS3,
 } zx_type_t;
 
-/* Ferranti ULA revisions differ by one T-state in the display fetch phase. */
+/* Ferranti ULA fetch phase. Measured states are baseline (14335/14338,
+   the wiki's "early timing", which STANDARD already is) and late (+1).
+   EARLY is kept for ABI compatibility and behaves exactly as STANDARD:
+   no hardware state sits one T-state earlier. Gate-array machines do
+   not drift at all. */
 typedef enum {
     ZX_ULA_TIMING_STANDARD,
     ZX_ULA_TIMING_EARLY,
@@ -2443,10 +2447,10 @@ static uint8_t _zx_contention_delay_at(const zx_t* sys, uint32_t tstate) {
     else {
         return 0;
     }
-    if (sys->ula_timing == ZX_ULA_TIMING_EARLY) {
-        start--;
-    }
-    else if (sys->ula_timing == ZX_ULA_TIMING_LATE) {
+    /* Only the late (+1) Ferranti state shifts; EARLY is the baseline
+       above, and the gate array does not drift. */
+    if (sys->ula_timing == ZX_ULA_TIMING_LATE &&
+        sys->type != ZX_TYPE_PLUS2A && sys->type != ZX_TYPE_PLUS3) {
         start++;
     }
 
@@ -2491,9 +2495,7 @@ static bool _zx_display_fetch(const zx_t* sys, uint8_t* data, unsigned* column, 
 
     if (sys->pentagon)
         display_start = 17988u;
-    else if (sys->ula_timing == ZX_ULA_TIMING_EARLY)
-        display_start--;
-    else if (sys->ula_timing == ZX_ULA_TIMING_LATE)
+    else if (sys->ula_timing == ZX_ULA_TIMING_LATE && !_zx_has_gate_array(sys))
         display_start++;
     if ((column == NULL && sys->timex_video_mode != 0) || tstate < display_start)
         return false;

@@ -184,12 +184,15 @@ int main(void)
         return 1;
     machine.ula_timing = ZX_ULA_TIMING_EARLY;
     machine.frame_tstate = 14337;
-    if (_zx_floating_bus_value(&machine) != 0xA5)
+    if (_zx_floating_bus_value(&machine) != 0xFF)
         return 5;
     machine.ula_timing = ZX_ULA_TIMING_LATE;
     machine.frame_tstate = 14338;
     if (_zx_floating_bus_value(&machine) != 0xFF)
         return 6;
+    machine.frame_tstate = 14339;
+    if (_zx_floating_bus_value(&machine) != 0xA5)
+        return 14;
     machine.ula_timing = ZX_ULA_TIMING_STANDARD;
     machine.frame_tstate = 14338;
     machine.frame_tstate += 1;
@@ -199,7 +202,8 @@ int main(void)
     if (_zx_contention_delay_at(&machine, 14335) != 6)
         return 7;
     machine.ula_timing = ZX_ULA_TIMING_EARLY;
-    if (_zx_contention_delay_at(&machine, 14334) != 6)
+    if (_zx_contention_delay_at(&machine, 14334) != 0 ||
+        _zx_contention_delay_at(&machine, 14335) != 6)
         return 8;
     machine.ula_timing = ZX_ULA_TIMING_LATE;
     if (_zx_contention_delay_at(&machine, 14336) != 6)

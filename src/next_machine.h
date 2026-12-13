@@ -111,6 +111,16 @@ typedef struct NextMachine {
     uint64_t line_int_offset_tstates;
     bool line_int_pending;
     uint32_t pi_gpio_inputs, pi_gpio_driven;
+    /* Pi-header I2S slave decoder (FPGA i2s_receive/i2s_transmit): raw
+       unsigned-10 channel levels (centre 512), 13-bit shift register. */
+    uint16_t pi_i2s_raw_l, pi_i2s_raw_r;
+    uint16_t pi_i2s_shift;
+    uint16_t pi_i2s_tx_shift;
+    int16_t pi_i2s_tx_l, pi_i2s_tx_r;
+    uint8_t pi_i2s_count;
+    uint8_t pi_i2s_low2;
+    bool pi_i2s_ws_d, pi_i2s_wsp_e, pi_i2s_have_ws, pi_i2s_sck_prev;
+    bool pi_fe_ear;
     uint8_t uart_int_pending;
     uint8_t uart_int_levels;
     uint64_t uart_int_until;
@@ -288,6 +298,7 @@ bool next_machine_open_sd_image(
     size_t error_buffer_size
 );
 
+uint8_t next_machine_dma_wait(const NextMachine *machine, uint16_t address, bool is_write);
 uint8_t next_machine_read_memory(const NextMachine *machine, uint16_t address);
 uint8_t next_machine_read_sram(NextMachine *machine, uint32_t address);
 void next_machine_write_sram(NextMachine *machine, uint32_t address, uint8_t value);

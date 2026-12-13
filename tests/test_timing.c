@@ -131,8 +131,10 @@ static void test_contention_timing(void)
         { 1, 0, 7, 6, 5, 4, 3, 2 },
     };
 
+    /* One shared machine object: two zx_t locals in this frame would
+       overflow the default 1 MB stack. */
+    zx_t machine;
     for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); ++i) {
-        zx_t machine;
         memset(&machine, 0, sizeof(machine));
         machine.type = types[i];
 
@@ -142,6 +144,31 @@ static void test_contention_timing(void)
         CHECK(_zx_contention_delay_at(&machine, starts[i] + 128u) == 0);
         CHECK(_zx_contention_delay_at(&machine, starts[i] + 192u *
             (types[i] == ZX_TYPE_48K ? 224u : 228u)) == 0);
+    }
+
+    /* EARLY is the baseline phase on Ferranti machines and has no
+       effect on the gate array; LATE shifts Ferranti by +1 only. */
+    for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); ++i) {
+        const bool gate_array = types[i] == ZX_TYPE_PLUS2A || types[i] == ZX_TYPE_PLUS3;
+        memset(&machine, 0, sizeof(machine));
+        machine.type = types[i];
+
+        machine.ula_timing = ZX_ULA_TIMING_EARLY;
+        CHECK(_zx_contention_delay_at(&machine, starts[i] - 1u) == 0);
+        for (unsigned phase = 0; phase < 8; ++phase)
+            CHECK(_zx_contention_delay_at(&machine, starts[i] + phase) == patterns[i][phase]);
+
+        machine.ula_timing = ZX_ULA_TIMING_LATE;
+        if (gate_array) {
+            CHECK(_zx_contention_delay_at(&machine, starts[i] - 1u) == 0);
+            for (unsigned phase = 0; phase < 8; ++phase)
+                CHECK(_zx_contention_delay_at(&machine, starts[i] + phase) == patterns[i][phase]);
+        }
+        else {
+            CHECK(_zx_contention_delay_at(&machine, starts[i]) == 0);
+            for (unsigned phase = 0; phase < 8; ++phase)
+                CHECK(_zx_contention_delay_at(&machine, starts[i] + 1u + phase) == patterns[i][phase]);
+        }
     }
 }
 

@@ -17,7 +17,7 @@ size_t next_state_size(void)
 
 bool next_state_thumbnail(const NextState *state, uint32_t pixels[50 * 40])
 {
-    if (!state || !pixels || state->version != 5) return false;
+    if (!state || !pixels || state->version != 6) return false;
     int width = state->core.framebuffer_width;
     if (width != 320 && width != 640) return false;
     for (int y = 0; y < 40; ++y)
@@ -36,7 +36,7 @@ bool next_state_capture(const NextMachine *machine, NextState *state)
     if (!machine || !machine->initialized || !state || machine->dma.in_transfer)
         return false;
     memset(state, 0, offsetof(NextState, core));
-    state->version = 5;
+    state->version = 6;
     state->mounted[0] = machine->sd_card.image != NULL;
     state->mounted[1] = machine->sd_card_2.image != NULL;
     NextUartInfo info = {0};
@@ -78,7 +78,7 @@ static bool next_card_matches(const NextSdCard *card, const NextSdCard *saved, b
 
 bool next_state_restore(NextMachine *machine, const NextState *state)
 {
-    if (!machine || !machine->initialized || !state || state->version != 5)
+    if (!machine || !machine->initialized || !state || state->version != 6)
         return false;
     const NextMachine *saved = &state->core;
     if (!saved->initialized || !next_card_matches(&machine->sd_card, &saved->sd_card, state->mounted[0]) ||

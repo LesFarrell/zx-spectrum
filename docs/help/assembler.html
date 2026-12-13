@@ -48,8 +48,14 @@ loop:
 <tr><td><code>DEFS count[, fill]</code> / <code>DS count[, fill]</code></td><td>Emit repeated bytes, zero by default.</td></tr>
 <tr><td><code>INCLUDE "source.asm"</code></td><td>Assemble another source file in place, including mid-file. Relative paths start from the current source file.</td></tr>
 <tr><td><code>INCBIN "file.bin"</code></td><td>Copy a raw binary file into the output at the current assembly address. Relative paths resolve from the source file containing the directive.</td></tr>
+<tr><td><code>MACRO name[, param]</code> … <code>ENDM</code></td><td>Define a macro (also <code>.MACRO</code>, <code>name MACRO …</code>, or <code>name: MACRO …</code>). Invoking <code>name arg</code> expands the body with whole-word parameter substitution outside quotes and comments. Macros may invoke other macros; recursive expansion is reported as an error.</td></tr>
 </table>
-<p>The assembler has no macro support.</p>
+<p>Example:</p>
+<pre><code>MACRO loadval,val
+ LD A,val
+ INC A
+ENDM
+&nbsp;&nbsp;loadval $42</code></pre>
 <h2 id="supported-instructions">Supported instructions</h2>
 <p>Common Z80 instructions include <code>LD</code>, <code>JP</code>, <code>JR</code>, <code>DJNZ</code>, <code>CALL</code>, <code>RET</code>, <code>INC</code>, <code>DEC</code>, <code>ADD</code>, <code>SUB</code>, <code>AND</code>, <code>OR</code>, <code>XOR</code>, <code>CP</code>, <code>PUSH</code>, <code>POP</code>, <code>IN</code>, <code>OUT</code>, <code>EX</code>, <code>DI</code>, <code>EI</code>, and <code>RST</code>. For an opcode the assembler does not recognise, use <code>DB</code> to emit its bytes.</p>
 <h3>Spectrum Next (Z80N)</h3>

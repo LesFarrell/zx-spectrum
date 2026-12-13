@@ -4108,6 +4108,759 @@ static bool app_assembler_expand_source(
     return true;
 }
 
+/* ---------------------------------------------------------------------------
+   Macro expansion (preprocessing stage over the INCLUDE-expanded source).
+
+   Definitions: `MACRO name[, params]`, `.MACRO name[, params]`,
+   `name MACRO [params]` or `name: MACRO [params]`, ended by ENDM/.ENDM.
+   Invocation: optional `label:` followed by the macro name and arguments.
+   Parameters are substituted as whole identifiers outside quotes and
+   comments; missing trailing arguments substitute as empty. Expanded
+   lines inherit the invocation line's source location for diagnostics.
+   --------------------------------------------------------------------------- */
+
+typedef struct AppAssemblerMacro {
+    char name[64];
+    char params[16][32];
+    size_t param_count;
+    char **body;
+    size_t body_count;
+    size_t body_capacity;
+} AppAssemblerMacro;
+
+typedef struct AppAssemblerMacroLine {
+    char *copy;
+    char labels[200];
+    char mnemonic[32];
+    char head[32];
+    char second[32];
+    const char *operands;
+    const char *second_rest;
+} AppAssemblerMacroLine;
+
+static void app_assembler_macro_parse_line(const char *line, AppAssemblerMacroLine *info)
+{
+    char *text;
+    char label[64];
+    size_t consumed;
+    size_t second_consumed;
+
+    memset(info, 0, sizeof(*info));
+    info->copy = _strdup(line);
+    if (info->copy == NULL)
+    {
+        return;
+    }
+    app_strip_comment(info->copy);
+    text = app_trim_inplace(info->copy);
+
+    consumed = app_read_upper_token(text, info->head, sizeof(info->head));
+    info->second_rest = text + consumed;
+    while (*info->second_rest != '\0' && isspace((unsigned char)*info->second_rest))
+    {
+        ++info->second_rest;
+    }
+    second_consumed = app_read_upper_token(info->second_rest, info->second,
+                                           sizeof(info->second));
+    info->second_rest += second_consumed;
+
+    while (app_parse_leading_label(&text, label, sizeof(label)))
+    {
+        const size_t used = strlen(info->labels);
+        snprintf(info->labels + used, sizeof(info->labels) - used, "%s: ", label);
+        text = app_trim_inplace(text);
+        if (*text == '\0')
+        {
+            break;
+        }
+    }
+    consumed = app_read_mnemonic(text, info->mnemonic, sizeof(info->mnemonic));
+    text += consumed;
+    info->operands = app_trim_inplace(text);
+}
+
+/* Splits a parameter list into trimmed identifier tokens. Returns the
+   count, or (size_t)-1 on an invalid/oversized list. */
+static size_t app_assembler_macro_split_params(const char *text,
+                                               char params[][32],
+                                               size_t capacity)
+{
+    size_t count = 0;
+    const char *cursor = text;
+
+    while (*cursor != '\0')
+    {
+        char token[32];
+        size_t length = 0;
+        while (*cursor == ' ' || *cursor == '\t' || *cursor == ',')
+        {
+            ++cursor;
+        }
+        if (*cursor == '\0')
+        {
+            break;
+        }
+        while (cursor[length] != '\0' && cursor[length] != ',')
+        {
+            ++length;
+        }
+        while (length > 0 && isspace((unsigned char)cursor[length - 1]))
+        {
+            --length;
+        }
+        if (length == 0 || length >= sizeof(token) || count >= capacity)
+        {
+            return (size_t)-1;
+        }
+        memcpy(token, cursor, length);
+        token[length] = '\0';
+        if (!app_is_symbol_name(token))
+        {
+            return (size_t)-1;
+        }
+        for (size_t i = 0; i < count; ++i)
+        {
+            if (app_equals_ignore_case(params[i], token))
+            {
+                return (size_t)-1;
+            }
+        }
+        snprintf(params[count], sizeof(params[count]), "%s", token);
+        ++count;
+        cursor += length;
+    }
+    return count;
+}
+
+/* Detects a macro definition header. Returns 1 with name/params filled,
+   0 when the line is not a definition, -1 for a malformed header. */
+static int app_assembler_macro_definition(const AppAssemblerMacroLine *info,
+                                          AppAssemblerMacro *macro)
+{
+    const char *params_text = NULL;
+
+    memset(macro, 0, sizeof(*macro));
+    if (strcmp(info->mnemonic, "MACRO") == 0)
+    {
+        if (info->labels[0] != '\0')
+        {
+            const char *colon = strchr(info->labels, ':');
+            const size_t length = colon != NULL ? (size_t)(colon - info->labels) : 0;
+            if (length == 0 || length >= sizeof(macro->name))
+            {
+                return -1;
+            }
+            memcpy(macro->name, info->labels, length);
+            macro->name[length] = '\0';
+            params_text = info->operands;
+        }
+        else
+        {
+            const char *cursor = info->operands;
+            size_t length = 0;
+            while (cursor[length] != '\0' && cursor[length] != ',' &&
+                   !isspace((unsigned char)cursor[length]))
+            {
+                ++length;
+            }
+            if (length == 0 || length >= sizeof(macro->name))
+            {
+                return -1;
+            }
+            memcpy(macro->name, cursor, length);
+            macro->name[length] = '\0';
+            params_text = cursor + length;
+        }
+    }
+    else if (info->labels[0] == '\0' && strcmp(info->second, "MACRO") == 0)
+    {
+        snprintf(macro->name, sizeof(macro->name), "%s", info->head);
+        params_text = info->second_rest;
+    }
+    else
+    {
+        return 0;
+    }
+    if (!app_is_symbol_name(macro->name))
+    {
+        return -1;
+    }
+    macro->param_count = app_assembler_macro_split_params(
+        params_text, macro->params, sizeof(macro->params) / sizeof(macro->params[0]));
+    if (macro->param_count == (size_t)-1)
+    {
+        return -1;
+    }
+    return 1;
+}
+
+static const AppAssemblerMacro *app_assembler_find_macro(
+    const AppAssemblerMacro *macros, size_t count, const char *name)
+{
+    for (size_t i = 0; i < count; ++i)
+    {
+        if (app_equals_ignore_case(macros[i].name, name))
+        {
+            return &macros[i];
+        }
+    }
+    return NULL;
+}
+
+/* Splits invocation arguments on top-level commas (quotes and bracket
+   nesting respected). Returns the count or (size_t)-1 when oversized. */
+static size_t app_assembler_macro_split_args(const char *text,
+                                             char arguments[][128],
+                                             size_t capacity)
+{
+    size_t count = 0;
+    size_t length = 0;
+    int depth = 0;
+    bool in_single = false;
+    bool in_double = false;
+    bool any = false;
+
+    while (isspace((unsigned char)*text))
+    {
+        ++text;
+    }
+    if (*text == '\0')
+    {
+        return 0;
+    }
+    for (const char *cursor = text;; ++cursor)
+    {
+        const char ch = *cursor;
+        if (ch == '\0' || (!in_single && !in_double && depth == 0 && ch == ','))
+        {
+            if (count >= capacity || length >= sizeof(arguments[0]))
+            {
+                return (size_t)-1;
+            }
+            while (length > 0 && isspace((unsigned char)arguments[count][length - 1]))
+            {
+                --length;
+            }
+            arguments[count][length] = '\0';
+            ++count;
+            length = 0;
+            any = true;
+            if (ch == '\0')
+            {
+                break;
+            }
+            continue;
+        }
+        if (ch == '\'' && !in_double)
+        {
+            if (!in_single && app_is_af_shadow_apostrophe(text, cursor))
+            {
+                /* AF' register apostrophe: ordinary character here. */
+            }
+            else
+            {
+                in_single = !in_single;
+            }
+        }
+        else if (ch == '"' && !in_single)
+        {
+            in_double = !in_double;
+        }
+        else if (!in_single && !in_double)
+        {
+            if (ch == '(' || ch == '[')
+            {
+                ++depth;
+            }
+            else if ((ch == ')' || ch == ']') && depth > 0)
+            {
+                --depth;
+            }
+        }
+        if (length == 0 && isspace((unsigned char)ch))
+        {
+            continue;
+        }
+        if (length + 1 >= sizeof(arguments[0]))
+        {
+            return (size_t)-1;
+        }
+        arguments[count][length++] = ch;
+        (void)any;
+    }
+    return count;
+}
+
+/* Substitutes whole-identifier parameter references in one body line.
+   Quotes and the comment tail are copied verbatim. */
+static char *app_assembler_macro_substitute(
+    const char *line,
+    const AppAssemblerMacro *macro,
+    char arguments[][128],
+    size_t argument_count)
+{
+    size_t capacity = strlen(line) * 2 + 64;
+    size_t length = 0;
+    char *result = (char *)malloc(capacity);
+    bool in_single = false;
+    bool in_double = false;
+    size_t i = 0;
+
+    if (result == NULL)
+    {
+        return NULL;
+    }
+    while (line[i] != '\0')
+    {
+        const char ch = line[i];
+        if (!in_single && !in_double &&
+            (ch == ';' || (ch == '/' && line[i + 1] == '/')))
+        {
+            while (line[i] != '\0')
+            {
+                if (length + 2 > capacity)
+                {
+                    capacity *= 2;
+                    result = (char *)realloc(result, capacity);
+                    if (result == NULL)
+                        return NULL;
+                }
+                result[length++] = line[i++];
+            }
+            break;
+        }
+        if (ch == '\'' && !in_double)
+        {
+            if (in_single || !app_is_af_shadow_apostrophe(line, line + i))
+            {
+                in_single = !in_single;
+            }
+        }
+        else if (ch == '"' && !in_single)
+        {
+            in_double = !in_double;
+        }
+        else if (!in_single && !in_double && app_is_label_start_char(ch) &&
+                 (i == 0 || !app_is_label_char(line[i - 1])))
+        {
+            size_t end = i + 1;
+            size_t replaced = (size_t)-1;
+            while (app_is_label_char(line[end]))
+            {
+                ++end;
+            }
+            for (size_t p = 0; p < macro->param_count; ++p)
+            {
+                if (strlen(macro->params[p]) == end - i &&
+                    _strnicmp(line + i, macro->params[p], end - i) == 0)
+                {
+                    replaced = p;
+                    break;
+                }
+            }
+            if (replaced != (size_t)-1)
+            {
+                const char *value = replaced < argument_count ?
+                                    arguments[replaced] : "";
+                const size_t value_length = strlen(value);
+                if (length + value_length + 1 > capacity)
+                {
+                    while (length + value_length + 1 > capacity)
+                    {
+                        capacity *= 2;
+                    }
+                    result = (char *)realloc(result, capacity);
+                    if (result == NULL)
+                        return NULL;
+                }
+                memcpy(result + length, value, value_length);
+                length += value_length;
+                i = end;
+                continue;
+            }
+        }
+        if (length + 2 > capacity)
+        {
+            capacity *= 2;
+            result = (char *)realloc(result, capacity);
+            if (result == NULL)
+                return NULL;
+        }
+        result[length++] = ch;
+        ++i;
+    }
+    result[length] = '\0';
+    return result;
+}
+
+static bool app_assembler_macro_fail(const AssemblerSourceLocation *location,
+                                     size_t fallback_line,
+                                     const char *message,
+                                     char *error_buffer,
+                                     size_t error_buffer_size)
+{
+    char final_error[512];
+    app_assembler_format_location_error(location, fallback_line, message,
+                                        final_error, sizeof(final_error));
+    snprintf(error_buffer, error_buffer_size, "%s", final_error);
+    return false;
+}
+
+static bool app_assembler_expand_macro_line(
+    AssemblerPreparedSource *out,
+    const char *line,
+    const AssemblerSourceLocation *location,
+    const AppAssemblerMacro *macros,
+    size_t macro_count,
+    unsigned depth,
+    char *error_buffer,
+    size_t error_buffer_size)
+{
+    AppAssemblerMacroLine info;
+    const AppAssemblerMacro *macro;
+    char arguments[16][128];
+
+    app_assembler_macro_parse_line(line, &info);
+    if (info.copy == NULL)
+    {
+        snprintf(error_buffer, error_buffer_size, "Out of memory.");
+        return false;
+    }
+    macro = app_assembler_find_macro(macros, macro_count, info.mnemonic);
+    if (macro == NULL)
+    {
+        const bool ok = app_assembler_append_prepared_line(
+            out, line, location != NULL ? location->path : NULL,
+            location != NULL ? location->line_number : 0,
+            error_buffer, error_buffer_size);
+        free(info.copy);
+        return ok;
+    }
+    if (depth >= 16)
+    {
+        char message[128];
+        snprintf(message, sizeof(message),
+                 "Macro expansion is too deep (recursive macro %s?).", macro->name);
+        free(info.copy);
+        return app_assembler_macro_fail(location, 0, message,
+                                        error_buffer, error_buffer_size);
+    }
+    {
+        char arguments_text[2048];
+        snprintf(arguments_text, sizeof(arguments_text), "%s", info.operands);
+        const size_t argument_count = app_assembler_macro_split_args(
+            arguments_text, arguments, sizeof(arguments) / sizeof(arguments[0]));
+        if (argument_count == (size_t)-1 ||
+            argument_count > macro->param_count)
+        {
+            char message[160];
+            snprintf(message, sizeof(message),
+                     "Macro %s expects %zu argument%s.",
+                     macro->name, macro->param_count,
+                     macro->param_count == 1 ? "" : "s");
+            free(info.copy);
+            return app_assembler_macro_fail(location, 0, message,
+                                            error_buffer, error_buffer_size);
+        }
+        for (size_t i = 0; i < macro->body_count; ++i)
+        {
+            char *substituted = app_assembler_macro_substitute(
+                macro->body[i], macro, arguments, argument_count);
+            char *expanded = substituted;
+            bool ok;
+            if (substituted == NULL)
+            {
+                free(info.copy);
+                snprintf(error_buffer, error_buffer_size, "Out of memory.");
+                return false;
+            }
+            if (i == 0 && info.labels[0] != '\0')
+            {
+                const size_t needed = strlen(info.labels) + strlen(substituted) + 1;
+                expanded = (char *)malloc(needed);
+                if (expanded == NULL)
+                {
+                    free(substituted);
+                    free(info.copy);
+                    snprintf(error_buffer, error_buffer_size, "Out of memory.");
+                    return false;
+                }
+                snprintf(expanded, needed, "%s%s", info.labels, substituted);
+                free(substituted);
+            }
+            ok = app_assembler_expand_macro_line(out, expanded, location,
+                                                 macros, macro_count, depth + 1,
+                                                 error_buffer, error_buffer_size);
+            free(expanded);
+            if (!ok)
+            {
+                free(info.copy);
+                return false;
+            }
+        }
+    }
+    free(info.copy);
+    return true;
+}
+
+/* Collects macro definitions, expands invocations into a fresh prepared
+   source, and replaces the prepared source on success. */
+static bool app_assembler_expand_macros(AssemblerPreparedSource *prepared,
+                                        char *error_buffer,
+                                        size_t error_buffer_size)
+{
+    char **lines = NULL;
+    size_t line_count = 0;
+    AppAssemblerMacro *macros = NULL;
+    size_t macro_count = 0;
+    size_t macro_capacity = 0;
+    AssemblerPreparedSource expanded;
+    bool success = true;
+
+    if (prepared->text == NULL)
+    {
+        return true;
+    }
+    {
+        const char *cursor = prepared->text;
+        while (*cursor != '\0')
+        {
+            const char *end = strchr(cursor, '\n');
+            size_t length = end != NULL ? (size_t)(end - cursor) : strlen(cursor);
+            char *line_copy;
+            if (length > 0 && cursor[length - 1] == '\r')
+            {
+                --length;
+            }
+            line_copy = (char *)malloc(length + 1);
+            if (line_copy == NULL)
+            {
+                snprintf(error_buffer, error_buffer_size, "Out of memory.");
+                return false;
+            }
+            memcpy(line_copy, cursor, length);
+            line_copy[length] = '\0';
+            lines = (char **)realloc(lines, (line_count + 1) * sizeof(lines[0]));
+            if (lines == NULL)
+            {
+                free(line_copy);
+                snprintf(error_buffer, error_buffer_size, "Out of memory.");
+                success = false;
+                goto fail;
+            }
+            lines[line_count++] = line_copy;
+            if (end == NULL)
+            {
+                break;
+            }
+            cursor = end + 1;
+        }
+    }
+
+    for (size_t i = 0; i < line_count && success;)
+    {
+        AppAssemblerMacroLine info;
+        AppAssemblerMacro candidate;
+        int definition;
+        app_assembler_macro_parse_line(lines[i], &info);
+        if (info.copy == NULL)
+        {
+            snprintf(error_buffer, error_buffer_size, "Out of memory.");
+            success = false;
+            break;
+        }
+        definition = app_assembler_macro_definition(&info, &candidate);
+        free(info.copy);
+        if (definition == 0)
+        {
+            ++i;
+            continue;
+        }
+        {
+            const AssemblerSourceLocation *location =
+                i < prepared->line_count ? &prepared->locations[i] : NULL;
+            if (definition < 0)
+            {
+                success = app_assembler_macro_fail(
+                    location, i + 1, "Invalid MACRO definition.",
+                    error_buffer, error_buffer_size);
+                break;
+            }
+            if (app_assembler_find_macro(macros, macro_count, candidate.name) != NULL)
+            {
+                char message[128];
+                snprintf(message, sizeof(message),
+                         "Duplicate macro definition: %s", candidate.name);
+                success = app_assembler_macro_fail(location, i + 1, message,
+                                                   error_buffer, error_buffer_size);
+                break;
+            }
+            if (macro_count == macro_capacity)
+            {
+                const size_t new_capacity = macro_capacity == 0 ? 16 : macro_capacity * 2;
+                AppAssemblerMacro *grown = (AppAssemblerMacro *)realloc(
+                    macros, new_capacity * sizeof(macros[0]));
+                if (grown == NULL)
+                {
+                    snprintf(error_buffer, error_buffer_size, "Out of memory.");
+                    success = false;
+                    break;
+                }
+                macros = grown;
+                macro_capacity = new_capacity;
+            }
+            macros[macro_count] = candidate;
+            ++macro_count;
+            ++i;
+            {
+                bool terminated = false;
+                while (i < line_count)
+                {
+                    AppAssemblerMacroLine body_info;
+                    int nested;
+                    app_assembler_macro_parse_line(lines[i], &body_info);
+                    if (body_info.copy == NULL)
+                    {
+                        snprintf(error_buffer, error_buffer_size, "Out of memory.");
+                        success = false;
+                        break;
+                    }
+                    if (strcmp(body_info.mnemonic, "ENDM") == 0)
+                    {
+                        free(body_info.copy);
+                        ++i;
+                        terminated = true;
+                        break;
+                    }
+                    {
+                        AppAssemblerMacro ignored;
+                        nested = app_assembler_macro_definition(&body_info, &ignored);
+                    }
+                    free(body_info.copy);
+                    if (nested != 0)
+                    {
+                        const AssemblerSourceLocation *body_location =
+                            i < prepared->line_count ? &prepared->locations[i] : NULL;
+                        success = app_assembler_macro_fail(
+                            body_location, i + 1,
+                            "Nested MACRO definitions are not supported.",
+                            error_buffer, error_buffer_size);
+                        break;
+                    }
+                    {
+                        AppAssemblerMacro *macro = &macros[macro_count - 1];
+                        if (macro->body_count == macro->body_capacity)
+                        {
+                            const size_t new_capacity =
+                                macro->body_capacity == 0 ? 16 : macro->body_capacity * 2;
+                            char **grown = (char **)realloc(
+                                macro->body, new_capacity * sizeof(macro->body[0]));
+                            if (grown == NULL)
+                            {
+                                snprintf(error_buffer, error_buffer_size,
+                                         "Out of memory.");
+                                success = false;
+                                break;
+                            }
+                            macro->body = grown;
+                            macro->body_capacity = new_capacity;
+                        }
+                        macro->body[macro->body_count] = _strdup(lines[i]);
+                        if (macro->body[macro->body_count] == NULL)
+                        {
+                            snprintf(error_buffer, error_buffer_size,
+                                     "Out of memory.");
+                            success = false;
+                            break;
+                        }
+                        ++macro->body_count;
+                        ++i;
+                    }
+                }
+                if (success && !terminated)
+                {
+                    char message[128];
+                    snprintf(message, sizeof(message),
+                             "Macro %s is not terminated by ENDM.",
+                             macros[macro_count - 1].name);
+                    success = app_assembler_macro_fail(location, 0, message,
+                                                       error_buffer,
+                                                       error_buffer_size);
+                }
+            }
+        }
+    }
+
+    if (success && macro_count != 0)
+    {
+        bool in_definition = false;
+        memset(&expanded, 0, sizeof(expanded));
+        for (size_t i = 0; i < line_count && success; ++i)
+        {
+            const AssemblerSourceLocation *location =
+                i < prepared->line_count ? &prepared->locations[i] : NULL;
+            AppAssemblerMacroLine info;
+            app_assembler_macro_parse_line(lines[i], &info);
+            if (info.copy == NULL)
+            {
+                snprintf(error_buffer, error_buffer_size, "Out of memory.");
+                success = false;
+                break;
+            }
+            if (in_definition)
+            {
+                if (strcmp(info.mnemonic, "ENDM") == 0)
+                {
+                    in_definition = false;
+                }
+                free(info.copy);
+                continue;
+            }
+            {
+                AppAssemblerMacro ignored;
+                const int definition = app_assembler_macro_definition(&info, &ignored);
+                free(info.copy);
+                if (definition != 0)
+                {
+                    in_definition = true;
+                    continue;
+                }
+            }
+            success = app_assembler_expand_macro_line(
+                &expanded, lines[i], location, macros, macro_count, 0,
+                error_buffer, error_buffer_size);
+        }
+        if (success)
+        {
+            free(prepared->text);
+            free(prepared->locations);
+            *prepared = expanded;
+        }
+        else
+        {
+            free(expanded.text);
+            free(expanded.locations);
+        }
+    }
+
+fail:
+    for (size_t i = 0; i < macro_count; ++i)
+    {
+        for (size_t j = 0; j < macros[i].body_count; ++j)
+        {
+            free(macros[i].body[j]);
+        }
+        free(macros[i].body);
+    }
+    free(macros);
+    for (size_t i = 0; i < line_count; ++i)
+    {
+        free(lines[i]);
+    }
+    free(lines);
+    return success;
+}
+
 /* Builds the final source buffer used by ORG scanning and the two assembly
    passes, expanding any nested INCLUDE directives first. */
 static bool app_assembler_prepare_source(
@@ -4136,6 +4889,11 @@ static bool app_assembler_prepare_source(
             include_depth,
             status_buffer,
             status_buffer_size))
+    {
+        app_assembler_free_prepared_source(prepared);
+        return false;
+    }
+    if (!app_assembler_expand_macros(prepared, status_buffer, status_buffer_size))
     {
         app_assembler_free_prepared_source(prepared);
         return false;

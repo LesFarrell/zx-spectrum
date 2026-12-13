@@ -53,6 +53,35 @@ static void expect_bytes(const char *source, uint16_t org,
     app_assembler_free_binary_output(&output);
 }
 
+static bool assemble_prepared_text(const char *source, uint16_t org,
+                                   AssemblerBinaryOutput *output, char *status, size_t status_size)
+{
+    AssemblerPreparedSource prepared = {0};
+    bool ok;
+    memset(output, 0, sizeof(*output));
+    if (!app_assembler_prepare_source(&test_app, source, &prepared, status, status_size))
+        return false;
+    ok = app_assemble_source(&test_app, org, &prepared, false, output, status, status_size);
+    app_assembler_free_prepared_source(&prepared);
+    return ok;
+}
+
+static void expect_bytes_prepared(const char *source, uint16_t org,
+                                  const uint8_t *expected, size_t expected_size)
+{
+    AssemblerBinaryOutput output;
+    char status[256] = {0};
+    const bool ok = assemble_prepared_text(source, org, &output, status, sizeof(status));
+    if (!ok)
+        fprintf(stderr, "assemble (prepared) failed: %s\nsource:\n%s\n", status, source);
+    CHECK(ok);
+    CHECK(output.length == expected_size);
+    if (ok && output.length == expected_size)
+        CHECK(memcmp(output.bytes, expected, expected_size) == 0);
+    CHECK(output.start_address == org);
+    app_assembler_free_binary_output(&output);
+}
+
 static void test_assembler(void)
 {
     /* Basic instruction, label and forward JR branch. */
@@ -105,6 +134,75 @@ static void test_assembler(void)
                      "DB $FF\n"
                      "DS 1,$FF\n",
                      0x8000, expected, sizeof(expected));
+    }
+    /* Macros: parameter substitution, labelled invocation, nesting. */
+    {
+        static const uint8_t expected[] = {0x3E, 0x42, 0x3C, 0x3E, 0x01, 0x3C, 0x76};
+        expect_bytes_prepared("MACRO loadval,val\n"
+                              " LD A,val\n"
+                              " INC A\n"
+                              "ENDM\n"
+                              "ORG $8000\n"
+                              " loadval $42\n"
+                              " loadval 1\n"
+                              " HALT\n",
+                              0x8000, expected, sizeof(expected));
+    }
+    {
+        static const uint8_t expected[] = {0x3E, 0x03, 0x3D, 0x20, 0xFD, 0x76};
+        expect_bytes_prepared("MACRO countdown\n"
+                              "loop2: DEC A\n"
+                              " JR NZ,loop2\n"
+                              "ENDM\n"
+                              "ORG $8000\n"
+                              " LD A,3\n"
+                              "start: countdown\n"
+                              " HALT\n",
+                              0x8000, expected, sizeof(expected));
+    }
+    {
+        static const uint8_t expected[] = {0x06, 0x9A, 0x21, 0x34, 0x12, 0x76};
+        expect_bytes_prepared("ldrr MACRO reg,val\n"
+                              " LD reg,val\n"
+                              "ENDM\n"
+                              "ORG $8000\n"
+                              " ldrr B,$9A\n"
+                              " ldrr HL,$1234\n"
+                              " HALT\n",
+                              0x8000, expected, sizeof(expected));
+    }
+    {
+        static const uint8_t expected[] = {0x3C, 0x3C, 0x76};
+        expect_bytes_prepared(".MACRO once\n"
+                              " INC A\n"
+                              "ENDM\n"
+                              "MACRO twice\n"
+                              " once\n"
+                              " once\n"
+                              "ENDM\n"
+                              "ORG $8000\n"
+                              " twice\n"
+                              " HALT\n",
+                              0x8000, expected, sizeof(expected));
+    }
+    /* Macro errors: too many arguments, recursion, unterminated. */
+    {
+        AssemblerBinaryOutput output;
+        char status[256] = {0};
+        CHECK(!assemble_prepared_text("MACRO m\n INC A\nENDM\nORG $8000\n m 1\n",
+                                      0x8000, &output, status, sizeof(status)));
+        CHECK(status[0] != '\0');
+        app_assembler_free_binary_output(&output);
+        memset(&output, 0, sizeof(output));
+        CHECK(!assemble_prepared_text("MACRO r\n r\nENDM\nORG $8000\n r\n",
+                                      0x8000, &output, status, sizeof(status)));
+        CHECK(status[0] != '\0');
+        app_assembler_free_binary_output(&output);
+        memset(&output, 0, sizeof(output));
+        CHECK(!assemble_prepared_text("MACRO u\n INC A\nORG $8000\n u\n",
+                                      0x8000, &output, status, sizeof(status)));
+        CHECK(status[0] != '\0');
+        app_assembler_free_binary_output(&output);
     }
     /* Undefined label is an error naming the line. */
     {

@@ -2263,7 +2263,10 @@ bool spectrum_save_snapshot_szx_file(
     case SPECTRUM_MODEL_PLUS3: data[6] = 5; break;
     case SPECTRUM_MODEL_PENTAGON: data[6] = 7; break;
     }
-    data[7] = machine->ula_timing == ZX_ULA_TIMING_EARLY ? 1 : 0;
+    /* ZXSTMF_ALTERNATETIMINGS: flag 1 means late timings (libspectrum). */
+    data[7] = machine->ula_timing == ZX_ULA_TIMING_LATE &&
+              !machine->pentagon &&
+              machine->type != ZX_TYPE_PLUS2A && machine->type != ZX_TYPE_PLUS3 ? 1 : 0;
     uint8_t *next = data + SZX_HEADER_SIZE;
     uint8_t *z80 = spectrum_szx_block(&next, "Z80R", SZX_Z80R_SIZE);
     const bool halted = (machine->pins & Z80_HALT) != 0;
@@ -2353,7 +2356,7 @@ bool spectrum_save_snapshot_szx_file(
 typedef struct SpectrumSzxState
 {
     SpectrumModel model;
-    bool early_ula;
+    bool late_ula;
     uint8_t z80[SZX_Z80R_SIZE];
     uint8_t spcr[SZX_SPCR_SIZE];
     uint8_t ay[SZX_AY_SIZE];
@@ -2448,7 +2451,7 @@ static bool spectrum_parse_szx(
     }
     state->model = model;
 
-    state->early_ula = (data[7] & 1) != 0;
+    state->late_ula = (data[7] & 1) != 0;
     state->covox_value = 0x80;
     while (offset < data_size)
     {
@@ -2801,7 +2804,10 @@ bool spectrum_load_snapshot_szx_data(
         return false;
     }
     zx_unpage_peripherals(&spec->machine);
-    spec->machine.ula_timing = state.early_ula ? ZX_ULA_TIMING_EARLY : ZX_ULA_TIMING_STANDARD;
+    spec->machine.ula_timing = state.late_ula &&
+        !spec->machine.pentagon &&
+        spec->machine.type != ZX_TYPE_PLUS2A && spec->machine.type != ZX_TYPE_PLUS3
+        ? ZX_ULA_TIMING_LATE : ZX_ULA_TIMING_STANDARD;
 
     if (state.model == SPECTRUM_MODEL_48K)
     {

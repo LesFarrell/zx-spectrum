@@ -506,6 +506,61 @@ static void test_szx_uspeech_block(void)
     CHECK(restored.machine.uspeech_paged);
 }
 
+/* SZX alternate-timings flag: 1 means late timings on Ferranti
+   machines; gate-array machines ignore it on save and load. */
+static void test_szx_late_timing(void)
+{
+    static Spectrum source, restored;
+    static uint8_t data[256 * 1024];
+    char error[256];
+
+    spectrum_init(&source, SPECTRUM_MODEL_128K);
+    spectrum_init(&restored, SPECTRUM_MODEL_128K);
+    if (!spectrum_load_roms(&source, "src/roms/128.rom", NULL, error, sizeof(error)) ||
+        !spectrum_load_roms(&restored, "src/roms/128.rom", NULL, error, sizeof(error)))
+    {
+        fprintf(stderr, "%s\n", error);
+        CHECK(false);
+        return;
+    }
+    source.machine.ula_timing = ZX_ULA_TIMING_LATE;
+    CHECK(spectrum_save_snapshot_szx_file(&source, "build/tests/late.szx", error, sizeof(error)));
+    {
+        FILE *file = fopen("build/tests/late.szx", "rb");
+        CHECK(file != NULL);
+        if (file == NULL)
+            return;
+        const size_t size = fread(data, 1, sizeof(data), file);
+        fclose(file);
+        CHECK(size > 7 && data[7] == 1);
+        CHECK(spectrum_load_snapshot_szx_data(&restored, data, size, error, sizeof(error)));
+        CHECK(restored.machine.ula_timing == ZX_ULA_TIMING_LATE);
+    }
+
+    spectrum_init(&source, SPECTRUM_MODEL_PLUS3);
+    spectrum_init(&restored, SPECTRUM_MODEL_PLUS3);
+    if (!spectrum_load_roms(&source, "src/roms/plus3.rom", NULL, error, sizeof(error)) ||
+        !spectrum_load_roms(&restored, "src/roms/plus3.rom", NULL, error, sizeof(error)))
+    {
+        fprintf(stderr, "%s\n", error);
+        CHECK(false);
+        return;
+    }
+    source.machine.ula_timing = ZX_ULA_TIMING_LATE;
+    CHECK(spectrum_save_snapshot_szx_file(&source, "build/tests/late3.szx", error, sizeof(error)));
+    {
+        FILE *file = fopen("build/tests/late3.szx", "rb");
+        CHECK(file != NULL);
+        if (file == NULL)
+            return;
+        const size_t size = fread(data, 1, sizeof(data), file);
+        fclose(file);
+        CHECK(size > 7 && data[7] == 0);
+        CHECK(spectrum_load_snapshot_szx_data(&restored, data, size, error, sizeof(error)));
+        CHECK(restored.machine.ula_timing == ZX_ULA_TIMING_STANDARD);
+    }
+}
+
 typedef struct NextTiming {
     unsigned irq_ticks;
     unsigned ticks;
@@ -974,6 +1029,138 @@ static void test_next_av(void)
     next_machine_discard(&next);
 }
 
+static void pi_i2s_send_bit(NextMachine *next, bool bck, bool ws, bool sd)
+{
+    const uint32_t levels = (bck ? (1u << 18) : 0) | (ws ? (1u << 19) : 0) |
+                            (sd ? (1u << 21) : 0);
+    next_machine_set_pi_inputs(next, (1u << 18) | (1u << 19) | (1u << 21), levels);
+}
+
+static void pi_i2s_send_frame(NextMachine *next, int value, bool ws)
+{
+    const uint16_t bits = (uint16_t)(value & 0x1FFF);
+    for (int bit = 12; bit >= 0; --bit)
+    {
+        const bool sd = (bits >> bit) & 1;
+        pi_i2s_send_bit(next, false, ws, sd);
+        pi_i2s_send_bit(next, true, ws, sd);
+        pi_i2s_send_bit(next, false, ws, sd);
+    }
+}
+
+static void test_next_pi_i2s(void)
+{
+    static NextMachine next;
+    char error[256];
+    if (!next_machine_init(&next, error, sizeof(error)))
+    {
+        CHECK(false);
+        return;
+    }
+
+    /* Reset readbacks: $A2 reads 0x02, Pi levels centre, $2D reads 0. */
+    next_machine_reset(&next);
+    CHECK(next_machine_read_nextreg(&next, 0xA2) == 0x02);
+    CHECK(next_machine_read_nextreg(&next, 0x2C) == 0x80);
+    CHECK(next_machine_read_nextreg(&next, 0x2E) == 0x80);
+    CHECK(next_machine_read_nextreg(&next, 0x2D) == 0x00);
+    next_machine_write_nextreg(&next, 0xA2, 0xFF);
+    CHECK(next_machine_read_nextreg(&next, 0xA2) == 0xDF);
+
+    /* DAC writes are independent of the Pi level readbacks. */
+    next_machine_write_nextreg(&next, 0xA2, 0x00);
+    next_machine_write_nextreg(&next, 0x08, 0x18); /* DACs on */
+    next_machine_write_nextreg(&next, 0x2C, 0x40);
+    CHECK(next.dac[1] == 0x40);
+    CHECK(next_machine_read_nextreg(&next, 0x2C) == 0x80);
+
+    /* RX decode: L=-4096 -> 0, R=+4095 -> 1023, packed readback. */
+    next_machine_write_nextreg(&next, 0xA2, 0xD0); /* enL+enR+inout (SD=GPIO21) */
+    /* The FPGA commits the finished frame into the channel named by
+       the new WS level (i2s_receive LR load), so the WS=1 frame lands
+       in R and the WS=0 frame in L. */
+    pi_i2s_send_frame(&next, -4096, true);
+    pi_i2s_send_frame(&next, 4095, false);
+    pi_i2s_send_frame(&next, 0, true); /* commits the 4095 frame into L */
+    CHECK(next.pi_i2s_raw_l == 1023);
+    CHECK(next.pi_i2s_raw_r == 0);
+    CHECK(next_machine_read_nextreg(&next, 0x2C) == 0xFF);
+    CHECK(next_machine_read_nextreg(&next, 0x2E) == 0x00);
+    CHECK(next_machine_read_nextreg(&next, 0x2D) == 0x00);
+
+    /* Shared low-bits latch ordering: $2E overwrites $2C's latch. */
+    pi_i2s_send_frame(&next, 683, false); /* commits 0 frame into R */
+    pi_i2s_send_frame(&next, -4096, true); /* commits 683 frame into L -> 597 */
+    CHECK(next.pi_i2s_raw_l == 597);
+    CHECK(next_machine_read_nextreg(&next, 0x2C) == 149);
+    CHECK(next_machine_read_nextreg(&next, 0x2E) == 0x80); /* R=512 */
+    CHECK(next_machine_read_nextreg(&next, 0x2D) == 0x00);
+
+    /* Mute and single-side substitution. */
+    next_machine_write_nextreg(&next, 0xA2, 0xD8); /* + muteL */
+    CHECK(next_machine_read_nextreg(&next, 0x2C) == 0x80);
+    next_machine_write_nextreg(&next, 0xA2, 0x90); /* enL only (+inout) */
+    CHECK(next_machine_read_nextreg(&next, 0x2C) ==
+          next_machine_read_nextreg(&next, 0x2E));
+    next_machine_write_nextreg(&next, 0xA2, 0xD0);
+
+    /* EAR mode: mixer/readback centre, hysteresis follows raw tops. */
+    next_machine_write_nextreg(&next, 0xA2, 0xD1); /* + EAR bit */
+    CHECK(next_machine_read_nextreg(&next, 0x2C) == 0x80);
+    pi_i2s_send_frame(&next, 4095, true);
+    pi_i2s_send_frame(&next, 4095, false);
+    pi_i2s_send_frame(&next, -4096, true); /* commits L=+4095 */
+    CHECK(next.pi_fe_ear);
+    pi_i2s_send_frame(&next, -4096, false); /* commits R=+4095 */
+    pi_i2s_send_frame(&next, -4096, true); /* commits L=-4096 */
+    pi_i2s_send_frame(&next, 0, false); /* commits R=-4096 */
+    CHECK(!next.pi_fe_ear);
+    next_machine_write_nextreg(&next, 0xA2, 0xD0);
+
+    /* GPIO18-21 override while enabled (bank 2 = $9A). */
+    next_machine_write_nextreg(&next, 0x92, 0x3C);
+    next_machine_write_nextreg(&next, 0x9A, 0x3C);
+    next_machine_set_pi_inputs(&next, (1u << 18) | (1u << 20) | (1u << 21),
+                               (1u << 18) | (1u << 21));
+    /* TX shift register has shifted to zero: BCK=1 in, WS=0 in,
+       GPIO20=TX(0), GPIO21=input(1) with inout=1. */
+    CHECK((next_machine_read_nextreg(&next, 0x9A) & 0x3C) == 0x24);
+    next_machine_write_nextreg(&next, 0xA2, 0xC0); /* inout=0: TX on GPIO21 */
+    CHECK((next_machine_read_nextreg(&next, 0x9A) & 0x3C) == 0x04);
+
+    /* TX: at the falling edge after a WS boundary the R channel loads
+       (WS=1); with tx_r=0 the TX data bit on GPIO21 must fall to 0. */
+    next_machine_write_nextreg(&next, 0xA2, 0xC0);
+    pi_i2s_send_frame(&next, 0, false); /* prime ws_d=0, end BCK low */
+    next.pi_i2s_tx_l = 4095;
+    next.pi_i2s_tx_r = 0;
+    pi_i2s_send_bit(&next, false, true, false);
+    pi_i2s_send_bit(&next, true, true, false);
+    pi_i2s_send_bit(&next, false, true, false);
+    CHECK((next_machine_read_nextreg(&next, 0x9A) & 0x20) == 0);
+
+    /* Mixer contribution: raw L=1023 adds (1023-512)/2048 to the left. */
+    {
+        AudioCapture capture = {0};
+        next_machine_configure_audio(&next,
+            (chips_audio_callback_t){capture_stereo, &capture}, 44100, 16, 0.35f, 0.20f);
+        next.pi_i2s_raw_l = 1023;
+        next.pi_i2s_raw_r = 512;
+        next_machine_write_nextreg(&next, 0x08, 0x10); /* DACs off: Pi is ungated */
+        next_machine_write_nextreg(&next, 0xA2, 0xD0);
+        next_machine_exec_frame(&next);
+        CHECK(capture.peak[0] > 0.2f);
+        CHECK(capture.peak[1] < 0.01f);
+    }
+
+    /* Soft reset clears $A2 and the decoder. */
+    next_machine_write_nextreg(&next, 0x02, 0x01);
+    CHECK(next_machine_read_nextreg(&next, 0xA2) == 0x02);
+    CHECK(next.pi_i2s_raw_l == 512 && next.pi_i2s_raw_r == 512);
+    CHECK(!next.pi_fe_ear);
+    next_machine_discard(&next);
+}
+
 static bool next_i2c_send(NextMachine *next, uint8_t value)
 {
     for (unsigned bit = 0; bit < 8; ++bit) {
@@ -1392,6 +1579,83 @@ static void test_next_blitter(void)
         next_machine_exec_frame(&next);
         CHECK(next_machine_read_memory(&next, 0xA000) == 0x71);
         CHECK(next_machine_read_memory(&next, 0xA001) == 0xEE);
+    }
+
+    /* DDMA/base-DMA corner cases against dma.vhd. */
+    {
+        /* R5 auto-restart decodes only 10xx xx10 with bits 2:0 = 010:
+           $E2 must not enable it, $A2 must. */
+        static const uint8_t one_byte[] = {
+            0xC3, 0x7D, 0x00, 0x90, 0x01, 0x00, 0x14, 0x10, 0xAD, 0x00, 0xA0, 0xCF, 0x87
+        };
+        next_machine_reset(&next);
+        next_machine_write_memory(&next, 0x9000, 0x71);
+        next_machine_write_memory(&next, 0xA000, 0xEE);
+        next_dma_program(&next, 0x6B, one_byte, sizeof(one_byte));
+        next_machine_write_port(&next, 0x6B, 0xE2); /* not an R5 decode */
+        next.ticks += 1000;
+        next_dma_step(&next, next.ticks);
+        CHECK(next.dma.counter == 1 && !next.dma.active_burst);
+        CHECK(next_machine_read_memory(&next, 0xA000) == 0x71);
+        /* Status T bit clears once the DMA is idle again. */
+        next_machine_write_port(&next, 0x6B, 0xBF);
+        CHECK((next_machine_read_port(&next, 0x6B) & 1) == 0);
+        next_dma_program(&next, 0x6B, one_byte, sizeof(one_byte));
+        next_machine_write_port(&next, 0x6B, 0xA2); /* genuine R5 enable */
+        next.ticks += 1000;
+        next_dma_step(&next, next.ticks);
+        CHECK(next.dma.active_burst); /* auto-restarted */
+        next_machine_write_port(&next, 0x6B, 0x83);
+
+        /* Wedged by an R4 header with bit 4 and no following B bytes:
+           $C3 does not recover it (only a machine reset does). */
+        next_machine_reset(&next);
+        next_machine_write_port(&next, 0x6B, 0x91);
+        CHECK(next.dma.wedged);
+        next_machine_write_port(&next, 0x6B, 0xC3);
+        CHECK(next.dma.wedged);
+        next_machine_reset(&next);
+        CHECK(!next.dma.wedged);
+
+        /* Live block-length shorten mid-burst and $CF reload. */
+        static const uint8_t burst32[] = {
+            0xC3, 0x7D, 0x00, 0x90, 0x20, 0x00, 0x14, 0x10, 0xCD, 0x00, 0xA0, 0xCF, 0x87
+        };
+        next_machine_reset(&next);
+        for (unsigned i = 0; i < 6; ++i)
+        {
+            next_machine_write_memory(&next, (uint16_t)(0x9000 + i), (uint8_t)(0x10 + i));
+            next_machine_write_memory(&next, (uint16_t)(0xA000 + i), 0xEE);
+        }
+        next_dma_program(&next, 0x6B, burst32, sizeof(burst32));
+        next.ticks += 14; /* two 7-cycle bytes (A=4,B=3) */
+        next_dma_step(&next, next.ticks);
+        CHECK(next.dma.counter == 2);
+        next_machine_write_port(&next, 0x6B, 0xBF);
+        CHECK((next_machine_read_port(&next, 0x6B) & 1) == 1); /* T mid-block */
+        next_machine_write_port(&next, 0x6B, 0x25); /* R0: len-low follows */
+        next_machine_write_port(&next, 0x6B, 0x04); /* shorten to 4 */
+        next.ticks += 1000;
+        next_dma_step(&next, next.ticks);
+        CHECK(next.dma.counter == 4);
+        CHECK(next_machine_read_memory(&next, 0xA000) == 0x10);
+        CHECK(next_machine_read_memory(&next, 0xA003) == 0x13);
+        CHECK(next_machine_read_memory(&next, 0xA004) == 0xEE);
+
+        /* Transfers to/from the DMA command port itself are suppressed
+           while the DMA owns the bus. */
+        static const uint8_t to_dma_port[] = {
+            0xC3, 0x7D, 0x00, 0x90, 0x02, 0x00, 0x14, 0x10, 0x08, 0xCD, 0x6B, 0x00, 0xCF, 0x87
+        };
+        next_machine_reset(&next);
+        next_machine_write_memory(&next, 0x9000, 0xC3);
+        next_machine_write_memory(&next, 0x9001, 0x91);
+        next_dma_program(&next, 0x6B, to_dma_port, sizeof(to_dma_port));
+        next.ticks += 1000;
+        next_dma_step(&next, next.ticks);
+        CHECK(next.dma.counter == 2);
+        CHECK(!next.dma.wedged);
+        CHECK(next.dma.active_burst == false);
     }
 
     static const uint8_t compatible[] = {
@@ -1885,10 +2149,12 @@ int main(void)
     test_snapshot_round_trips();
     test_classic_audio_reconfigure();
     test_szx_uspeech_block();
+    test_szx_late_timing();
     test_classic_video();
     test_classic_live_fetch();
     test_next_serial_hardware();
     test_next_av();
+    test_next_pi_i2s();
     test_next_peripheral_ports();
     test_next_nmi_button();
     test_next_divmmc_automap_exit();

@@ -151,7 +151,13 @@ static void next_dma_transfer_byte(NextMachine *machine, NextDma *dma) {
     const bool destination_io = dma->a_to_b ? dma->b_is_io : dma->a_is_io;
     uint8_t value = dma->ddma_fill;
     if (!fill) {
-        if (source_io)
+        if (source_io && ((uint8_t)source == 0x6B || (uint8_t)source == 0x0B)) {
+            /* The DMA command port is not decoded while the DMA owns
+               the bus (zxnext.vhd port_dma_rd/wr gated by holds_bus);
+               the read floats high and does not advance DMA state. */
+            value = 0xFF;
+        }
+        else if (source_io)
             value = next_machine_read_port(machine, (uint16_t)source);
         else if (physical)
             value = next_machine_read_sram(machine, source);
@@ -162,7 +168,12 @@ static void next_dma_transfer_byte(NextMachine *machine, NextDma *dma) {
     ++dma->counter;
     --dma->remaining;
     if (fill || (flags & NEXT_DDMA_TRANSPARENT) == 0 || value != dma->ddma_transparent) {
-        if (destination_io)
+        if (destination_io &&
+            ((uint8_t)destination == 0x6B || (uint8_t)destination == 0x0B)) {
+            /* Self-write to the DMA command port is dropped while the
+               DMA holds the bus. */
+        }
+        else if (destination_io)
             next_machine_write_port(machine, (uint16_t)destination, value);
         else if (physical)
             next_machine_write_sram(machine, destination, value);
@@ -215,7 +226,32 @@ static uint64_t next_dma_per_byte_cycles(const NextMachine *machine, const NextD
     if (p > per) {
         per = p;
     }
+    /* Prescaled transfers pay bus acquire/reacquire cycles per byte
+       (WAITING_ACK in dma.vhd): 2 in burst mode, 1 in continuous. */
+    if (dma->prescaler != 0) {
+        per += dma->mode == NEXT_DMA_MODE_BURST ? 2 : 1;
+    }
     return per;
+}
+
+/* True when the next byte's read or write cycle is stretched by ULA
+   contention right now (FPGA wait_n stalls TRANSFERING_READ_4/WRITE_4). */
+static bool next_dma_endpoint_waiting(const NextMachine *machine, const NextDma *dma) {
+    const uint8_t flags = next_dma_flags(dma);
+    const bool physical = (flags & NEXT_DDMA_PHYSICAL) != 0;
+    const bool fill = (flags & NEXT_DDMA_FILL) != 0;
+    const uint32_t source = dma->a_to_b ? dma->cur_a : dma->cur_b;
+    const uint32_t destination = dma->a_to_b ? dma->cur_b : dma->cur_a;
+    const bool source_io = dma->a_to_b ? dma->a_is_io : dma->b_is_io;
+    const bool destination_io = dma->a_to_b ? dma->b_is_io : dma->a_is_io;
+    if (physical)
+        return false;
+    if (!fill && !source_io &&
+        next_machine_dma_wait(machine, (uint16_t)source, false) != 0) {
+        return true;
+    }
+    return !destination_io &&
+           next_machine_dma_wait(machine, (uint16_t)destination, true) != 0;
 }
 
 static void next_dma_finish_block(NextDma *dma) {
@@ -224,8 +260,11 @@ static void next_dma_finish_block(NextDma *dma) {
         next_dma_load_addresses(dma);
         dma->counter = next_dma_counter_init(dma);
     }
-    /* at_least_one (status T bit) survives end-of-block; it is cleared
-       only by the $8B/$C3/$83 reinitialisation commands. */
+    else {
+        /* Entering IDLE clears the status T bit (dma.vhd IDLE state);
+           auto-restarted blocks never enter IDLE, so T survives those. */
+        dma->at_least_one = false;
+    }
 }
 
 /* Bytes left in the block from the current counter position. */
@@ -267,14 +306,25 @@ void next_dma_step(NextMachine *machine, uint64_t now) {
     per = next_dma_per_byte_cycles(machine, dma);
     dma->in_transfer = true;
     while (dma->remaining > 0 && now >= dma->next_due) {
+        if (next_dma_endpoint_waiting(machine, dma)) {
+            /* wait_n asserted: stall this byte one tick (charged to a
+               burst-mode CPU like the other bus-wait cycles). */
+            ++dma->next_due;
+            if (!dma->hold_cpu) {
+                ++dma->pending_charge;
+            }
+            break;
+        }
         next_dma_transfer_byte(machine, dma);
         if (!dma->in_transfer) {
             return;
         }
         dma->at_least_one = true;
         if (!dma->hold_cpu) {
-            /* A held CPU is not running, so the bus time is already spent. */
-            dma->pending_charge += next_dma_byte_cycles_for(dma);
+            /* A held CPU is not running, so the bus time is already spent.
+               Prescaled burst bytes also charge the acquire cycles. */
+            dma->pending_charge += next_dma_byte_cycles_for(dma) +
+                (dma->prescaler != 0 ? 2 : 0);
         }
         dma->next_due += per;
     }
@@ -306,9 +356,15 @@ static void next_dma_apply_pending(NextMachine *machine, NextDma *dma, uint8_t o
         break;
     case NEXT_DMA_OP_BLOCK_LEN_LOW:
         dma->block_len = (uint16_t)((dma->block_len & 0xFF00u) | value);
+        if (dma->active_burst) {
+            dma->remaining = next_dma_block_bytes(dma);
+        }
         break;
     case NEXT_DMA_OP_BLOCK_LEN_HIGH:
         dma->block_len = (uint16_t)((dma->block_len & 0x00FFu) | ((uint16_t)value << 8));
+        if (dma->active_burst) {
+            dma->remaining = next_dma_block_bytes(dma);
+        }
         break;
     case NEXT_DMA_OP_PORT_B_LOW:
         dma->port_b_start = (uint16_t)((dma->port_b_start & 0xFF00u) | value);
@@ -354,7 +410,8 @@ static void next_dma_apply_pending(NextMachine *machine, NextDma *dma, uint8_t o
         }
         break;
     case NEXT_DMA_OP_DDMA_LOW:
-        dma->ddma_geometry[(dma->ddma_command - 0xE3) >> 2] = value;
+        dma->ddma_geometry[(dma->ddma_command - 0xE3) >> 2] =
+            (uint16_t)((dma->ddma_geometry[(dma->ddma_command - 0xE3) >> 2] & 0xFF00u) | value);
         break;
     case NEXT_DMA_OP_DDMA_HIGH:
         dma->ddma_geometry[(dma->ddma_command - 0xE3) >> 2] =
@@ -362,7 +419,7 @@ static void next_dma_apply_pending(NextMachine *machine, NextDma *dma, uint8_t o
                        ((uint16_t)value << 8));
         break;
     case NEXT_DMA_OP_DDMA_X_LOW:
-        dma->ddma_x = value;
+        dma->ddma_x = (uint16_t)((dma->ddma_x & 0xFF00u) | value);
         break;
     case NEXT_DMA_OP_DDMA_X_HIGH:
         dma->ddma_x = (uint16_t)((dma->ddma_x & 0xFFu) | ((uint16_t)(value & 1) << 8));
@@ -424,10 +481,18 @@ static void next_dma_command(NextMachine *machine, NextDma *dma, uint8_t value) 
         next_dma_load_addresses(dma);
         dma->counter = next_dma_counter_init(dma);
         dma->end_of_block = false;
+        if (dma->active_burst) {
+            /* Live reload: the FSM continues against the new
+               addresses and a fresh count (dma.vhd $CF handling). */
+            dma->remaining = next_dma_block_bytes(dma);
+        }
         break;
     case 0xD3:
         dma->counter = next_dma_counter_init(dma);
         dma->end_of_block = false;
+        if (dma->active_burst) {
+            dma->remaining = next_dma_block_bytes(dma);
+        }
         break;
     case 0x87:
         next_dma_trigger(machine, dma);
@@ -529,7 +594,11 @@ static void next_dma_decode_base(NextMachine *machine, NextDma *dma, uint8_t val
         break;
     }
     case 0x02:
-        dma->auto_restart = (value & 0x20) != 0;
+        /* R5 decodes only 10xx xx10 with bits 2:0 = 010 (dma.vhd);
+           other 1xxxxxx10 values are not commands and are ignored. */
+        if ((value & 0xC7) == 0x82) {
+            dma->auto_restart = (value & 0x20) != 0;
+        }
         break;
     default:
         next_dma_command(machine, dma, value);
@@ -540,12 +609,8 @@ static void next_dma_decode_base(NextMachine *machine, NextDma *dma, uint8_t val
 void next_dma_write_command(NextMachine *machine, uint8_t value) {
     NextDma *dma = &machine->dma;
     if (dma->wedged) {
-        /* DMA_RESET is the one command accepted while wedged. */
-        if (value == 0xC3)
-        {
-            dma->wedged = false;
-            next_dma_command(machine, dma, value);
-        }
+        /* The write sequencer is stuck in a dead state (dma.vhd
+           R4_BYTE_2): no command is decoded until a machine reset. */
         return;
     }
     if (dma->pending_count > 0) {

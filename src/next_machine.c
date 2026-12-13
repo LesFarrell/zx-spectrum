@@ -318,6 +318,7 @@ static float next_audio_soft_limit(float sample)
 /* Runs at Fsys/8 regardless of CPU turbo. The AYs tick at Fsys/16 and are
    averaged between output samples, which the beeper paces at the host rate. */
 static void next_machine_sync_uart(NextMachine *machine);
+static void next_pi_audio_levels(const NextMachine *machine, unsigned *left, unsigned *right);
 
 static void next_audio_tick(NextMachine *machine)
 {
@@ -385,6 +386,21 @@ static void next_audio_tick(NextMachine *machine)
             /* DACs A and B feed the left channel, C and D the right. */
             left += (float)((int)machine->dac[0] + (int)machine->dac[1] - 256) * NEXT_DAC_GAIN;
             right += (float)((int)machine->dac[2] + (int)machine->dac[3] - 256) * NEXT_DAC_GAIN;
+        }
+        {
+            /* Pi I2S: deviation of one unsigned-10 level from centre 512
+               is worth one 8-bit DAC channel (gain 1/2048), ungated by
+               the DAC enable. Also captures the TX sample pair. */
+            unsigned pi_left, pi_right;
+            next_pi_audio_levels(machine, &pi_left, &pi_right);
+            left += (float)((int)pi_left - 512) / 2048.0f;
+            right += (float)((int)pi_right - 512) / 2048.0f;
+            machine->pi_i2s_tx_l = (int16_t)(left * 4095.0f);
+            machine->pi_i2s_tx_r = (int16_t)(right * 4095.0f);
+            if (machine->pi_i2s_tx_l > 4095) machine->pi_i2s_tx_l = 4095;
+            if (machine->pi_i2s_tx_l < -4096) machine->pi_i2s_tx_l = -4096;
+            if (machine->pi_i2s_tx_r > 4095) machine->pi_i2s_tx_r = 4095;
+            if (machine->pi_i2s_tx_r < -4096) machine->pi_i2s_tx_r = -4096;
         }
         left = next_audio_soft_limit(next_audio_dc_block(machine, 0, left));
         right = next_audio_soft_limit(next_audio_dc_block(machine, 1, right));
@@ -617,6 +633,138 @@ static bool next_pi_redirected(const NextMachine *machine)
     return (machine->nextregs[0x0B] & 0xA1) == 0xA1;
 }
 
+/* ---- Pi-header I2S (FPGA i2s slave receiver/transmitter) ---- */
+
+static bool next_pi_i2s_enabled(const NextMachine *machine)
+{
+    return (machine->nextregs[0xA2] & 0xC0) != 0;
+}
+
+/* Substituted Pi levels per zxnext.vhd pi_audio_L/R: centre (512) when
+   disabled, muted or in EAR mode; a single enabled side feeds both. */
+static void next_pi_audio_levels(const NextMachine *machine, unsigned *left, unsigned *right)
+{
+    const uint8_t ctl = machine->nextregs[0xA2];
+    const bool en = (ctl & 0xC0) != 0;
+    if (!en || (ctl & 0x08) != 0 || (ctl & 0x01) != 0)
+        *left = 512;
+    else if ((ctl & 0x80) != 0)
+        *left = machine->pi_i2s_raw_l;
+    else
+        *left = machine->pi_i2s_raw_r;
+    if (!en || (ctl & 0x04) != 0 || (ctl & 0x01) != 0)
+        *right = 512;
+    else if ((ctl & 0x40) != 0)
+        *right = machine->pi_i2s_raw_r;
+    else
+        *right = machine->pi_i2s_raw_l;
+}
+
+static void next_pi_i2s_update_ear(NextMachine *machine)
+{
+    const uint8_t ctl = machine->nextregs[0xA2];
+    const unsigned combined = ((machine->pi_i2s_raw_l >> 8) & 3) |
+                              ((machine->pi_i2s_raw_r >> 8) & 3);
+    if (!next_pi_i2s_enabled(machine) || (ctl & 0x01) == 0)
+        machine->pi_fe_ear = false;
+    else if (machine->pi_fe_ear && combined == 0)
+        machine->pi_fe_ear = false;
+    else if (!machine->pi_fe_ear && combined == 3)
+        machine->pi_fe_ear = true;
+}
+
+static void next_pi_i2s_reset_decoder(NextMachine *machine)
+{
+    machine->pi_i2s_raw_l = 512;
+    machine->pi_i2s_raw_r = 512;
+    machine->pi_i2s_shift = 0;
+    machine->pi_i2s_tx_shift = 0x1000;
+    machine->pi_i2s_tx_l = 0;
+    machine->pi_i2s_tx_r = 0;
+    machine->pi_i2s_count = 12;
+    machine->pi_i2s_low2 = 0;
+    machine->pi_i2s_ws_d = false;
+    machine->pi_i2s_wsp_e = false;
+    machine->pi_i2s_have_ws = false;
+    machine->pi_i2s_sck_prev = (machine->pi_gpio_inputs & (1u << 18)) != 0;
+    machine->pi_fe_ear = false;
+}
+
+/* Edge decode driven synchronously from pin transitions (the FPGA polls
+   at 28 MHz; the audio tick at Fsys/8 would alias a 1.536 MHz BCK). */
+static void next_pi_i2s_on_edges(NextMachine *machine, uint32_t old_levels, uint32_t new_levels)
+{
+    const uint8_t ctl = machine->nextregs[0xA2];
+    const bool inout = (ctl & 0x10) != 0;
+    const bool old_bck = (old_levels & (1u << 18)) != 0;
+    const bool new_bck = (new_levels & (1u << 18)) != 0;
+    const bool ws = (new_levels & (1u << 19)) != 0;
+    const bool sd = ((new_levels >> (inout ? 21 : 20)) & 1) != 0;
+
+    if (!next_pi_i2s_enabled(machine) || old_bck == new_bck)
+        return;
+    if (new_bck)
+    {
+        /* Rising BCK: sample SD (stable since the falling edge). The
+           FPGA slave raises wsp here when WS differs from the previous
+           rising edge, which marks the frame boundary. */
+        if (!machine->pi_i2s_have_ws)
+        {
+            machine->pi_i2s_have_ws = true;
+            machine->pi_i2s_ws_d = ws;
+            machine->pi_i2s_shift = sd ? (uint16_t)(1u << 13) : 0;
+            machine->pi_i2s_count = 12;
+            machine->pi_i2s_wsp_e = false;
+        }
+        else if (ws != machine->pi_i2s_ws_d)
+        {
+            /* WS changed at the preceding falling edge: commit the
+               finished frame (new WS=0 -> R, else L, as in the FPGA). */
+            int signed13 = (int)(machine->pi_i2s_shift >> 1);
+            int raw;
+            if (signed13 >= 4096)
+                signed13 -= 8192;
+            raw = (signed13 + 4096) >> 3;
+            if (raw < 0)
+                raw = 0;
+            if (raw > 1023)
+                raw = 1023;
+            if (!ws)
+                machine->pi_i2s_raw_r = (uint16_t)raw;
+            else
+                machine->pi_i2s_raw_l = (uint16_t)raw;
+            next_pi_i2s_update_ear(machine);
+            machine->pi_i2s_shift = sd ? (uint16_t)(1u << 13) : 0;
+            machine->pi_i2s_count = 12;
+            machine->pi_i2s_wsp_e = true;
+            machine->pi_i2s_ws_d = ws;
+        }
+        else
+        {
+            if (sd)
+                machine->pi_i2s_shift |= (uint16_t)(1u << machine->pi_i2s_count);
+            if (machine->pi_i2s_count != 0)
+                --machine->pi_i2s_count;
+        }
+    }
+    else
+    {
+        /* Falling BCK: if the preceding rising edge saw a WS change
+           (wsp), load the TX channel for the next bit; else shift. */
+        if (machine->pi_i2s_wsp_e)
+        {
+            const int16_t value = !ws ? machine->pi_i2s_tx_l : machine->pi_i2s_tx_r;
+            machine->pi_i2s_tx_shift = (uint16_t)(value & 0x1FFF);
+            machine->pi_i2s_wsp_e = false;
+        }
+        else
+        {
+            machine->pi_i2s_tx_shift = (uint16_t)((machine->pi_i2s_tx_shift << 1) & 0x1FFF);
+        }
+    }
+    machine->pi_i2s_sck_prev = new_bck;
+}
+
 static void next_update_pi_inputs(NextMachine *machine)
 {
     const uint8_t mode = next_pi_redirected(machine) ? 0 : machine->nextregs[0xA0];
@@ -633,6 +781,8 @@ static void next_reset_gpio(NextMachine *machine)
     machine->nextregs[0x98] = 0xFF;
     machine->nextregs[0x99] = 1;
     machine->nextregs[0x0B] = 1;
+    machine->nextregs[0xA2] = 0;
+    next_pi_i2s_reset_decoder(machine);
     next_wifi_redirect_esp(machine->wifi, false);
     machine->nextregs[0xA0] = 0;
     machine->pi_spi_mosi = 1;
@@ -644,12 +794,15 @@ static void next_reset_gpio(NextMachine *machine)
 
 void next_machine_set_pi_inputs(NextMachine *machine, uint32_t mask, uint32_t levels)
 {
+    uint32_t old_levels;
     if (!machine || !machine->initialized) return;
     next_machine_sync_uart(machine);
     mask &= 0x0FFFFFFF;
+    old_levels = machine->pi_gpio_inputs;
     machine->pi_gpio_driven |= mask;
     machine->pi_gpio_inputs = (machine->pi_gpio_inputs & ~mask) | (levels & mask);
     next_update_pi_inputs(machine);
+    next_pi_i2s_on_edges(machine, old_levels, machine->pi_gpio_inputs);
 }
 
 static void next_set_cpu_speed(NextMachine *machine, uint8_t value);
@@ -1714,6 +1867,21 @@ static uint8_t next_pi_gpio(const NextMachine *machine, uint8_t reg)
         if (bank == 2 && (uart & 0x10))
             pins = (pins & ~3) | ((uart >> 2) & 3);
     }
+    if (bank == 2 && next_pi_i2s_enabled(machine))
+    {
+        /* GPIO18/19 are BCK/WS inputs; GPIO20/21 follow $A2 bit 4, with
+           the FPGA TX data on the output side. */
+        const uint8_t ctl = machine->nextregs[0xA2];
+        const uint8_t bck = (uint8_t)((machine->pi_gpio_inputs >> 18) & 1);
+        const uint8_t ws = (uint8_t)((machine->pi_gpio_inputs >> 19) & 1);
+        const uint8_t in20 = (uint8_t)((machine->pi_gpio_inputs >> 20) & 1);
+        const uint8_t in21 = (uint8_t)((machine->pi_gpio_inputs >> 21) & 1);
+        const uint8_t tx_sd = (uint8_t)((machine->pi_i2s_tx_shift >> 12) & 1);
+        const uint8_t side20 = (ctl & 0x10) ? tx_sd : in20;
+        const uint8_t side21 = (ctl & 0x10) ? in21 : tx_sd;
+        pins = (uint8_t)((pins & ~0x3C) | (bck << 2) | (ws << 3) |
+                         (side20 << 4) | (side21 << 5));
+    }
     return pins;
 }
 
@@ -1888,6 +2056,28 @@ uint8_t next_machine_read_nextreg(const NextMachine *machine, uint8_t reg)
                          ((machine->sprite_clip_index & 3) << 2) |
                          (machine->layer2_clip_index & 3));
     }
+    if (reg == 0xA2)
+        /* Bit 5 reads 0 and the dead slave bit 1 reads 1 (zxnext.vhd). */
+        return (uint8_t)((machine->nextregs[reg] & 0xDD) | 0x02);
+    if (reg == 0x2C || reg == 0x2D || reg == 0x2E)
+    {
+        /* Live Pi levels: $2C/$2E return bits 9:2 and latch bits 1:0
+           (shared) for $2D. Writes remain the DAC channel registers. */
+        NextMachine *mutable_machine = (NextMachine *)machine;
+        unsigned left, right;
+        next_pi_audio_levels(machine, &left, &right);
+        if (reg == 0x2C)
+        {
+            mutable_machine->pi_i2s_low2 = (uint8_t)(left & 3);
+            return (uint8_t)(left >> 2);
+        }
+        if (reg == 0x2E)
+        {
+            mutable_machine->pi_i2s_low2 = (uint8_t)(right & 3);
+            return (uint8_t)(right >> 2);
+        }
+        return (uint8_t)(machine->pi_i2s_low2 << 6);
+    }
     return machine->nextregs[reg];
 }
 
@@ -1915,9 +2105,25 @@ static void next_set_cpu_speed(NextMachine *machine, uint8_t value)
         machine->raster_subcycle = clock % (8 / new_multiplier);
         if (machine->dma.active_burst && machine->dma.prescaler != 0 &&
             machine->dma.next_due > machine->ticks)
-            machine->dma.next_due = machine->ticks +
-                ((machine->dma.next_due - machine->ticks) * new_multiplier +
-                 old_multiplier - 1) / old_multiplier;
+        {
+            /* Rescale only when the prescaler wait dominated the byte
+               period at the old speed; byte-cycle-bound periods are
+               speed-independent in cycle units (dma.vhd prescaler
+               timer only inserts wait beyond the byte cycles). */
+            const NextDma *dma = &machine->dma;
+            const bool fill = !dma->z80_mode && (dma->ddma_flags & 8) != 0;
+            const uint32_t byte_cycles = fill
+                ? (dma->a_to_b ? dma->b_cycle_len : dma->a_cycle_len)
+                : (uint32_t)dma->a_cycle_len + dma->b_cycle_len;
+            const uint64_t prescaler_tstates =
+                4ull * dma->prescaler * old_multiplier;
+            if (prescaler_tstates > byte_cycles)
+            {
+                machine->dma.next_due = machine->ticks +
+                    ((machine->dma.next_due - machine->ticks) * new_multiplier +
+                     old_multiplier - 1) / old_multiplier;
+            }
+        }
         machine->audio_cpu_divider = (int)((uint64_t)(unsigned)machine->audio_cpu_divider * new_multiplier /
                                            old_multiplier);
     }
@@ -2116,6 +2322,15 @@ static void next_write_nextreg(NextMachine *machine, uint8_t reg, uint8_t value)
         value = (uint8_t)(timing | lock | type);
     }
     machine->nextregs[reg] = value;
+    if (reg == 0xA2)
+    {
+        /* Disabling I2S holds the decoder in reset in the FPGA; the
+           EAR hysteresis follows the new enable/EAR-mode bits. */
+        if (!next_pi_i2s_enabled(machine))
+            next_pi_i2s_reset_decoder(machine);
+        else
+            next_pi_i2s_update_ear(machine);
+    }
     if (reg == 0x0A)
         next_select_sd(machine, machine->sd_chip_select);
     if (reg == 0xA0 || reg == 0x0B)
@@ -2640,6 +2855,15 @@ static uint8_t next_contention_delay(const NextMachine *machine, uint64_t pins)
     return delay;
 }
 
+/* ULA contention wait (FPGA wait_n) for a DMA memory cycle at this
+   address right now; 0 when the cycle can proceed immediately. */
+uint8_t next_machine_dma_wait(const NextMachine *machine, uint16_t address, bool is_write)
+{
+    uint64_t pins = Z80_MREQ | (is_write ? Z80_WR : Z80_RD) |
+                    ((uint64_t)address << 16);
+    return next_contention_delay(machine, pins);
+}
+
 uint8_t next_machine_read_port(NextMachine *machine, uint16_t port)
 {
     const uint8_t port_lsb = (uint8_t)port;
@@ -2806,7 +3030,7 @@ uint8_t next_machine_read_port(NextMachine *machine, uint16_t port)
         const uint16_t columns = (uint16_t)(~(port >> 8)) & 0xFF;
         const uint16_t lines = kbd_test_lines(&machine->keyboard, columns) |
                                next_joystick_key_lines(machine, columns);
-        const bool ear_high = machine->tape_input == NULL ||
+        const bool ear_high = machine->pi_fe_ear || machine->tape_input == NULL ||
             machine->tape_input(machine->tape_user_data, machine->tape_ticks);
         return (uint8_t)(0xA0 | (ear_high ? 0x40 : 0) | ((~lines) & 0x1F));
     }
