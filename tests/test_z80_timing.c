@@ -148,6 +148,26 @@ static void test_z80n_timings(void)
         CHECK(cpu.hl == 0);
         CHECK((cpu.f & Z80_CF) == 0);
     }
+
+    /* PIXELDN: T80N increments the packed Y field, so Y=255 wraps within
+       the same screen third (5FE0h -> 4000h), unlike classic INC H. */
+    {
+        static const uint8_t pixeldn[] = { 0xED, 0x93 };
+        static const struct { uint16_t hl, expected; } cases[] = {
+            { 0x4000, 0x4100 }, { 0x43E0, 0x44E0 }, { 0x5FE0, 0x4000 },
+            { 0x47E0, 0x4800 }, { 0x4838, 0x4938 },
+        };
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i)
+        {
+            z80_t cpu;
+            (void)run_z80n_instruction(pixeldn, sizeof(pixeldn), &cpu,
+                                       cases[i].hl, 0, 0, 0);
+            if (cpu.hl != cases[i].expected)
+                fprintf(stderr, "PIXELDN %04X: got %04X expected %04X\n",
+                        cases[i].hl, cpu.hl, cases[i].expected);
+            CHECK(cpu.hl == cases[i].expected);
+        }
+    }
 }
 
 /* SCF/CCF Q-factor: Y/X copy from A only when the preceding instruction
@@ -159,12 +179,18 @@ static void test_scf_ccf_q_factor(void)
     static const uint8_t ccf_preserved[] = { 0xAF, 0x3E, 0x00, 0x3F, 0x76 };
     static const uint8_t ccf_or_a[] = { 0xAF, 0x3E, 0x28, 0x3F, 0x76 };
     static const uint8_t dd_scf[] = { 0x3E, 0x28, 0xB7, 0x3E, 0x00, 0xDD, 0x37, 0x76 };
+    /* OUTINB and ADD HL,nn touch no flags in T80N, so SCF after them takes
+       the preserve path (F|A), not copy-from-A (value 0x05). */
+    static const uint8_t outinb_scf[] = { 0x3E, 0x28, 0xB7, 0x3E, 0x00, 0xED, 0x90, 0x37, 0x76 };
+    static const uint8_t addhl_nn_scf[] = { 0x3E, 0x28, 0xB7, 0x3E, 0x00, 0xED, 0x34, 0x00, 0x00, 0x37, 0x76 };
     static const struct { const uint8_t *program; size_t size; uint8_t expected; } cases[] = {
         { preserved, sizeof(preserved), 0x2D },
         { modified, sizeof(modified), 0x2D },
         { ccf_preserved, sizeof(ccf_preserved), 0x45 },
         { ccf_or_a, sizeof(ccf_or_a), 0x6D },
         { dd_scf, sizeof(dd_scf), 0x2D },
+        { outinb_scf, sizeof(outinb_scf), 0x2D },
+        { addhl_nn_scf, sizeof(addhl_nn_scf), 0x2D },
     };
 
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i)
@@ -172,6 +198,7 @@ static void test_scf_ccf_q_factor(void)
         uint8_t memory[65536] = {0};
         z80_t cpu;
         uint64_t pins = z80_init(&cpu);
+        z80_set_z80n_enabled(&cpu, true);
         memcpy(memory, cases[i].program, cases[i].size);
         pins = z80_prefetch(&cpu, 0);
         for (unsigned tick = 0; tick < 300; ++tick) {

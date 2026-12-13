@@ -1154,6 +1154,22 @@ static void test_next_blitter(void)
     CHECK(next_machine_read_sram(&next, xy + 256) == 0x99);
     CHECK(next_machine_read_sram(&next, 0x40000 + 9 * 0x4000 + 7 * 256 + 3) == 0);
 
+    /* Block length zero transfers exactly one byte (dma.vhd completes the
+       first byte before comparing the counter against the length). */
+    {
+        static const uint8_t zero_length[] = {
+            0xC3, 0x7D, 0x00, 0x90, 0, 0, 0x14, 0x10, 0xAD, 0x00, 0xA0, 0xCF, 0x87
+        };
+        next_machine_write_memory(&next, 0x9000, 0x71);
+        next_machine_write_memory(&next, 0x9001, 0x93);
+        next_machine_write_memory(&next, 0xA000, 0xEE);
+        next_machine_write_memory(&next, 0xA001, 0xEE);
+        next_dma_program(&next, 0x6B, zero_length, sizeof(zero_length));
+        next_machine_exec_frame(&next);
+        CHECK(next_machine_read_memory(&next, 0xA000) == 0x71);
+        CHECK(next_machine_read_memory(&next, 0xA001) == 0xEE);
+    }
+
     static const uint8_t compatible[] = {
         0xC3, 0xDF, 0x7D, 0, 0x90, 1, 0, 0x14, 0x10, 0xAD, 0, 0xA0, 0xCF, 0x87
     };

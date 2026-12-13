@@ -406,7 +406,31 @@ static void wd1772_command(Wd1772 *fdc, uint8_t command) {
                 else fdc->track = (uint8_t)(fdc->track + (fdc->step_direction_in ? 1 : -1));
             }
         }
-        wd1772_finish(fdc, *head == 0 ? WD1772_STATUS_TRACK_ZERO : 0);
+        {
+            uint8_t status = *head == 0 ? WD1772_STATUS_TRACK_ZERO : 0;
+            /* Verify bit (Type I): after positioning, the controller reads
+               ID fields until one matches the Track Register (within five
+               revolutions); failure sets Seek Error. */
+            if ((command & 0x04) != 0 && fdc->read_id != NULL)
+            {
+                bool verified = false;
+                for (unsigned index = 0; index < 256; ++index)
+                {
+                    uint8_t id[4];
+                    if (!fdc->read_id(fdc->user_data, fdc->drive, *head,
+                                      fdc->side, (uint8_t)index, id, NULL))
+                        break;
+                    if (id[0] == fdc->track)
+                    {
+                        verified = true;
+                        break;
+                    }
+                }
+                if (!verified)
+                    status |= WD1772_STATUS_RECORD_NOT_FOUND;
+            }
+            wd1772_finish(fdc, status);
+        }
         return;
     }
     if (operation == WD1772_COMMAND_READ_ADDRESS && wd1772_begin_address(fdc))

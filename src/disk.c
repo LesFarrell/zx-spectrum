@@ -266,6 +266,12 @@ static bool dsk_parse_fdi_data(DskImage *image, char *error_buffer, size_t error
             sector->r = entry[2];
             sector->n = entry[3];
             sector->st2 = (entry[4] & 0x80) != 0 ? 0x40 : 0;
+            /* CRC marks: bit n is set when the CRC was correct for size
+               code n. Only flag an error when some marks are present but
+               this sector's is clear (all-zero flags may mean the writer
+               never maintained them). */
+            sector->st1 = ((entry[4] & 0x3F) != 0 && entry[3] < 6 &&
+                           (entry[4] & (1u << entry[3])) == 0) ? 0x20 : 0;
             sector->size = sector_size;
             sector->stored_size = sector_size;
             sector->data = image->data + data_offset + track_offset + sector_offset;
@@ -690,6 +696,10 @@ static bool dsk_load_td0_data(
         ++track_count;
         offset += 4;
         for (uint8_t i = 0; i < sectors; ++i) {
+            if (offset + 6 > image->data_size) {
+                snprintf(error_buffer, error_buffer_size, "TD0 track is malformed.");
+                return false;
+            }
             const uint8_t size_code = data[offset + 3];
             const uint32_t size = dsk_size_from_code(size_code);
             const uint8_t flags = data[offset + 4];

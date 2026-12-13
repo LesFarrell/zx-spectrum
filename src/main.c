@@ -129,6 +129,7 @@ enum
     APP_MENU_MACHINE_NEXT_NMI = 1220,
     APP_MENU_MACHINE_NEXT_DRIVE = 1221,
     APP_MENU_MACHINE_NEXT_PI_UART = 1222,
+    APP_MENU_MACHINE_CUSTOM_ROM = 1223,
     APP_MENU_VIEW_FULLSCREEN = 1250,
     APP_MENU_VIEW_INTEGER_SCALING = 1251,
     APP_MENU_VIEW_SCANLINES = 1252,
@@ -907,6 +908,10 @@ static RomSet *app_rom_set_for_model(RomSelection *selection, SpectrumModel mode
 static const RomSet *app_rom_set_for_model_const(const RomSelection *selection, SpectrumModel model);
 static bool app_rom_set_is_available(const RomSet *set);
 static bool app_find_rom(char *out_path, size_t out_size, const char *filename);
+static bool app_validate_rom_path(
+    const char *path,
+    char *error_buffer,
+    size_t error_buffer_size);
 static void app_rom_set_set_paths(RomSet *set, const char *rom_a, const char *rom_b);
 static bool app_load_model_roms(
     AppState *app,
@@ -1375,6 +1380,7 @@ static HMENU app_create_menu(void)
     AppendMenuA(machine_menu, MF_STRING, APP_MENU_MACHINE_HOST_NETWORKING,
                 "Next Host &Networking");
     AppendMenuA(machine_menu, MF_STRING, APP_MENU_MACHINE_REWIND, "&Rewind 2 Seconds\tBackspace");
+    AppendMenuA(machine_menu, MF_STRING, APP_MENU_MACHINE_CUSTOM_ROM, "Load Custom &ROM...");
     AppendMenuA(view_menu, MF_STRING, APP_MENU_VIEW_FULLSCREEN, "&Fullscreen\tF11");
     AppendMenuA(view_menu, MF_STRING, APP_MENU_VIEW_INTEGER_SCALING, "&Integer Scaling");
     AppendMenuA(view_menu, MF_SEPARATOR, 0, NULL);
@@ -1516,6 +1522,7 @@ static const UINT app_classic_only_commands[] = {
     APP_MENU_DISK2_EJECT,
     APP_MENU_MACHINE_MULTIFACE,
     APP_MENU_MACHINE_MULTIFACE_NMI,
+    APP_MENU_MACHINE_CUSTOM_ROM,
     APP_MENU_TOOLS_POKE};
 
 static bool app_command_is_classic_only(UINT command)
@@ -5638,6 +5645,132 @@ static bool app_switch_next(
     return true;
 }
 
+static bool app_pick_rom_file(HWND hwnd, const char *title, char *out_path, size_t out_size)
+{
+    OPENFILENAMEA ofn = {0};
+    if (out_size == 0) return false;
+    out_path[0] = '\0';
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = hwnd;
+    ofn.lpstrFilter = "ROM Files (*.rom;*.bin)\0*.rom;*.bin\0All Files (*.*)\0*.*\0";
+    ofn.lpstrFile = out_path;
+    ofn.nMaxFile = (DWORD)out_size;
+    ofn.lpstrTitle = title;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    return GetOpenFileNameA(&ofn) != FALSE;
+}
+
+static bool app_rom_image_size(const char *path, uint64_t *size_out)
+{
+    WIN32_FILE_ATTRIBUTE_DATA attributes;
+    if (GetFileAttributesExA(path, GetFileExInfoStandard, &attributes) == FALSE)
+        return false;
+    *size_out = ((uint64_t)attributes.nFileSizeHigh << 32) | attributes.nFileSizeLow;
+    return true;
+}
+
+/* Machine > Load Custom ROM: pick a ROM image for the current classic
+   model, apply it to that model's ROM set for this session, and restart
+   the machine on it. The previous ROM set is restored if loading fails. */
+static void app_load_custom_rom(HWND hwnd, AppState *app)
+{
+    char error_buffer[512];
+    char first_path[MAX_PATH];
+    char second_path[MAX_PATH];
+    char title[128];
+    uint64_t size = 0;
+    const SpectrumModel model = app->spec.model;
+    RomSet *set;
+    RomSet previous;
+    const char *second = NULL;
+
+    if (app->machine_kind != APP_MACHINE_CLASSIC)
+    {
+        app_show_error("Custom ROMs apply to the classic models. For the Next, "
+                       "place firmware files in the nextzxos folder or roms\\next.");
+        return;
+    }
+    set = app_rom_set_for_model(&app->roms, model);
+    snprintf(title, sizeof(title), "Custom ROM for %s (first file)", app_model_name(model));
+    if (!app_pick_rom_file(hwnd, title, first_path, sizeof(first_path)))
+        return;
+    if (!app_validate_rom_path(first_path, error_buffer, sizeof(error_buffer)) ||
+        !app_rom_image_size(first_path, &size))
+    {
+        app_show_error(error_buffer);
+        return;
+    }
+    if (model == SPECTRUM_MODEL_PLUS2A || model == SPECTRUM_MODEL_PLUS3)
+    {
+        if (size != 0x10000)
+        {
+            snprintf(error_buffer, sizeof(error_buffer),
+                     "%s mode needs one combined 64 KB ROM file (this file is %llu bytes).",
+                     app_model_name(model), (unsigned long long)size);
+            app_show_error(error_buffer);
+            return;
+        }
+    }
+    else if (model == SPECTRUM_MODEL_48K)
+    {
+        if (size != 0x4000 && size != 0x8000)
+        {
+            snprintf(error_buffer, sizeof(error_buffer),
+                     "48K mode needs a 16 KB or 32 KB ROM file (this file is %llu bytes).",
+                     (unsigned long long)size);
+            app_show_error(error_buffer);
+            return;
+        }
+    }
+    else
+    {
+        if (size == 0x4000)
+        {
+            snprintf(title, sizeof(title), "Custom ROM for %s (second file)", app_model_name(model));
+            if (!app_pick_rom_file(hwnd, title, second_path, sizeof(second_path)))
+                return;
+            if (!app_validate_rom_path(second_path, error_buffer, sizeof(error_buffer)) ||
+                !app_rom_image_size(second_path, &size) || size != 0x4000)
+            {
+                snprintf(error_buffer, sizeof(error_buffer),
+                         "The second 128K-family ROM must be exactly 16 KB.");
+                app_show_error(error_buffer);
+                return;
+            }
+            second = second_path;
+        }
+        else if (size != 0x8000)
+        {
+            snprintf(error_buffer, sizeof(error_buffer),
+                     "%s mode needs a combined 32 KB ROM or two 16 KB ROM files (this file is %llu bytes).",
+                     app_model_name(model), (unsigned long long)size);
+            app_show_error(error_buffer);
+            return;
+        }
+    }
+
+    previous = *set;
+    app_rom_set_set_paths(set, first_path, second);
+    app_autotype_clear(app);
+    app_release_all_keys(app);
+    app_audio_flush(app);
+    tape_stop(&app->tape);
+    if (!app_load_model_roms(app, model, set, error_buffer, sizeof(error_buffer)))
+    {
+        char rollback_error[256];
+        *set = previous;
+        (void)app_load_model_roms(app, model, set, rollback_error, sizeof(rollback_error));
+        app_show_error(error_buffer);
+        return;
+    }
+    app_rewind_clear(app);
+    tape_rewind(&app->tape, (uint32_t)app->spec.machine.freq_hz);
+    app_apply_joystick_mask(app);
+    app_debug_machine_changed(app);
+    app_update_title(hwnd, &app->spec);
+    InvalidateRect(hwnd, NULL, FALSE);
+}
+
 /* Switches the running machine between 48K and 128K by reloading the ROM
    bundle assigned to that model, then persists the user's choice. */
 static void app_switch_model(HWND hwnd, AppState *app, SpectrumModel model)
@@ -7207,6 +7340,9 @@ static LRESULT CALLBACK app_wndproc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM l
                 {
                     MessageBeep(MB_ICONINFORMATION);
                 }
+                return 0;
+            case APP_MENU_MACHINE_CUSTOM_ROM:
+                app_load_custom_rom(hwnd, app);
                 return 0;
             case APP_MENU_MACHINE_MULTIFACE:
                 if (app->spec.multiface_rom_loaded ||

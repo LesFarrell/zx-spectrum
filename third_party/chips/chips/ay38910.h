@@ -440,22 +440,28 @@ static void _ay38910_update_values(ay38910_t* ay) {
     ay->env.period = (ay->period_env_coarse<<8)|ay->period_env_fine;
 }
 
-/* Current envelope output level index: 0..15 for AY types, the expanded
-   0..31 for the YM2149, whose envelope runs at twice the step rate. */
+/* Current envelope output level index: 0..15 for AY types (shape table),
+   0..31 for the YM2149. The YM generator follows MAME's model: the step
+   counter counts down from 31 and the output is step ^ attack, which
+   makes alternate sweeps run straight 0..31 instead of paired swaps. */
 static uint8_t _ay38910_env_level(const ay38910_t* ay) {
-    const uint8_t level = _ay38910_shapes[ay->env_shape_cycle & 0x0F][ay->env.shape_counter & 0x1F];
-    if (ay->type != AY38910_TYPE_YM2149) {
-        return level;
+    if (ay->type == AY38910_TYPE_YM2149) {
+        return (uint8_t)(ay->env.shape_counter ^ (ay->env.shape_sub ? 0x1F : 0));
     }
-    const int attack = (ay->env_shape_cycle & AY38910_ENV_ATTACK) != 0;
-    return (uint8_t)(level * 2 + (attack ? ay->env.shape_sub : 1 - ay->env.shape_sub));
+    return _ay38910_shapes[ay->env_shape_cycle & 0x0F][ay->env.shape_counter & 0x1F];
 }
 
 // reset the env shape generator, only called when env-shape register is updated
 static void _ay38910_restart_env_shape(ay38910_t* ay) {
     ay->env.shape_holding = false;
-    ay->env.shape_counter = 0;
-    ay->env.shape_sub = 0;
+    if (ay->type == AY38910_TYPE_YM2149) {
+        ay->env.shape_counter = 0x1F;
+        ay->env.shape_sub = (ay->env_shape_cycle & AY38910_ENV_ATTACK) != 0 ? 1 : 0;
+    }
+    else {
+        ay->env.shape_counter = 0;
+        ay->env.shape_sub = 0;
+    }
     ay->env.counter = 0;
     /* The output level follows the generator position, which has just
        been rewound: a decay shape must jump straight back to its first
@@ -560,16 +566,28 @@ bool ay38910_tick(ay38910_t* ay) {
             if (!ay->env.shape_holding) {
                 if (ym)
                 {
-                    ay->env.shape_sub ^= 1;
-                    if (ay->env.shape_sub == 0)
-                    {
-                        ay->env.shape_counter = (ay->env.shape_counter + 1) & 0x1F;
+                    /* MAME-model YM envelope: step counts down; at the
+                       wrap, hold shapes stop (toggling attack first when
+                       alternate) and looping shapes toggle attack on
+                       alternate sweeps. */
+                    int step = (int)ay->env.shape_counter - 1;
+                    const bool alternate =
+                        (ay->env_shape_cycle & AY38910_ENV_CONTINUE) != 0
+                            ? ((ay->env_shape_cycle & AY38910_ENV_ALTERNATE) != 0)
+                            : ((ay->env_shape_cycle & AY38910_ENV_ATTACK) != 0);
+                    if (step < 0) {
+                        if (ay->env.shape_hold) {
+                            if (alternate) ay->env.shape_sub ^= 1;
+                            ay->env.shape_holding = true;
+                            step = 0;
+                        }
+                        else {
+                            if (alternate && ((step & 0x20) != 0))
+                                ay->env.shape_sub ^= 1;
+                            step &= 0x1F;
+                        }
                     }
-                    if (ay->env.shape_hold && ay->env.shape_sub == 1 &&
-                        (0x1F == ay->env.shape_counter))
-                    {
-                        ay->env.shape_holding = true;
-                    }
+                    ay->env.shape_counter = (uint8_t)step;
                 }
                 else
                 {

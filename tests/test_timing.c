@@ -275,6 +275,49 @@ static void test_sound_chips(void)
         CHECK(count > 1000);
         CHECK(fabs(sum / (double)count) < 0.02);
     }
+
+    /* YM2149 envelope (MAME model): step counts down 31..0, alternate
+       shapes sweep straight back up 0..31, hold shapes stay constant. */
+    {
+        ay38910_t ym;
+        ay38910_init(&ym, &(ay38910_desc_t){ .type = AY38910_TYPE_YM2149,
+                                             .tick_hz = 1750000, .sound_hz = 44100,
+                                             .magnitude = 0.5f });
+        ay38910_set_register(&ym, 11, 1);
+        ay38910_set_register(&ym, 12, 0); /* envelope period 1 */
+        ay38910_set_register(&ym, 13, 0x0A); /* decay / attack alternate */
+        unsigned alternate[64];
+        for (unsigned step = 0; step < 64; ++step)
+        {
+            alternate[step] = ym.env.shape_state;
+            for (int i = 0; i < 8; ++i)
+                (void)ay38910_tick(&ym);
+        }
+        for (unsigned step = 0; step < 64; ++step)
+            CHECK(alternate[step] == (step < 32 ? 31 - step : step - 32));
+
+        ay38910_set_register(&ym, 13, 0x0B); /* decay, hold at top */
+        unsigned hold_top[40];
+        for (unsigned step = 0; step < 40; ++step)
+        {
+            hold_top[step] = ym.env.shape_state;
+            for (int i = 0; i < 8; ++i)
+                (void)ay38910_tick(&ym);
+        }
+        for (unsigned step = 32; step < 40; ++step)
+            CHECK(hold_top[step] == 31);
+
+        ay38910_set_register(&ym, 13, 0x09); /* decay, hold at zero */
+        unsigned hold_zero[40];
+        for (unsigned step = 0; step < 40; ++step)
+        {
+            hold_zero[step] = ym.env.shape_state;
+            for (int i = 0; i < 8; ++i)
+                (void)ay38910_tick(&ym);
+        }
+        for (unsigned step = 32; step < 40; ++step)
+            CHECK(hold_zero[step] == 0);
+    }
 }
 
 int main(void)

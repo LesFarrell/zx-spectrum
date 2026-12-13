@@ -845,23 +845,19 @@ static inline uint8_t _z80n_sz53(uint8_t val) {
     return (uint8_t)(_z80_szp_flags[val] & ~(uint8_t)Z80_PF);
 }
 
-// PIXELDN: advance HL one pixel row using the FPGA's Y-bitfield form,
-// which differs from the classic INC H trick at the Y-wrap boundary.
+// PIXELDN: advance HL one pixel row using the FPGA's Y-bitfield form
+// (t80n.vhd "Garry's version"): increment the packed field
+// H4H3:L7L6L5:H2H1H0 as an 8-bit value, so Y=255 wraps to Y=0 in the
+// same third (5FE0h -> 4000h) instead of carrying into the next third.
 static inline uint16_t _z80n_pixeldn(uint16_t hl) {
-    /* Classic next-line arithmetic: +256, and on a character-row edge
-       +32 in L with H either kept incremented (carry) or restored to
-       the previous VRAM third. Unlike a Y-field increment this carries
-       into the next third at the Y=255 wrap (5FE0h -> 6000h). */
-    uint8_t h = (uint8_t)(hl >> 8);
-    uint8_t l = (uint8_t)hl;
-    const uint8_t nh = (uint8_t)(h + 1);
-    if ((nh & 7) == 0) {
-        const uint16_t nl16 = (uint16_t)(l + 32);
-        h = nl16 > 0xFF ? nh : (uint8_t)(h & 0xF8);
-        l = (uint8_t)nl16;
-        return (uint16_t)(((uint16_t)h << 8) | l);
-    }
-    return (uint16_t)(hl + 0x100);
+    const uint8_t h = (uint8_t)(hl >> 8);
+    const uint8_t l = (uint8_t)hl;
+    const uint8_t v = (uint8_t)(((h & 0x18u) << 3) | ((l & 0xE0u) >> 5) << 3 |
+                                (h & 0x07u));
+    const uint8_t nv = (uint8_t)(v + 1);
+    const uint8_t nh = (uint8_t)((h & 0xE0u) | ((nv & 0xC0u) >> 3) | (nv & 0x07u));
+    const uint8_t nl = (uint8_t)(((nv & 0x38u) << 2) | (l & 0x1Fu));
+    return (uint16_t)(((uint16_t)nh << 8) | nl);
 }
 
 static inline bool _z80_ldi_ldd(z80_t* cpu, uint8_t val) {
@@ -1140,9 +1136,10 @@ static inline bool _z80_ed_modifies_flags(const z80_t* cpu, uint8_t op) {
         return true;
     }
     if (cpu->z80n_enabled) {
-        if (op == 0x90) return true;                   // OUTINB
+        /* Per t80n_mcode/t80n: TEST saves ALU flags; ADD rr,A writes
+           carry; OUTINB and ADD rr,nn touch no flags. */
+        if (op == 0x27) return true;                   // TEST nn
         if (op >= 0x31 && op <= 0x33) return true;     // ADD rr,A
-        if (op >= 0x34 && op <= 0x36) return true;     // ADD rr,nn
     }
     return false;
 }
@@ -3029,7 +3026,7 @@ uint64_t z80_tick(z80_t* cpu, uint64_t pins) {
             // LDIX/LDIRX and LDDX/LDDRX all increment DE; only HL direction differs
             cpu->de++;
             _z80_ldi_ldd(cpu,cpu->dlatch);
-            if((cpu->opcode==0xB4||cpu->opcode==0xBC)&&cpu->bc!=0){cpu->wz=--cpu->pc;--cpu->pc;cpu->z80n_delay_left=4;cpu->z80n_delay_step=Z80N_LDIX_T5;_goto(Z80N_DELAY_STEP);}
+            if((cpu->opcode==0xB4||cpu->opcode==0xBC)&&cpu->bc!=0){cpu->wz=--cpu->pc;--cpu->pc;cpu->f=(uint8_t)((cpu->f&~(Z80_YF|Z80_XF))|((cpu->pc&0x2000)?Z80_YF:0)|((cpu->pc&0x0800)?Z80_XF:0));cpu->z80n_delay_left=4;cpu->z80n_delay_step=Z80N_LDIX_T5;_goto(Z80N_DELAY_STEP);}
             _fetch();
         case Z80N_LDWS_T1: cpu->dlatch=_gd();_goto(Z80N_LDWS_T2);
         case Z80N_LDWS_T2: _wait();_mwrite(cpu->de,cpu->dlatch);cpu->z80n_delay_left=3;cpu->z80n_delay_step=Z80N_LDWS_T3;_goto(Z80N_DELAY_STEP);
@@ -3041,7 +3038,7 @@ uint64_t z80_tick(z80_t* cpu, uint64_t pins) {
         case Z80N_LDPIRX_T4:
             cpu->de++;
             _z80_ldi_ldd(cpu,cpu->dlatch);
-            if(cpu->bc!=0){cpu->wz=--cpu->pc;--cpu->pc;cpu->z80n_delay_left=4;cpu->z80n_delay_step=Z80N_LDPIRX_T5;_goto(Z80N_DELAY_STEP);}
+            if(cpu->bc!=0){cpu->wz=--cpu->pc;--cpu->pc;cpu->f=(uint8_t)((cpu->f&~(Z80_YF|Z80_XF))|((cpu->pc&0x2000)?Z80_YF:0)|((cpu->pc&0x0800)?Z80_XF:0));cpu->z80n_delay_left=4;cpu->z80n_delay_step=Z80N_LDPIRX_T5;_goto(Z80N_DELAY_STEP);}
             _fetch();
         case Z80N_OUTINB_T1: cpu->dlatch=_gd();_goto(Z80N_OUTINB_T2);
         case Z80N_OUTINB_T2: _iowrite(cpu->bc,cpu->dlatch);cpu->z80n_delay_left=5;cpu->z80n_delay_step=Z80N_OUTINB_T3;_goto(Z80N_DELAY_STEP);

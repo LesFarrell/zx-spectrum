@@ -237,8 +237,11 @@ static uint32_t next_dma_block_bytes(const NextDma *dma) {
             return 1;
         return (uint32_t)width * height;
     }
+    /* Block length 0 transfers a single byte: the VHDL FSM always
+       completes the first byte and only then compares the counter
+       against the length (dma.vhd TRANSFERING_WRITE_4). */
     if (dma->block_len == 0)
-        return 65536;
+        return 1;
     return dma->counter < dma->block_len ? (uint32_t)dma->block_len - dma->counter :
            dma->counter == 0xFFFF ? (uint32_t)dma->block_len + 1 : 1;
 }

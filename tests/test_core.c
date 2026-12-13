@@ -124,6 +124,20 @@ static bool fake_read_id(void *user_data, uint8_t drive, uint8_t track,
     return true;
 }
 
+/* IDs whose C byte never matches the head position (verify failure). */
+static bool fake_mismatch_read_id(void *user_data, uint8_t drive, uint8_t track,
+    uint8_t side, uint8_t index, uint8_t id[4], bool *deleted)
+{
+    (void)user_data;
+    if (drive != 0 || index >= 2) return false;
+    id[0] = (uint8_t)(track + 1);
+    id[1] = side;
+    id[2] = (uint8_t)(index + 1);
+    id[3] = 2;
+    if (deleted != NULL) *deleted = false;
+    return true;
+}
+
 static bool fake_track_read(void *user_data, uint8_t drive, uint8_t track,
     uint8_t side, uint8_t sector, uint8_t *buffer, uint32_t buffer_size,
     uint32_t *data_size, uint8_t *sector_status)
@@ -531,6 +545,26 @@ static void test_scl_expansion_and_td0_duplicates(void)
         CHECK(!dsk_load_data(&image, td0, 25, error, sizeof(error)));
         dsk_discard(&image);
     }
+    /* A TD0 track whose second sector header falls past the end of the
+       file (after the first sector's data block) must be rejected. */
+    {
+        static uint8_t td0[12 + 4 + 6 + 3 + 256];
+        DskImage image;
+        size_t offset = 12;
+        memset(td0, 0, sizeof(td0));
+        td0[0] = 'T'; td0[1] = 'D';
+        td0[offset++] = 2; td0[offset++] = 0; td0[offset++] = 0; td0[offset++] = 0;
+        td0[offset++] = 0; td0[offset++] = 0; td0[offset++] = 1;
+        td0[offset++] = 1; td0[offset++] = 0; td0[offset++] = 0;
+        td0[offset++] = 0x01; td0[offset++] = 0x01;
+        td0[offset++] = 0;
+        memset(td0 + offset, 0xAB, 256);
+        offset += 256;
+        CHECK(offset == sizeof(td0));
+        dsk_init(&image);
+        CHECK(!dsk_load_data(&image, td0, offset, error, sizeof(error)));
+        dsk_discard(&image);
+    }
     /* FDI: one cylinder/side, one 256-byte sector with the deleted flag. */
     {
         static uint8_t fdi[0x0E + 7 + 7 + 256];
@@ -553,14 +587,14 @@ static void test_scl_expansion_and_td0_duplicates(void)
         fdi[0x0E + 7 + 1] = 0;
         fdi[0x0E + 7 + 2] = 1;
         fdi[0x0E + 7 + 3] = 1;
-        fdi[0x0E + 7 + 4] = 0x80;
+        fdi[0x0E + 7 + 4] = 0x81; /* deleted + CRC mark for 128B only (this is 256B) */
         memset(fdi + 0x0E + 7 + 7, 0x7E, 256);
         dsk_init(&image);
         CHECK(dsk_load_data(&image, fdi, sizeof(fdi), error, sizeof(error)));
         CHECK(image.cylinder_count == 1 && image.side_count == 1);
         CHECK(dsk_read_sector(&image, 0, 0, 0, 1, 0xFF, buffer, sizeof(buffer), &data_size, &st1, &st2));
         CHECK(data_size == 256 && buffer[0] == 0x7E && buffer[255] == 0x7E);
-        CHECK(st2 == 0x40);
+        CHECK(st1 == 0x20 && st2 == 0x40);
         dsk_discard(&image);
     }
 }
@@ -755,6 +789,28 @@ static void test_wd1772(void)
         CHECK((wd1772_request_lines(&force_fdc) & 0x80) == 0);
         wd1772_sync(&force_fdc, 700001, 3500000); /* rotation wraps past index */
         CHECK((wd1772_request_lines(&force_fdc) & 0x80) != 0);
+    }
+
+    /* Type I verify: a matching ID on the destination track completes
+       cleanly; with no matching ID, Seek Error (status bit 4) is set. */
+    {
+        FakeFdc fake5 = {{1, 2, 3, 4}, 0};
+        Wd1772 verify_fdc;
+        wd1772_init(&verify_fdc, fake_read, fake_write, &fake5);
+        verify_fdc.read_id = fake_read_id;
+        wd1772_write_register(&verify_fdc, 3, 5); /* data = seek target */
+        wd1772_write_register(&verify_fdc, 0, 0x14); /* Seek + update + verify */
+        CHECK(wd1772_read_register(&verify_fdc, 1) == 5);
+        CHECK((wd1772_read_register(&verify_fdc, 0) & 0x10) == 0);
+        verify_fdc.read_id = fake_mismatch_read_id;
+        wd1772_write_register(&verify_fdc, 3, 7);
+        wd1772_write_register(&verify_fdc, 0, 0x14);
+        CHECK(wd1772_read_register(&verify_fdc, 1) == 7);
+        CHECK((wd1772_read_register(&verify_fdc, 0) & 0x10) != 0);
+        /* Without the verify bit the same seek succeeds. */
+        wd1772_write_register(&verify_fdc, 3, 9);
+        wd1772_write_register(&verify_fdc, 0, 0x10);
+        CHECK((wd1772_read_register(&verify_fdc, 0) & 0x10) == 0);
     }
 }
 
