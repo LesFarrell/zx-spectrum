@@ -258,6 +258,9 @@ typedef struct AudioState
     size_t ring_write;
     size_t ring_count;
     float decimation_fraction;
+    float decimation_left;
+    float decimation_right;
+    int decimation_count;
     float drift_drop_accum;
     ULONGLONG next_open_retry_tick;
     bool enabled;
@@ -287,6 +290,7 @@ typedef struct NextNexLoadState
     int active_key_code;
     int stage;
     int wait_frames;
+    int key_retries;
     size_t echo_length_before;
     bool active;
 } NextNexLoadState;
@@ -477,6 +481,8 @@ typedef struct DebugState
     bool stop_requested;
     bool point_hit;
     bool access_pending;
+    bool debugger_boundary_checked;
+    ULONGLONG debugger_last_refresh_ms;
     bool step_out_active;
     bool debugger_view_sync_pc;
     bool debugger_view_initialized;
@@ -2702,19 +2708,31 @@ static void app_audio_push_frames(AppState *app, const float *samples, int num_f
     /* Fractional decimation: emit one frame per `stride` input frames
        on average, preserving the achieved-speed ratio (an integer
        stride starves or floods the ring whenever the host runs at a
-       non-integer multiple of real time). */
+       non-integer multiple of real time). Emitted frames are the
+       average of the frames consumed since the previous emission
+       (a boxcar anti-alias filter) rather than a point sample, so
+       AY noise and DAC steps do not alias at 2x-8x speed. */
     const float step = 1.0f / stride;
     float phase = audio->decimation_fraction;
+    float sum_left = audio->decimation_left;
+    float sum_right = audio->decimation_right;
+    int sum_count = audio->decimation_count;
     for (int i = 0; i < num_frames; ++i)
     {
+        sum_left += samples[i * channels];
+        sum_right += samples[i * channels + channels - 1];
+        sum_count++;
         phase += step;
         if (phase < 1.0f)
         {
             continue;
         }
         phase -= 1.0f;
-        const float left = samples[i * channels];
-        const float right = samples[i * channels + channels - 1];
+        const float left = sum_left / (float)sum_count;
+        const float right = sum_right / (float)sum_count;
+        sum_left = 0.0f;
+        sum_right = 0.0f;
+        sum_count = 0;
 
         if (audio->ring_count == APP_AUDIO_RING_SAMPLES)
         {
@@ -2727,6 +2745,9 @@ static void app_audio_push_frames(AppState *app, const float *samples, int num_f
         audio->ring_count++;
     }
     audio->decimation_fraction = phase;
+    audio->decimation_left = sum_left;
+    audio->decimation_right = sum_right;
+    audio->decimation_count = sum_count;
 }
 
 /* Faster emulation produces proportionally more frames. Decimating the
@@ -2865,6 +2886,9 @@ static void app_audio_flush(AppState *app)
     audio->ring_write = 0;
     audio->ring_count = 0;
     audio->decimation_fraction = 0.0f;
+    audio->decimation_left = 0.0f;
+    audio->decimation_right = 0.0f;
+    audio->decimation_count = 0;
     audio->drift_drop_accum = 0.0f;
     if (audio->device != NULL)
     {
@@ -4509,6 +4533,7 @@ static bool app_start_bundled_nex(
     app->next_nexload.active_key_code = 0;
     app->next_nexload.stage = 0;
     app->next_nexload.wait_frames = 0;
+    app->next_nexload.key_retries = 0;
     app->next_nexload.active = true;
     app_add_recent_media(app, host_path);
     return true;
@@ -4569,6 +4594,7 @@ static bool app_start_bundled_snx(
     app->next_nexload.active_key_code = 0;
     app->next_nexload.stage = 0;
     app->next_nexload.wait_frames = 0;
+    app->next_nexload.key_retries = 0;
     app->next_nexload.active = true;
     app_add_recent_media(app, host_path);
     return true;
@@ -5204,24 +5230,39 @@ static void app_run_next_nexload(AppState *app)
                 load->echo_length_before))
         {
             app_next_nexload_release(app);
+            load->key_retries = 0;
             ++load->position;
             load->stage = 9;
             load->wait_frames = 0;
         }
         else if (++load->wait_frames >= 12)
         {
-            /* The key was held long enough to register even if the editor
-               echoed it differently; move on rather than typing it again. */
+            /* Same-key transitions (e.g. '"' then 'p' on the P key) can
+               swallow a press entirely: the echo shows the character
+               never arrived, so re-press the same character after the
+               released gap instead of silently dropping it (which made
+               bundled launches type a wrong filename). Only after a
+               few retries assume it registered with a different echo. */
             app_next_nexload_release(app);
-            ++load->position;
+            if (load->key_retries < 3)
+            {
+                ++load->key_retries;
+            }
+            else
+            {
+                load->key_retries = 0;
+                ++load->position;
+            }
             load->stage = 9;
             load->wait_frames = 0;
         }
         break;
     case 9:
         /* A few released frames let the ROM see a repeated key (such as
-           '"' followed by 'p', both on the P key) as a new press. */
-        if (++load->wait_frames >= 4)
+           '"' followed by 'p', both on the P key) as a new press. When
+           retrying a swallowed press, the ROM needs a longer all-up
+           gap to drop its latched shift/key state before the re-press. */
+        if (++load->wait_frames >= (load->key_retries > 0 ? 20 : 4))
             load->stage = 7;
         break;
     case 10:

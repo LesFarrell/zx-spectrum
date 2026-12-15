@@ -790,6 +790,7 @@ static bool dsk_load_td0_data(
                 if (image->owned_sector_count >=
                     (size_t)(max_cylinder + 1) * (max_side + 1) * 64u) {
                     free(decoded);
+                    sector->data = NULL; /* never leave a dangling pointer */
                     snprintf(error_buffer, error_buffer_size, "TD0 decoded sector count exceeds its geometry.");
                     return false;
                 }

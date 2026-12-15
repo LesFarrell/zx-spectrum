@@ -775,6 +775,41 @@ static bool tape_append_csw_rle(
     return pulse_count == expected_pulses;
 }
 
+/* CSW compression type 0: pulse durations are stored uncompressed as
+   little-endian 16-bit counts in units of 1/sample_rate seconds. */
+static bool tape_append_csw_raw(
+    TapeBuilder *builder,
+    const uint8_t *data,
+    size_t length,
+    uint32_t sample_rate,
+    uint32_t expected_pulses
+) {
+    if (sample_rate == 0 || length < (size_t)expected_pulses * 2u) {
+        return false;
+    }
+    for (uint32_t pulse = 0; pulse < expected_pulses; ++pulse) {
+        const uint32_t samples = tape_read_u16(&data[2u * pulse]);
+        uint64_t scaled_ticks;
+        uint32_t machine_ticks;
+        if (samples == 0) {
+            return false;
+        }
+        scaled_ticks = ((uint64_t)samples * 3500000u + (sample_rate / 2u)) / sample_rate;
+        if (scaled_ticks == 0) {
+            scaled_ticks = 1;
+        }
+        if (scaled_ticks > UINT32_MAX || !tape_consume_work(builder, 1) ||
+            !tape_tstates_to_ticks(builder->player->tick_hz, (uint32_t)scaled_ticks, &machine_ticks) ||
+            !tape_append_level(builder->player, machine_ticks, builder->current_level, false)) {
+            return false;
+        }
+        if (pulse + 1u < expected_pulses) {
+            builder->current_level = !builder->current_level;
+        }
+    }
+    return true;
+}
+
 static bool tape_append_csw_zrle(
     TapeBuilder *builder,
     const uint8_t *data,
@@ -1719,11 +1754,18 @@ static bool tape_parse_tzx(
                 const uint32_t sample_rate = tape_read_u24(&data[offset + 6]);
                 const uint8_t compression = data[offset + 9];
                 const uint32_t pulse_count = tape_read_u32(&data[offset + 10]);
-                if (compression != 1 && compression != 2) {
+                if (compression > 2) {
                     failure_message = "Unknown TZX CSW compression type";
                     goto finished;
                 }
-                if (!(compression == 1
+                if (!(compression == 0
+                        ? tape_append_csw_raw(
+                            &builder,
+                            &data[offset + 14],
+                            block_length - 10u,
+                            sample_rate,
+                            pulse_count)
+                        : compression == 1
                         ? tape_append_csw_rle(
                             &builder,
                             &data[offset + 14],
@@ -2325,15 +2367,23 @@ bool tape_try_fast_load_cpu(TapePlayer *player, void *cpu_state, uint64_t ticks,
     cpu->l = parity;
 
     if (requested_length == 0) {
-        cpu->af2 = 0x0001;
+        /* Zero-length transfers still verify the flag byte, and exit
+           with the same AF' convention as the data path. */
+        cpu->af2 = 0x0145;
         cpu->b = 0xB0;
+        cpu->a = parity;
         cpu->f = tape_cp_flags(parity, 1);
+        if (parity != expected_flag) {
+            cpu->f &= (uint8_t)~Z80_CF;
+        }
         goto finished;
     }
 
     cpu->af2 = 0x0145;
 
     if (parity != expected_flag) {
+        /* The ROM leaves the tape flag byte in A on this path. */
+        cpu->a = parity;
         cpu->f &= (uint8_t)~Z80_CF;
         goto finished;
     }
@@ -2354,6 +2404,8 @@ bool tape_try_fast_load_cpu(TapePlayer *player, void *cpu_state, uint64_t ticks,
             bytes_processed++;
             if (read_byte(memory, (uint16_t)(start_addr + i)) != value) {
                 cpu->l = value;
+                /* The ROM leaves the mismatching tape byte in A. */
+                cpu->a = value;
                 cpu->f &= (uint8_t)~Z80_CF;
                 goto finished;
             }

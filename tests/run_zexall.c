@@ -7,6 +7,20 @@
 
 static int done;
 
+/* The original exerciser prints ERROR for CRC mismatches and still exits. */
+static char captured_output[65536];
+static size_t captured_length;
+
+static void emit_char(int ch)
+{
+    putchar(ch);
+    if (captured_length + 1 < sizeof(captured_output))
+    {
+        captured_output[captured_length++] = (char)ch;
+        captured_output[captured_length] = '\0';
+    }
+}
+
 static int load_file(const char *path, uint8_t *memory)
 {
     FILE *file = fopen(path, "rb");
@@ -62,14 +76,20 @@ static uint64_t run_zexall(const char *path)
         }
         else if ((pins & Z80_IORQ) != 0 && (pins & Z80_RD) != 0 &&
             (Z80_GET_ADDR(pins) & 0x00FFu) == 0) {
-            if (cpu.c == 2) putchar(cpu.e);
+            if (cpu.c == 2) emit_char(cpu.e);
             else if (cpu.c == 9) {
                 uint16_t address = cpu.de;
                 unsigned length = 0;
-                while (memory[address] != '$' && length++ < 256) putchar(memory[address++]);
+                while (memory[address] != '$' && length++ < 256) emit_char(memory[address++]);
             }
             Z80_SET_DATA(pins, 0);
         }
+    }
+    if (done && (strstr(captured_output, "FAIL") != NULL ||
+                 strstr(captured_output, "ERROR") != NULL ||
+                 strstr(captured_output, "Tests complete") == NULL)) {
+        fprintf(stderr, "ZEXALL failed or did not print its completion message.\n");
+        return 0;
     }
     if (!done) {
         fprintf(stderr, "ZEXALL timeout after %llu clocks: PC=%04X SP=%04X AF=%02X%02X BC=%04X DE=%04X HL=%04X\n",

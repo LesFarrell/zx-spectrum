@@ -271,7 +271,7 @@ static bool wd1772_write_track_data(Wd1772 *fdc) {
             return false;
         ++count;
     }
-    return count != 0 && fdc->write_track(fdc->user_data, fdc->transfer_drive,
+    return count != 0 && fdc->write_track != NULL && fdc->write_track(fdc->user_data, fdc->transfer_drive,
         fdc->transfer_track, fdc->transfer_side, sectors, count);
 }
 
@@ -286,8 +286,10 @@ void wd1772_sync(Wd1772 *fdc, uint32_t now, uint32_t clock_hz) {
     {
         const uint32_t old_rotation = fdc->rotation;
         fdc->rotation = (fdc->rotation + elapsed % fdc->revolution_ticks) % fdc->revolution_ticks;
-        /* Force Interrupt I2 fires at the next index pulse. */
-        if (fdc->force_index_pending && fdc->rotation < old_rotation)
+        /* Force Interrupt I2 fires at the next index pulse (also when
+           a whole revolution or more elapsed between syncs). */
+        if (fdc->force_index_pending &&
+            (elapsed >= fdc->revolution_ticks || fdc->rotation < old_rotation))
         {
             fdc->force_index_pending = false;
             fdc->interrupt_request = true;
@@ -355,8 +357,14 @@ void wd1772_reset(Wd1772 *fdc) {
 }
 
 uint8_t wd1772_request_lines(const Wd1772 *fdc) {
+    /* The DRQ pin is asserted only while a Type II/III transfer is
+       running. The idle index pulse sets the same status bit (Type I
+       bit 1) but must not leak onto the pin: Beta software polling
+       port FF bit 6 would see spurious data-ready at idle. */
+    const bool drq_pin = (fdc->status & WD1772_STATUS_DRQ) != 0 &&
+                         (fdc->status & WD1772_STATUS_BUSY) != 0;
     return (uint8_t)((fdc->interrupt_request ? 0x80 : 0) |
-                     ((fdc->status & WD1772_STATUS_DRQ) ? 0x40 : 0));
+                     (drq_pin ? 0x40 : 0));
 }
 
 void wd1772_set_drive(Wd1772 *fdc, uint8_t drive, uint8_t side) {

@@ -62,11 +62,18 @@ DRESULT disk_ioctl(BYTE drive, BYTE command, void *buffer)
 
 static FRESULT next_sd_copy_host_file(const wchar_t *source, const char *target, const FILINFO *stamp)
 {
+    /* Copy to a staging name first and rename over the destination;
+       truncating the FAT file in place would leave it corrupt if the
+       host copy failed part-way. */
+    char stage[1024];
+    const int stage_length = snprintf(stage, sizeof(stage), "%s.nxtmp", target);
+    if (stage_length < 0 || (size_t)stage_length >= sizeof(stage))
+        return FR_INVALID_NAME;
     FILE *input = _wfsopen(source, L"rb", _SH_DENYWR);
     if (input == NULL)
         return FR_DISK_ERR;
     FIL output;
-    FRESULT result = f_open(&output, target, FA_CREATE_ALWAYS | FA_WRITE);
+    FRESULT result = f_open(&output, stage, FA_CREATE_ALWAYS | FA_WRITE);
     if (result == FR_OK)
     {
         uint8_t buffer[32768];
@@ -84,7 +91,19 @@ static FRESULT next_sd_copy_host_file(const wchar_t *source, const char *target,
         if (result == FR_OK)
             result = ferror(input) ? FR_DISK_ERR : closed;
         if (result == FR_OK)
-            result = f_utime(target, stamp);
+            result = f_utime(stage, stamp);
+        if (result == FR_OK)
+        {
+            result = f_rename(stage, target);
+            if (result != FR_OK)
+            {
+                /* FatFs rename refuses an existing destination. */
+                (void)f_unlink(target);
+                result = f_rename(stage, target);
+            }
+        }
+        if (result != FR_OK)
+            (void)f_unlink(stage);
     }
     fclose(input);
     return result;
@@ -264,6 +283,25 @@ static bool next_sd_entry_name_is_safe(const char *name)
         return false;
     if (length == 2 && name[0] == '.' && name[1] == '.')
         return false;
+    /* Reserved DOS device names (with any extension) cannot be
+       created as files on the host. */
+    {
+        size_t base_length = 0;
+        static const char *const reserved[] = {
+            "CON", "PRN", "AUX", "NUL",
+            "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+            "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"};
+        while (base_length < length && name[base_length] != '.')
+            ++base_length;
+        for (size_t i = 0; i < sizeof(reserved) / sizeof(reserved[0]); ++i)
+        {
+            if (strlen(reserved[i]) == base_length &&
+                _strnicmp(name, reserved[i], base_length) == 0)
+            {
+                return false;
+            }
+        }
+    }
     for (size_t i = 0; name[i] != '\0'; ++i)
     {
         const unsigned char ch = (unsigned char)name[i];
@@ -407,17 +445,31 @@ static FRESULT next_sd_export_tree(const char *fat_directory, const wchar_t *hos
             }
             if ((entry.fattrib & AM_DIR) != 0)
             {
-                uint32_t stamp = 0;
-                bool missing = false, is_dir = false;
-                const bool known = next_sd_host_stamp(host_path, &stamp, &missing, &is_dir);
-                if (known && !missing && !is_dir)
-                    continue; /* Import reports the file/dir conflict. */
-                if (missing && !CreateDirectoryW(host_path, NULL) && GetLastError() != ERROR_ALREADY_EXISTS)
+                const DWORD host_attrs = GetFileAttributesW(host_path);
+                if (host_attrs != INVALID_FILE_ATTRIBUTES &&
+                    (host_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
                 {
-                    result = FR_DISK_ERR;
-                    break;
+                    /* A junction planted inside the sdcard folder must
+                       not redirect the export outside it (the textual
+                       prefix check above cannot see through links). */
+                    result = FR_INVALID_NAME;
                 }
-                result = next_sd_export_tree(fat_path, host_path, birth_stamp, error, error_size);
+                else
+                {
+                    uint32_t stamp = 0;
+                    bool missing = false, is_dir = false;
+                    const bool known = next_sd_host_stamp(host_path, &stamp, &missing, &is_dir);
+                    if (known && !missing && !is_dir)
+                        continue; /* Import reports the file/dir conflict. */
+                    if (missing && !CreateDirectoryW(host_path, NULL) && GetLastError() != ERROR_ALREADY_EXISTS)
+                    {
+                        result = FR_DISK_ERR;
+                    }
+                    else
+                    {
+                        result = next_sd_export_tree(fat_path, host_path, birth_stamp, error, error_size);
+                    }
+                }
             }
             else
             {

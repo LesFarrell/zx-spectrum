@@ -149,6 +149,8 @@ static uint8_t *next_runtime_ram_page(NextMachine *machine, uint8_t page)
 
 static uint8_t *next_sram_ram_page(const NextMachine *machine, uint8_t page)
 {
+    /* Bank 5 and the lower half of bank 7 have internal BRAM on the
+       CPU bus. Layer 2 and config mapping bypass it to external SRAM. */
     if (page == 10 || page == 11 || page == 14)
         return machine->ram + NEXT_RAM_SIZE + NEXT_UPPER_SRAM_SIZE +
                (page == 14 ? 2 : page - 10) * NEXT_MMU_SLOT_SIZE;
@@ -162,9 +164,15 @@ static bool next_ay_held(const NextMachine *machine)
 
 static void next_reset_ay(NextMachine *machine)
 {
+    /* $06 bit 0 selects the flavour (0 = YM2149, 1 = AY-3-8912); a hard
+       reset reloads $06 with 0xA0, so the cores must follow it here
+       rather than keeping whatever flavour software last selected. */
+    const ay38910_type_t type = (machine->nextregs[0x06] & 0x01) != 0
+        ? AY38910_TYPE_8912 : AY38910_TYPE_YM2149;
     for (unsigned chip = 0; chip < 3; ++chip)
     {
         ay38910_reset(&machine->ay[chip]);
+        ay38910_set_type(&machine->ay[chip], type);
         /* FPGA core reset loads the enable register with all-ones. */
         ay38910_set_register(&machine->ay[chip], AY38910_REG_ENABLE, 0xFF);
     }
@@ -524,16 +532,22 @@ static void next_ctc_reset(NextMachine *machine)
     machine->nextregs[0xC9] = 0;
 }
 
+static void next_interrupt_pulse(NextMachine *machine)
+{
+    if (machine->ticks >= machine->ctc_int_until)
+    {
+        const unsigned timing = next_ula_timing(machine);
+        machine->ctc_int_until = machine->ticks + (timing == 2 || timing >= 4 ? 36 : 32);
+    }
+}
+
 static void next_ctc_interrupt(NextMachine *machine, uint8_t sources)
 {
     machine->nextregs[0xC9] |= sources;
     if ((machine->nextregs[0xC0] & 1) != 0)
         machine->ctc_pending |= sources & (uint8_t)~(machine->im2_in_service >> 3);
-    else if (sources != 0 && machine->ticks >= machine->ctc_int_until)
-    {
-        const unsigned timing = next_ula_timing(machine);
-        machine->ctc_int_until = machine->ticks + (timing == 2 || timing >= 4 ? 36 : 32);
-    }
+    else if (sources != 0)
+        next_interrupt_pulse(machine);
 }
 
 static void next_ctc_count(NextMachine *machine, unsigned index)
@@ -846,6 +860,17 @@ static void next_soft_reset(NextMachine *machine)
     machine->nextregs[0x80] = (uint8_t)((machine->nextregs[0x80] & 0x0F) * 0x11);
     machine->nextregs[0x12] = 8;
     machine->nextregs[0x13] = 11;
+    machine->nextregs[0x16] = machine->nextregs[0x17] = 0;
+    machine->nextregs[0x70] = machine->nextregs[0x71] = 0;
+    machine->nextregs[0x68] = 0;
+    machine->layer2_control = machine->layer2_map_control = machine->layer2_map_offset = 0;
+    machine->nextregs[0x22] = machine->nextregs[0x23] = 0;
+    machine->nextregs[0xC0] = machine->nextregs[0xC8] = 0;
+    machine->nextregs[0xC4] = 0x81;
+    machine->frame_int_disabled = false;
+    machine->line_int_pending = false;
+    machine->raster_pending = 0;
+    next_update_line_interrupt(machine);
     machine->nextregs[0x64] = 0; /* no copper vertical line offset */
     machine->sprite_clip[0] = 0x00; machine->sprite_clip[1] = 0xFF;
     machine->sprite_clip[2] = 0x00; machine->sprite_clip[3] = 0xBF;
@@ -1251,6 +1276,16 @@ void next_machine_configure_audio(
         num_samples = NEXT_DEFAULT_AUDIO_SAMPLES;
     if (num_samples > NEXT_AUDIO_MAX_SAMPLES / 2)
         num_samples = NEXT_AUDIO_MAX_SAMPLES / 2;
+    /* Deliver (do not discard) any partial buffer built under the
+       previous configuration to the old callback, mirroring the
+       classic core's reconfigure path. */
+    if (machine->audio_sample_pos > 0 && machine->audio_callback.func != NULL)
+    {
+        machine->audio_callback.func(
+            machine->audio_samples,
+            machine->audio_sample_pos,
+            machine->audio_callback.user_data);
+    }
     machine->audio_callback = callback;
     machine->audio_num_samples = num_samples;
     /* next_init_audio resets the chips; preserve the guest-visible AY
@@ -1418,6 +1453,8 @@ void next_machine_reset(NextMachine *machine)
     machine->layer2_control = 0;
     machine->layer2_map_control = 0;
     machine->layer2_map_offset = 0;
+    machine->raster_pending = 0;
+    machine->line_int_pending = false;
     machine->config_mode = true;
     machine->config_page = 0;
     machine->divmmc_automap = false;
@@ -1476,6 +1513,7 @@ void next_machine_reset(NextMachine *machine)
     machine->tilemap_clip[3] = 0xFF;
     machine->tilemap_clip_index = 0;
     machine->loader_active = machine->loader_rom_loaded;
+    next_update_line_interrupt(machine);
 }
 
 bool next_machine_load_rom_data(
@@ -1575,7 +1613,7 @@ uint8_t next_machine_read_memory(const NextMachine *machine, uint16_t address)
     {
         if (address < 0x2000)
         {
-            if ((machine->divmmc_control & 0x40) != 0)
+            if ((machine->divmmc_control & 0xC0) == 0x40)
             {
                 return machine->divmmc_ram[3 * NEXT_BOOT_ROM_SIZE + offset];
             }
@@ -1743,14 +1781,22 @@ void next_machine_write_memory(NextMachine *machine, uint16_t address, uint8_t v
             machine->multiface_mem[address] = value;
         return;
     }
+    if (machine->loader_active && address < 0x2000)
+    {
+        /* The loader ROM window is read-only, mirroring the read path;
+           writes must not fall through to the MMU RAM page. */
+        return;
+    }
     if (!machine->loader_active &&
         ((machine->divmmc_control & 0x80) != 0 || machine->divmmc_automap) &&
         address < 0x4000)
     {
-        if (address >= 0x2000)
-        {
-            machine->divmmc_ram[(size_t)(machine->divmmc_control & 0x0F) * NEXT_BOOT_ROM_SIZE + offset] = value;
-        }
+        /* CONMEM selects ROM and writable banked RAM. During MAPRAM
+           automapping bank 3 acts as ROM, including its upper alias. */
+        const unsigned bank = machine->divmmc_control & 0x0F;
+        const bool mapram = (machine->divmmc_control & 0xC0) == 0x40;
+        if (address >= 0x2000 && !(mapram && bank == 3))
+            machine->divmmc_ram[bank * NEXT_BOOT_ROM_SIZE + offset] = value;
         return;
     }
 
@@ -1916,9 +1962,11 @@ uint8_t next_machine_read_nextreg(const NextMachine *machine, uint8_t reg)
     if (reg == 0xC9)
         return machine->nextregs[0xC9] | machine->ctc_pending |
                ((machine->im2_in_service >> 3) & 0x0F);
+    if (reg == 0xC8)
+        return (machine->nextregs[0xC8] | machine->raster_pending) & 3;
     if (reg == 0x20)
-        return (uint8_t)((machine->nextregs[0xC8] << 6) |
-                         next_machine_read_nextreg(machine, 0xC9));
+        return (uint8_t)((next_machine_read_nextreg(machine, 0xC8) << 6) |
+                         (next_machine_read_nextreg(machine, 0xC9) & 0x0F));
     if (reg == 0xCA)
         return machine->nextregs[0xCA] |
                ((machine->nextregs[0xC0] & 1) != 0 ? machine->uart_int_pending : 0);
@@ -1957,10 +2005,9 @@ uint8_t next_machine_read_nextreg(const NextMachine *machine, uint8_t reg)
     }
     if (reg == 0x22)
     {
-        /* Bit 7 is the live ULA line-interrupt status; bits 6-3 are
-           reserved and read zero. */
+        /* The live INT pin includes all sources, even with IFF1 clear. */
         return (uint8_t)((machine->nextregs[reg] & 0x07) |
-                         (machine->line_int_pending ? 0x80 : 0));
+                         ((machine->cpu_pins & Z80_INT) ? 0x80 : 0));
     }
     if (reg == 0xB0 || reg == 0xB1)
     {
@@ -2133,6 +2180,8 @@ static void next_set_cpu_speed(NextMachine *machine, uint8_t value)
     }
     machine->nextregs[NEXT_REG_CPU_SPEED] = value & 0x03;
     machine->cpu_speed_multiplier = (int)new_multiplier;
+    if (new_multiplier != old_multiplier)
+        next_update_line_interrupt(machine);
 }
 
 static void next_machine_sync_uart(NextMachine *machine)
@@ -2206,15 +2255,43 @@ static void next_write_nextreg(NextMachine *machine, uint8_t reg, uint8_t value)
     }
     if (reg == 0xC0 && ((value ^ machine->nextregs[reg]) & 1) != 0)
     {
+        machine->raster_pending = 0;
         machine->ctc_pending = 0;
         machine->im2_in_service = 0;
         machine->ctc_int_until = 0;
     }
     if (reg == 0x20)
     {
+        const uint8_t raster = value >> 6;
+        machine->nextregs[0xC8] |= raster;
+        if (machine->nextregs[0xC0] & 1)
+            machine->raster_pending |= raster;
+        else if (raster)
+            next_interrupt_pulse(machine);
         next_ctc_interrupt(machine, value & 0x0F);
         return;
     }
+    if (reg == 0xC8)
+    {
+        machine->nextregs[reg] &= (uint8_t)~value;
+        return;
+    }
+    /* $C4 enables ULA interrupts where $22 disables them. */
+    if (reg == 0xC4)
+    {
+        machine->nextregs[reg] = value & 0x83;
+        reg = 0x22;
+        value = (machine->nextregs[reg] & 1) | (value & 2) | ((value & 1) ? 0 : 4);
+    }
+    if (reg == 0x22)
+    {
+        value &= 7;
+        machine->nextregs[0xC4] = (machine->nextregs[0xC4] & 0x80) |
+                                  (value & 2) | ((value & 4) ? 0 : 1);
+    }
+    if (reg == NEXT_REG_LAYER2_BASE || reg == NEXT_REG_LAYER2_SHADOW) value &= 0x7F;
+    if (reg == NEXT_REG_LAYER2_MODE) value &= 0x3F;
+    if (reg == 0x71) value &= 1;
     if (reg == 0xCA || reg == 0xC9)
     {
         machine->nextregs[reg] &= (uint8_t)~value;
@@ -2420,14 +2497,8 @@ static void next_write_nextreg(NextMachine *machine, uint8_t reg, uint8_t value)
         const uint8_t nr22 = machine->nextregs[0x22];
         machine->frame_int_disabled = (nr22 & 0x04) != 0;
         if ((nr22 & 0x02) == 0)
-        {
-            machine->line_int_offset_tstates = 0;
             machine->line_int_pending = false;
-        }
-        else
-        {
-            next_update_line_interrupt(machine);
-        }
+        next_update_line_interrupt(machine);
     }
     if (reg == NEXT_REG_PALETTE_INDEX)
     {
@@ -2983,6 +3054,20 @@ uint8_t next_machine_read_port(NextMachine *machine, uint16_t port)
         const ay38910_t *ay = &machine->ay[machine->selected_ay];
         if (ay->addr >= AY38910_NUM_REGISTERS)
             return 0xFF;
+        /* I/O port registers follow the core's pin semantics: input
+           mode returns the external pin value (tied high here), output
+           mode returns the latch ANDed with the pins. */
+        if (ay->addr == AY38910_REG_IO_PORT_A || ay->addr == AY38910_REG_IO_PORT_B)
+        {
+            const int port_id = ay->addr == AY38910_REG_IO_PORT_A
+                                    ? AY38910_PORT_A : AY38910_PORT_B;
+            const uint8_t direction_bit = ay->addr == AY38910_REG_IO_PORT_A
+                                              ? (uint8_t)(1 << 6) : (uint8_t)(1 << 7);
+            const uint8_t external = ay->in_cb
+                ? ay->in_cb(port_id, ay->user_data) : 0xFF;
+            return (ay->enable & direction_bit)
+                ? (uint8_t)(ay->reg[ay->addr] & external) : external;
+        }
         /* AY modes mask unused register bits to zero on readback; the
            YM2149 returns the full stored byte (ym2149.vhd p_rdata). */
         if (ay->type != AY38910_TYPE_YM2149)
@@ -3099,7 +3184,11 @@ void next_machine_write_port(NextMachine *machine, uint16_t port, uint8_t value)
         return;
     }
     /* Writing either Multiface port hides it until the next NMI, so later
-       software reading those ports cannot page it in by accident. */
+       software reading those ports cannot page it in by accident. The
+       page-out itself completes at the handler's RETN: MF code writes
+       the disable port and then fetches RETN from MF ROM, so unmapping
+       here would derail the exit sequence (verified against NextZXOS
+       SNX loading, which hangs if the MF unmaps on OUT). */
     if (next_port_enabled(machine, 9) &&
         (port_lsb == next_multiface_enable_port(machine) ||
          port_lsb == next_multiface_disable_port(machine)))
@@ -3310,7 +3399,7 @@ void next_machine_write_port(NextMachine *machine, uint16_t port, uint8_t value)
     else if ((uint8_t)port == 0xE3)
     {
         if (next_port_enabled(machine, 8))
-            machine->divmmc_control = value;
+            machine->divmmc_control = (uint8_t)(value | (machine->divmmc_control & 0x40));
     }
     else if ((uint8_t)port == 0xEB)
     {
@@ -3334,8 +3423,8 @@ void next_machine_write_port(NextMachine *machine, uint16_t port, uint8_t value)
         if ((value & 0x10) == 0)
         {
             next_flush_before_video_write(machine);
-            machine->layer2_control = value;
-            machine->layer2_map_control = value;
+            machine->layer2_control = value & 0xCF;
+            machine->layer2_map_control = machine->layer2_control;
         }
         else
         {
@@ -3394,6 +3483,15 @@ void next_machine_write_port(NextMachine *machine, uint16_t port, uint8_t value)
     }
 }
 
+/* Polled sources still latch status. Only enabled sources queue an IM2
+   request, which survives the end of the pulse until acknowledged. */
+static void next_raster_interrupt(NextMachine *machine, uint8_t sources)
+{
+    machine->nextregs[0xC8] |= sources;
+    if (machine->nextregs[0xC0] & 1)
+        machine->raster_pending |= sources & machine->nextregs[0xC4];
+}
+
 /* One CPU clock. Inlined into the frame loop: this is the emulator's hot
    path, so rarely-changing state is tested as cheaply as possible. */
 #if defined(_MSC_VER)
@@ -3412,24 +3510,27 @@ static NEXT_FORCE_INLINE uint64_t next_machine_tick_inline(NextMachine *machine)
     /* DMA state is tested inline: this runs every T-state. */
     if (machine->dma.active_burst)
     {
-        if (hardware_im2)
+        /* DMA-stop-on-NMI ($CC bit 7) applies whether or not the
+           hardware-IM2 raster/CTC/UART sources are routed; only the
+           maskable-interrupt terms below need hardware IM2. */
+        const bool dma_nmi = (machine->nextregs[0xCC] & 0x80) != 0 &&
+            (machine->nmi_request || machine->multiface_nmi_active || machine->divmmc_nmi_active);
+        interrupt_pauses_dma = dma_nmi;
+        if (hardware_im2 && !interrupt_pauses_dma)
         {
             const unsigned in_service = machine->im2_in_service;
             const unsigned uart_in_service = ((in_service & 2) != 0 ? 3 : 0) |
                 ((in_service & 4) != 0 ? 0x30 : 0) |
                 ((in_service & (1u << 12)) != 0 ? 4 : 0) |
                 ((in_service & (1u << 13)) != 0 ? 0x40 : 0);
-            const unsigned raster_pending = (machine->line_int_pending ? 2 : 0) |
-                ((machine->int_counter != 0 && !machine->line_int_pending) ? 1 : 0);
+            const unsigned raster_pending = machine->raster_pending;
             const unsigned raster_in_service = ((in_service & 1) != 0 ? 2 : 0) |
                 ((in_service & (1u << 11)) != 0 ? 1 : 0);
-            const bool dma_nmi = (machine->nextregs[0xCC] & 0x80) != 0 &&
-                (machine->nmi_request || machine->multiface_nmi_active || machine->divmmc_nmi_active);
             const bool dma_irq =
                 (((raster_pending | raster_in_service) & machine->nextregs[0xCC] & 3) |
                  ((machine->ctc_pending | (in_service >> 3)) & machine->nextregs[0xCD] & 0x0F) |
                  ((machine->uart_int_pending | uart_in_service) & machine->nextregs[0xCE] & 0x77)) != 0;
-            interrupt_pauses_dma = dma_nmi || (machine->cpu.im == 2 && dma_irq);
+            interrupt_pauses_dma = machine->cpu.im == 2 && dma_irq;
         }
         if (interrupt_pauses_dma)
             ++machine->dma.next_due;
@@ -3505,6 +3606,10 @@ static NEXT_FORCE_INLINE uint64_t next_machine_tick_inline(NextMachine *machine)
     }
     const uint32_t irq_start =
         (machine->raster_irq_dot * (uint32_t)machine->cpu_speed_multiplier + 3) / 4;
+    if (machine->frame_tstate == irq_start)
+        next_raster_interrupt(machine, 1);
+    if (machine->frame_tstate == machine->line_int_offset_tstates)
+        next_raster_interrupt(machine, 2);
     const uint32_t frame_remaining = !machine->frame_int_disabled &&
                                      machine->frame_tstate >= irq_start &&
                                      machine->frame_tstate < irq_start + pulse_ticks
@@ -3515,7 +3620,7 @@ static NEXT_FORCE_INLINE uint64_t next_machine_tick_inline(NextMachine *machine)
     bool interrupt = frame_remaining != 0;
     if (hardware_im2 && machine->cpu.im == 2)
     {
-        if (machine->line_int_pending)
+        if (machine->raster_pending & 2)
             im2_source = 0;
         else if ((machine->uart_int_pending & 3) != 0)
             im2_source = 1;
@@ -3528,7 +3633,7 @@ static NEXT_FORCE_INLINE uint64_t next_machine_tick_inline(NextMachine *machine)
                 ++channel;
             im2_source = 3 + channel;
         }
-        else if (frame_remaining != 0)
+        else if (machine->raster_pending & 1)
             im2_source = 11;
         else if ((machine->uart_int_pending & 4) != 0)
             im2_source = 12;
@@ -3609,6 +3714,10 @@ static NEXT_FORCE_INLINE uint64_t next_machine_tick_inline(NextMachine *machine)
         if (im2_source < 16)
         {
             machine->im2_in_service |= (uint16_t)(1u << im2_source);
+            if (im2_source == 0)
+                machine->raster_pending &= (uint8_t)~2;
+            else if (im2_source == 11)
+                machine->raster_pending &= (uint8_t)~1;
             if (im2_source >= 3 && im2_source <= 6)
                 machine->ctc_pending &= (uint8_t)~(1u << (im2_source - 3));
             vector = (uint8_t)((machine->nextregs[0xC0] & 0xE0) | (im2_source << 1));
@@ -3674,6 +3783,9 @@ static NEXT_FORCE_INLINE uint64_t next_machine_tick_inline(NextMachine *machine)
                 {
                     machine->multiface_nmi_active = false;
                     machine->multiface_paged = false;
+                    /* Exit hides the Multiface again: a later port read
+                       must not page it back in without a fresh NMI. */
+                    machine->multiface_invisible = true;
                 }
                 if (retn && machine->divmmc_nmi_active)
                 {
@@ -4301,9 +4413,9 @@ static bool next_layer2_pixel(const NextMachine *machine, int x, int y,
         y < machine->layer2_clip[2] || y > machine->layer2_clip[3])
         return false;
 
-    sx = (x + (int)machine->nextregs[0x16] +
-          ((int)(machine->nextregs[0x71] & 1) << 8)) %
-         width;
+    /* The X offset counts byte columns, each holding two 4bpp pixels. */
+    const int scroll = machine->nextregs[0x16] | ((machine->nextregs[0x71] & 1) << 8);
+    sx = (x + scroll * (mode == 2 ? 2 : 1)) % width;
     sy = (y + (int)machine->nextregs[0x17]) % height;
     if (mode == 0)
     {
@@ -4784,6 +4896,19 @@ static void next_advance_raster(NextMachine *machine, uint32_t ticks)
             advance = 1;
         }
         if (advance > remaining) advance = remaining;
+        /* A DMA charge can skip CPU sample points inside this span. */
+        if (ticks > 1)
+        {
+            const unsigned start = beam + (remaining == ticks * clocks_per_tick ? 1 : 0);
+            const unsigned end = beam + advance;
+            const unsigned ula = ((machine->raster_irq_dot * 2 + clocks_per_tick - 1) /
+                                  clocks_per_tick) * clocks_per_tick;
+            const uint64_t line = machine->line_int_offset_tstates * clocks_per_tick;
+            if (start <= ula && ula < end)
+                next_raster_interrupt(machine, 1);
+            if (start <= line && line < end)
+                next_raster_interrupt(machine, 2);
+        }
         if (machine->ula_fetch_clock < beam + advance)
             next_fetch_ula_until(machine, beam + advance);
         if (clock + advance >= 1024)

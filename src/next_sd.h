@@ -20,6 +20,9 @@ typedef struct NextSdCard {
     bool idle;
     bool app_command;
     bool high_capacity;
+    bool crc_enabled;
+    uint32_t erase_start;
+    uint32_t erase_end;
 
     uint8_t command[6];
     unsigned command_length;

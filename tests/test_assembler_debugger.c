@@ -495,6 +495,84 @@ static void test_debugger_disassembly(void)
     }
 }
 
+static void test_debugger_tracking(void)
+{
+    AppState *app = &test_app;
+    char error[256] = {0};
+    memset(app, 0, sizeof(*app));
+    spectrum_init(&app->spec, SPECTRUM_MODEL_48K);
+    if (!spectrum_load_roms(&app->spec, "redist/roms/48.rom", NULL, error, sizeof(error))) {
+        CHECK(false);
+        return;
+    }
+    /* A sample in the middle of LD IX,nn must show the prefix address. */
+    static const uint8_t program[] = {0xDD, 0x21, 0x34, 0x12, 0x00, 0x76};
+    for (unsigned i = 0; i < sizeof(program); ++i)
+        app_debug_mem_wr(app, (uint16_t)(0x8000 + i), program[i]);
+    app_debug_start_at_address(app, 0x8000, false);
+    spectrum_exec_ticks(&app->spec, 11);
+    CHECK(app_debug_cpu(app)->pc > 0x8001);
+    CHECK(app_debug_current_pc(app) == 0x8000);
+    app_debug_view_pc(app);
+    app_debug_refresh_running(app, 100);
+    CHECK(app->debug.debugger_last_refresh_ms == 100);
+    app_debug_refresh_running(app, 199);
+    CHECK(app->debug.debugger_last_refresh_ms == 100);
+    app_debug_set_view_address(app, 0x9000, false);
+    app_debug_refresh_running(app, 200);
+    CHECK(app->debug.debugger_view_address == 0x9000);
+    CHECK(app->debug.debugger_last_refresh_ms == 100);
+    app_debug_pause(app);
+    CHECK(app_debug_current_pc(app) == 0x8004);
+    CHECK(app_debug_cpu(app)->ix == 0x1234);
+    app_debug_view_pc(app);
+    app_debug_refresh_running(app, 300);
+    CHECK(app->debug.debugger_last_refresh_ms == 100);
+    app_debug_step_instruction(app);
+    CHECK(app_debug_current_pc(app) == 0x8005);
+
+    /* Split a real watched store between its write and the next M1. */
+    app_debug_mem_wr(app, 0x8100, 0x32);
+    app_debug_mem_wr(app, 0x8101, 0x00);
+    app_debug_mem_wr(app, 0x8102, 0x90);
+    app_debug_start_at_address(app, 0x8100, false);
+    CHECK(app_debug_toggle_simple_point(app, APP_DEBUG_POINT_WRITE, 0x9000));
+    app->debug.debugger_hwnd = CreateWindowA("STATIC", "", 0, 0, 0, 0, 0,
+        HWND_MESSAGE, NULL, GetModuleHandleA(NULL), NULL);
+    CHECK(app->debug.debugger_hwnd != NULL);
+    app_debug_arm(app, true);
+    for (int i = 0; i < 20 && !app->debug.access_pending; ++i)
+        spectrum_exec_ticks(&app->spec, 1);
+    app_debug_arm(app, false);
+    CHECK(app->debug.access_pending);
+    app_debug_run_frame(app, false);
+    CHECK(app->debug.paused && app->debug.point_hit);
+    CHECK(app_debug_current_pc(app) == 0x8103);
+    CHECK(strstr(app->debug.hit_text, "PC 8100") != NULL);
+
+    /* End a slice on a fetch with a two-hit breakpoint. The pre-frame
+       check must not count the same fetch twice before the next NOP. */
+    app_debug_mem_wr(app, 0x8200, 0x00);
+    app_debug_mem_wr(app, 0x8201, 0x00);
+    app_debug_mem_wr(app, 0x8202, 0x76);
+    app_debug_start_at_address(app, 0x8200, false);
+    CHECK(app_debug_toggle_simple_point(app, APP_DEBUG_POINT_EXEC, 0x8201));
+    CHECK(app_debug_toggle_simple_point(app, APP_DEBUG_POINT_EXEC, 0x8202));
+    app->debug.points[1].hit_target = 2;
+    app_debug_arm(app, true);
+    for (int i = 0; i < 12 && app->debug.points[1].hits == 0; ++i)
+        spectrum_exec_ticks(&app->spec, 1);
+    app_debug_arm(app, false);
+    CHECK(app_debug_at_instruction_boundary(app));
+    CHECK(app_debug_current_pc(app) == 0x8201);
+    app_debug_run_frame(app, false);
+    CHECK(app->debug.points[1].hits == 1);
+    CHECK(app->debug.paused && app_debug_current_pc(app) == 0x8202);
+    DestroyWindow(app->debug.debugger_hwnd);
+    app->debug.debugger_hwnd = NULL;
+    app_debug_free_storage(app);
+}
+
 static void test_debugger_options(void)
 {
     char error[256] = {0};
@@ -567,6 +645,7 @@ int main(void)
     test_debugger_points();
     test_debugger_disassembly();
     test_debugger_options();
+    test_debugger_tracking();
     if (failures == 0)
         puts("Assembler and debugger checks passed.");
     return failures != 0;

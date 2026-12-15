@@ -193,12 +193,19 @@ static void next_sd_build_csd(const NextSdCard *card, uint8_t csd[16])
     csd[10] = 0x80;
 }
 
-static void next_sd_dispatch_app(NextSdCard *card, uint8_t command)
+static void next_sd_dispatch_app(NextSdCard *card, uint8_t command, uint32_t argument)
 {
     card->app_command = false;
     switch (command)
     {
     case 41:
+        /* HCS in the ACMD41 argument negotiates SDHC block addressing,
+           but only for images above the 2 GiB SDSC ceiling. */
+        if ((argument & 0x40000000u) != 0 &&
+            card->image_size > UINT64_C(0x80000000))
+        {
+            card->high_capacity = true;
+        }
         card->idle = false;
         next_sd_queue_r1(card, 0x00);
         break;
@@ -227,9 +234,26 @@ static void next_sd_dispatch(NextSdCard *card)
                               ((uint32_t)card->command[3] << 8) |
                               card->command[4];
     ++card->command_count;
+    /* Once the host enables CRC checking with CMD59, frames with a bad
+       CRC-7 are silently ignored, as on a real card. */
+    if (card->crc_enabled)
+    {
+        uint8_t crc = 0;
+        for (unsigned i = 0; i < 5; ++i)
+        {
+            crc ^= card->command[i];
+            for (unsigned bit = 0; bit < 8; ++bit)
+                crc = (uint8_t)((crc << 1) ^ ((crc & 0x80) ? 0x12 : 0));
+        }
+        if ((crc | 1) != card->command[5])
+        {
+            card->app_command = false;
+            return;
+        }
+    }
     if (card->app_command)
     {
-        next_sd_dispatch_app(card, command);
+        next_sd_dispatch_app(card, command, argument);
         return;
     }
     switch (command)
@@ -277,8 +301,33 @@ static void next_sd_dispatch(NextSdCard *card)
         next_sd_queue_byte(card, 0x00);
         break;
     case 16:
-    case 59:
         next_sd_queue_r1(card, 0x00);
+        break;
+    case 59:
+        card->crc_enabled = (argument & 1u) != 0;
+        next_sd_queue_r1(card, 0x00);
+        break;
+    case 32: /* Erase block start */
+        card->erase_start = next_sd_command_lba(card, argument);
+        next_sd_queue_r1(card, 0x00);
+        break;
+    case 33: /* Erase block end */
+        card->erase_end = next_sd_command_lba(card, argument);
+        next_sd_queue_r1(card, 0x00);
+        break;
+    case 38: /* Erase selected blocks: file-backed media needs no trim */
+        if (!card->writable || card->erase_start > card->erase_end ||
+            !next_sd_block_in_range(card, card->erase_start) ||
+            !next_sd_block_in_range(card, card->erase_end))
+        {
+            next_sd_queue_r1(card, 0x20);
+        }
+        else
+        {
+            next_sd_queue_r1(card, 0x00);
+            next_sd_queue_byte(card, 0x00);
+            next_sd_queue_byte(card, 0xFF);
+        }
         break;
     case 17:
         next_sd_queue_block(card, next_sd_command_lba(card, argument), true);
@@ -441,7 +490,15 @@ void next_sd_write_data(NextSdCard *card, uint8_t value)
         }
         if (card->write_length == sizeof(card->write_buffer))
         {
-            const bool written = next_sd_write_block(card, card->write_lba,
+            /* Verify the packet CRC-16 before committing the block;
+               a bad CRC is rejected with data-response 0x0B. */
+            const uint16_t packet_crc = next_sd_crc16(card->write_buffer + 1,
+                                                      NEXT_SD_BLOCK_SIZE);
+            const uint16_t received_crc =
+                (uint16_t)(((uint16_t)card->write_buffer[NEXT_SD_BLOCK_SIZE + 1] << 8) |
+                           card->write_buffer[NEXT_SD_BLOCK_SIZE + 2]);
+            const bool crc_ok = packet_crc == received_crc;
+            const bool written = crc_ok && next_sd_write_block(card, card->write_lba,
                                                      card->write_buffer + 1);
             card->write_length = 0;
             if (card->write_multi)
@@ -454,7 +511,7 @@ void next_sd_write_data(NextSdCard *card, uint8_t value)
             {
                 card->write_pending = false;
             }
-            next_sd_queue_byte(card, written ? 0x05 : 0x0D);
+            next_sd_queue_byte(card, written ? 0x05 : crc_ok ? 0x0D : 0x0B);
             next_sd_queue_byte(card, 0x00);
             next_sd_queue_byte(card, 0xFF);
         }

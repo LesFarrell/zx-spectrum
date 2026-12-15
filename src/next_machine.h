@@ -110,6 +110,7 @@ typedef struct NextMachine {
     int int_counter;
     uint64_t line_int_offset_tstates;
     bool line_int_pending;
+    uint8_t raster_pending; /* Hardware IM2 requests, bits 1:0 = line, ULA. */
     uint32_t pi_gpio_inputs, pi_gpio_driven;
     /* Pi-header I2S slave decoder (FPGA i2s_receive/i2s_transmit): raw
        unsigned-10 channel levels (centre 512), 13-bit shift register. */

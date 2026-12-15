@@ -371,6 +371,7 @@ typedef struct {
     bool cur_flag_modified;
     uint32_t z80n_delay_left;
     uint32_t z80n_delay_step;
+    uint16_t instruction_start; // first opcode fetch, including any prefixes (x64 padding)
     z80_nextreg_write_callback_t z80n_nextreg_write;
     void* z80n_user_data;
 } z80_t;
@@ -619,7 +620,11 @@ static inline uint8_t _z80_cp_flags(uint8_t acc, uint8_t val, uint32_t res) {
 }
 
 static inline uint8_t _z80_sziff2_flags(z80_t* cpu, uint8_t val) {
-    return (cpu->f & Z80_CF) | _z80_sz_flags(val) | (val & (Z80_YF|Z80_XF)) | (cpu->iff2 ? Z80_PF : 0);
+    // NMOS LD A,I/R loses P/V if the following fetch accepts INT.
+    const bool int_ack = !cpu->z80n_enabled && cpu->iff1 && !cpu->suppress_int &&
+                         (cpu->int_bits & (Z80_INT|Z80_NMI)) == Z80_INT;
+    return (cpu->f & Z80_CF) | _z80_sz_flags(val) | (val & (Z80_YF|Z80_XF)) |
+           ((cpu->iff2 && !int_ack) ? Z80_PF : 0);
 }
 
 static inline void _z80_add8(z80_t* cpu, uint8_t val) {
@@ -1157,6 +1162,7 @@ static inline uint64_t _z80_refresh(z80_t* cpu, uint64_t pins) {
 
 // initiate a fetch machine cycle for regular (non-prefixed) instructions, or initiate interrupt handling
 static inline uint64_t _z80_fetch(z80_t* cpu, uint64_t pins) {
+    cpu->instruction_start = cpu->pc;
     const bool suppress_int = cpu->suppress_int;
     cpu->suppress_int = false;
     cpu->prev_flag_modified = cpu->cur_flag_modified;
@@ -1199,15 +1205,8 @@ static inline uint64_t _z80_fetch(z80_t* cpu, uint64_t pins) {
             // NOTE: PC is not incremented, and no pins are activated here
             return pins;
         } else {
-            // Maskable interrupt requested but disabled: it is not taken,
-            // but it still terminates a HALT. _z80_halt() has rewound PC
-            // onto the HALT opcode, so step over it and fetch the next
-            // instruction instead of re-executing HALT forever.
+            // A masked INT cannot release HALT (Zilog UM0080, HALT Exit).
             cpu->step = Z80_M1_T2;
-            if (pins & Z80_HALT) {
-                pins &= ~Z80_HALT;
-                cpu->pc++;
-            }
             return _z80_set_ab_x(pins, cpu->pc++, Z80_M1|Z80_MREQ|Z80_RD);
         }
     } else {
@@ -1257,6 +1256,7 @@ static inline uint64_t _z80_fetch_ed(z80_t* cpu, uint64_t pins) {
 }
 
 uint64_t z80_prefetch(z80_t* cpu, uint16_t new_pc) {
+    cpu->instruction_start = new_pc;
     cpu->pc = new_pc;
     // overlapped M1:T1 of the NOP instruction to initiate opcode fetch at new pc
     cpu->step = 0;
@@ -2921,7 +2921,7 @@ uint64_t z80_tick(z80_t* cpu, uint64_t pins) {
         case 1623: _goto(1624); // ddfdcb (2)
         case 1624: _wait();_mread(cpu->pc++);_goto(1625); // ddfdcb (3)
         case 1625: cpu->opcode=_gd();_goto(1626); // ddfdcb (4)
-        case 1626: _goto(1627); // ddfdcb (5)
+        case 1626: _goto(1627); // ddfdcb (5) (R already incremented by DD M1 + CB M1 fetches)
         case 1627: _goto(1628); // ddfdcb (6)
         case 1628: _goto(1629); // ddfdcb (7)
         case 1629: _wait();_mread(cpu->addr);_goto(1630); // ddfdcb (8)
@@ -2935,7 +2935,7 @@ uint64_t z80_tick(z80_t* cpu, uint64_t pins) {
         case 1637: pins|=(Z80_M1|Z80_IORQ);_goto(1638); // int_im0 (1)
         case 1638: _wait();cpu->opcode=_z80_get_db(pins);_goto(1639); // int_im0 (2)
         case 1639: pins=_z80_refresh(cpu,pins);_goto(1640); // int_im0 (3)
-        case 1640: cpu->addr=cpu->hl;_goto(cpu->opcode);_goto(1641); // int_im0 (4)
+        case 1640: cpu->addr=cpu->hl;cpu->cur_flag_modified=_z80_main_modifies_flags(cpu->opcode);_goto(cpu->opcode);_goto(1641); // int_im0 (4)
         case 1641: _fetch(); // int_im0 (5)
         case 1642: cpu->iff1=cpu->iff2=false;_goto(1643); // int_im1 (0)
         case 1643: pins|=(Z80_M1|Z80_IORQ);_goto(1644); // int_im1 (1)
@@ -3085,6 +3085,7 @@ uint64_t z80_tick(z80_t* cpu, uint64_t pins) {
             if ((cpu->opcode & 7) == 6) {
                 // this is a (HL) instruction
                 cpu->addr = cpu->hl;
+                /* CB (HL) preserves WZ. BIT takes X/Y from its prior high byte. */
                 _goto(Z80_CBHL_STEP);
             }
             else {
@@ -3095,7 +3096,8 @@ uint64_t z80_tick(z80_t* cpu, uint64_t pins) {
         case Z80_ED_M1_T3: pins = _z80_refresh(cpu, pins); _goto(Z80_ED_M1_T4);
         case Z80_ED_M1_T4: cpu->cur_flag_modified=_z80_ed_modifies_flags(cpu,cpu->opcode); _goto(cpu->opcode + 256);
         //=== shared fetch machine cycle for non-DD/FD-prefixed ops
-        case Z80_M1_T2: _wait(); cpu->opcode = _gd(); _goto(Z80_M1_T3);
+        // While halted, repeat the idle fetch even if memory changes under us.
+        case Z80_M1_T2: _wait(); cpu->opcode = (pins & Z80_HALT) ? 0x76 : _gd(); _goto(Z80_M1_T3);
         case Z80_M1_T3: pins = _z80_refresh(cpu, pins); _goto(Z80_M1_T4);
         case Z80_M1_T4: cpu->addr = cpu->hl; cpu->cur_flag_modified=_z80_main_modifies_flags(cpu->opcode); _goto(cpu->opcode);
         default: _Z80_UNREACHABLE;

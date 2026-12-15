@@ -1480,14 +1480,9 @@ static void test_next_divmmc_automap_exit(void)
     next.rom[0x0050] = 0x3E; /* LD A, 0x11 in the system ROM. */
     next.rom[0x0051] = 0x11;
     next.rom[0x0052] = 0x76;
-    next.rom[0x0053] = 0x18; /* JR $: a frame interrupt ends HALT even with
-                                IFF1 clear (it is not taken), so park here. */
-    next.rom[0x0054] = 0xFE;
     next.divmmc_rom[0x0050] = 0x3E; /* LD A, 0x22 in the divMMC ROM. */
     next.divmmc_rom[0x0051] = 0x22;
     next.divmmc_rom[0x0052] = 0x76;
-    next.divmmc_rom[0x0053] = 0x18;
-    next.divmmc_rom[0x0054] = 0xFE;
     next.divmmc_rom[0x1FF9] = 0xC9; /* RET from the divMMC exit window. */
     for (unsigned exit_enabled = 0; exit_enabled <= 1; ++exit_enabled) {
         next.divmmc_automap = true;
@@ -1588,10 +1583,6 @@ static void test_next_ctc(void)
     }
     next_machine_write_memory(&next, 0x8000, 0x76); /* HALT */
     next_machine_write_memory(&next, 0x8001, 0x76); /* HALT */
-    next_machine_write_memory(&next, 0x8002, 0x18); /* JR -3 back to HALT: the
-        CTC interrupt ends HALT even after RETI clears IFF1, so park here
-        instead of sliding through the zero-filled RAM after the HALTs. */
-    next_machine_write_memory(&next, 0x8003, 0xFD);
     next_machine_write_memory(&next, 0x8100, 0x34); /* INC (HL) */
     next_machine_write_memory(&next, 0x8101, 0xED); /* RETI */
     next_machine_write_memory(&next, 0x8102, 0x4D);
@@ -1901,6 +1892,98 @@ static void test_next_blitter_bus_handoff(void)
     next_machine_discard(&next);
 }
 
+/* Regression checks for the 2026 audit fixes: Multiface OUT page-out,
+   divMMC mapram writes, screen BRAM shadows, hard-reset AY flavour
+   and AY I/O-port readback pin semantics. */
+static void test_next_audit_regressions(void)
+{
+    static NextMachine next;
+    char error[128];
+    if (!next_machine_init(&next, error, sizeof(error)))
+    {
+        CHECK(false);
+        return;
+    }
+
+    /* Multiface: NMI pages it in; an OUT to the disable port (0xBF for
+       the default +3 model in $0A) hides it (software cannot page it
+       back in) but the unmap completes at the handler RETN, because MF
+       code fetches RETN from MF ROM after the OUT. */
+    next_machine_write_nextreg(&next, 0x06,
+                               (uint8_t)(next.nextregs[0x06] | 0x08));
+    next_machine_press_nmi(&next);
+    for (unsigned frame = 0; frame < 3 && !next.multiface_paged; ++frame)
+        next_machine_exec_frame(&next);
+    CHECK(next.multiface_paged);
+    next_machine_write_port(&next, 0x00BF, 0);
+    CHECK(next.multiface_invisible);
+    CHECK(next.multiface_paged); /* unmaps at RETN, not on OUT */
+    (void)next_machine_read_port(&next, 0x003F);
+    CHECK(next.multiface_invisible);
+
+    /* Leave the Multiface overlay before exercising divMMC. */
+    next_machine_reset(&next);
+    next.loader_active = false;
+    next.divmmc_rom[0x1234] = 0x33;
+    next_machine_write_port(&next, 0xE3, 0xC3);
+    next_machine_write_memory(&next, 0x3234, 0x5A);
+    CHECK(next_machine_read_memory(&next, 0x1234) == 0x33);
+    next_machine_write_port(&next, 0xE3, 0x03);
+    CHECK(next_machine_read_port(&next, 0xE3) == 0x43);
+    next.divmmc_automap = true;
+    next_machine_write_memory(&next, 0x1234, 0x11);
+    next_machine_write_memory(&next, 0x3234, 0x22);
+    CHECK(next_machine_read_memory(&next, 0x1234) == 0x5A);
+    CHECK(next_machine_read_memory(&next, 0x3234) == 0x5A);
+    next_machine_write_port(&next, 0xE3, 0x02);
+    next_machine_write_memory(&next, 0x3234, 0x44);
+    CHECK(next_machine_read_memory(&next, 0x3234) == 0x44);
+    CHECK(next_machine_read_memory(&next, 0x1234) == 0x5A);
+    next_machine_write_nextreg(&next, 0x09, 0x08);
+    CHECK(next_machine_read_port(&next, 0xE3) == 0x02);
+    CHECK(next_machine_read_memory(&next, 0x1234) == 0x33);
+
+    /* Config and Layer 2 bypass the bank 5 and half-bank 7 BRAM shadows. */
+    next_machine_reset(&next);
+    for (unsigned page = 10; page <= 15; ++page)
+    {
+        const uint16_t address = (uint16_t)(0x100 + (page & 1) * 0x2000);
+        const bool shadow = page == 10 || page == 11 || page == 14;
+        next_machine_write_nextreg(&next, 0x52, (uint8_t)page);
+        next_machine_write_memory(&next, 0x4100, 0x5A);
+        next_machine_write_nextreg(&next, 4, (uint8_t)(0x10 + page / 2));
+        next_machine_write_memory(&next, address, 0xA6);
+        CHECK(next_machine_read_memory(&next, 0x4100) == (shadow ? 0x5A : 0xA6));
+        CHECK(next_machine_read_sram(&next, 0x40000u + page * 0x2000u + 0x100u) == 0xA6);
+    }
+    next_machine_write_nextreg(&next, 3, 0x92);
+    next_machine_write_nextreg(&next, 0x12, 5);
+    next_machine_write_port(&next, 0x123B, 5);
+    CHECK(next_machine_read_memory(&next, 0x0100) == 0xA6);
+    next_machine_write_memory(&next, 0x0100, 0x39);
+    next_machine_write_nextreg(&next, 0x52, 10);
+    CHECK(next_machine_read_memory(&next, 0x4100) == 0x5A);
+    CHECK(next_machine_read_memory(&next, 0x0100) == 0x39);
+
+    /* Hard reset reloads $06=0xA0 (YM flavour) even if software had
+       selected the 8912 flavour before the reset. */
+    next_machine_write_nextreg(&next, 0x06, 0xA1);
+    next_machine_reset(&next);
+    CHECK(next.nextregs[0x06] == 0xA0);
+    CHECK(next.ay[0].type == AY38910_TYPE_YM2149);
+
+    /* AY I/O port readback follows pin semantics: input mode returns
+       the (tied-high) pins, output mode returns latch AND pins. */
+    ay38910_set_addr_latch(&next.ay[0], AY38910_REG_IO_PORT_A);
+    ay38910_set_register(&next.ay[0], AY38910_REG_IO_PORT_A, 0x55);
+    ay38910_set_register(&next.ay[0], AY38910_REG_ENABLE, 0x00);
+    CHECK(next_machine_read_port(&next, 0xBFFD) == 0xFF);
+    ay38910_set_register(&next.ay[0], AY38910_REG_ENABLE, 0x40);
+    CHECK(next_machine_read_port(&next, 0xBFFD) == 0x55);
+
+    next_machine_discard(&next);
+}
+
 static void test_next_sd_slot_persistence(void)
 {
     static NextMachine next;
@@ -1930,10 +2013,19 @@ static void test_next_sd_slot_persistence(void)
         next_sd_command(&next, 24);
         for (unsigned i = 0; i < 3; ++i) (void)next_machine_read_port(&next, 0xEB);
         next_machine_write_port(&next, 0xEB, 0xFE);
+        unsigned packet_crc = 0;
         for (unsigned i = 0; i < sizeof(sector); ++i)
-            next_machine_write_port(&next, 0xEB, (uint8_t)(i ^ (slot != 0 ? 0xA5 : 0x5A)));
-        next_machine_write_port(&next, 0xEB, 0);
-        next_machine_write_port(&next, 0xEB, 0);
+        {
+            const uint8_t byte = (uint8_t)(i ^ (slot != 0 ? 0xA5 : 0x5A));
+            next_machine_write_port(&next, 0xEB, byte);
+            packet_crc ^= (unsigned)byte << 8;
+            for (unsigned bit = 0; bit < 8; ++bit)
+                packet_crc = (packet_crc & 0x8000u) != 0
+                    ? ((packet_crc << 1) ^ 0x1021u) : (packet_crc << 1);
+            packet_crc &= 0xFFFFu;
+        }
+        next_machine_write_port(&next, 0xEB, (uint8_t)(packet_crc >> 8));
+        next_machine_write_port(&next, 0xEB, (uint8_t)packet_crc);
         CHECK(next_machine_read_port(&next, 0xEB) == 0x05);
     }
     for (unsigned slot = 0; slot < 2; ++slot) {
@@ -1972,6 +2064,85 @@ static void capture_turbo_raster(void *user_data, uint64_t pins)
     }
     if (probe->turbo_clock != 0 && beam == probe->turbo_clock)
         next_machine_write_nextreg(next, 0x07, 3);
+}
+
+static void test_next_display_and_irq_registers(void)
+{
+    static NextMachine next;
+    char error[128];
+    if (!next_machine_init(&next, error, sizeof(error))) {
+        CHECK(false);
+        return;
+    }
+    next_machine_write_nextreg(&next, 3, 0x92);
+    next_machine_write_nextreg(&next, 0x68, 0x80);
+    next_machine_write_nextreg(&next, 0x70, 0x20);
+    next_machine_write_port(&next, 0x123B, 3);
+    next_machine_write_memory(&next, 0, 0x12);
+    next_machine_write_memory(&next, 256, 0x34);
+    next_machine_render_frame(&next);
+    CHECK(next.framebuffer_width == 640);
+    const uint32_t left = next.framebuffer[2], right = next.framebuffer[3];
+    CHECK(left != right && left != next.framebuffer[1]);
+    next_machine_write_nextreg(&next, 0x16, 1);
+    next_machine_render_frame(&next);
+    CHECK(next.framebuffer[0] == left && next.framebuffer[1] == right);
+    next_machine_write_nextreg(&next, 0x71, 1);
+    next_machine_write_nextreg(&next, 0x16, 63);
+    next_machine_render_frame(&next);
+    CHECK(next.framebuffer[4] == left && next.framebuffer[5] == right);
+    next_machine_write_port(&next, 0x123B, 0x17);
+    next_machine_write_nextreg(&next, 0x17, 7);
+    next_machine_write_nextreg(&next, 0x22, 7);
+    CHECK(next_machine_read_nextreg(&next, 0xC4) == 0x82);
+    next_machine_write_nextreg(&next, 0xC4, 1);
+    CHECK(next_machine_read_nextreg(&next, 0x22) == 1);
+    next_machine_write_nextreg(&next, 0x23, 5);
+    next_machine_write_nextreg(&next, 0xC0, 9);
+    next_machine_write_nextreg(&next, 2, 1);
+    CHECK(next_machine_read_nextreg(&next, 0xC4) == 0x81);
+    CHECK(next_machine_read_nextreg(&next, 0xC0) == 0);
+    CHECK(next_machine_read_nextreg(&next, 0x22) == 0);
+    CHECK(next_machine_read_nextreg(&next, 0x23) == 0);
+    CHECK(next_machine_read_port(&next, 0x123B) == 0 && next.layer2_map_offset == 0);
+    CHECK(next_machine_read_nextreg(&next, 0x16) == 0 && next_machine_read_nextreg(&next, 0x17) == 0);
+    CHECK(next_machine_read_nextreg(&next, 0x70) == 0 && next_machine_read_nextreg(&next, 0x71) == 0);
+    CHECK(next_machine_read_nextreg(&next, 0x68) == 0);
+
+    /* Disabled sources remain pollable. Status writes clear only set bits. */
+    next_machine_write_nextreg(&next, 0xC4, 0);
+    next_machine_write_memory(&next, 0x8000, 0x76);
+    next.cpu_pins = z80_prefetch(&next.cpu, 0x8000);
+    next_machine_exec_frame(&next);
+    CHECK(next_machine_read_nextreg(&next, 0xC8) == 3);
+    next_machine_write_nextreg(&next, 0xC8, 2);
+    CHECK(next_machine_read_nextreg(&next, 0x20) == 0x40);
+    next_machine_write_nextreg(&next, 0xC8, 1);
+    CHECK(next_machine_read_nextreg(&next, 0xC8) == 0);
+    next.cpu.im = 2;
+    next_machine_write_nextreg(&next, 0xC0, 1);
+    next_machine_write_nextreg(&next, 0x20, 0x80);
+    next_machine_write_nextreg(&next, 0xC8, 2);
+    next_machine_exec_frame(&next);
+    CHECK(next.raster_pending == 2);
+    CHECK(next_machine_read_nextreg(&next, 0x22) == 0x84);
+    /* Acknowledge the queued line request through vector $8200. */
+    next.cpu.i = 0x82;
+    next.cpu.sp = 0xA000;
+    next.cpu.hl = 0x9000;
+    next_machine_write_memory(&next, 0x8200, 0);
+    next_machine_write_memory(&next, 0x8201, 0x81);
+    next_machine_write_memory(&next, 0x8100, 0x34); /* INC (HL) */
+    next_machine_write_memory(&next, 0x8101, 0xED);
+    next_machine_write_memory(&next, 0x8102, 0x4D); /* RETI */
+    next_machine_write_memory(&next, 0x8001, 0x76);
+    next_machine_write_memory(&next, 0x9000, 0);
+    next.cpu.iff1 = next.cpu.iff2 = true;
+    next_machine_exec_frame(&next);
+    CHECK(next_machine_read_memory(&next, 0x9000) == 1);
+    CHECK(next.raster_pending == 0 && next.im2_in_service == 0);
+    CHECK(next_machine_read_nextreg(&next, 0x22) == 4);
+    next_machine_discard(&next);
 }
 
 static void test_next_turbo_raster(void)
@@ -2298,6 +2469,8 @@ int main(void)
     test_next_blitter();
     test_next_blitter_bus_handoff();
     test_next_sd_slot_persistence();
+    test_next_audit_regressions();
+    test_next_display_and_irq_registers();
     test_next_turbo_raster();
     test_next_ula_bus();
     test_next_contention();

@@ -39,30 +39,73 @@ static void expect(const uint8_t *program, size_t size, unsigned expected)
     CHECK(actual == expected);
 }
 
-/* A maskable interrupt that arrives with IFF1 clear is not taken, but on
-   real hardware it still ends a HALT: execution resumes at the instruction
-   following HALT. Check that DI; HALT; INC A wakes and increments A. */
-static void test_halt_wakes_when_interrupts_disabled(void)
+/* Zilog UM0080, HALT Exit. A masked interrupt leaves the CPU
+   refreshing memory. An accepted INT or NMI pushes the PC after HALT. */
+static void test_halt_interrupts(void)
 {
-    static const uint8_t program[] = { 0xF3, 0x76, 0x3C, 0xC3, 0x03, 0x00 };
-    uint8_t memory[65536] = {0};
-    z80_t cpu;
-    uint64_t pins = z80_init(&cpu);
-    cpu.a = 0;
-    memcpy(memory, program, sizeof(program));
-    pins = z80_prefetch(&cpu, 0);
-    for (unsigned tick = 0; tick < 500; ++tick) {
-        uint64_t input = pins;
-        if (tick >= 100 && tick < 200)
-            input |= Z80_INT;
-        else
-            input &= ~Z80_INT;
-        if ((input & Z80_MREQ) != 0 && (input & Z80_RD) != 0)
-            Z80_SET_DATA(input, memory[Z80_GET_ADDR(input)]);
-        pins = z80_tick(&cpu, input);
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        uint8_t memory[65536] = {0};
+        z80_t cpu;
+        uint64_t pins = z80_init(&cpu);
+        cpu.im = 1;
+        cpu.sp = 0x9000;
+        cpu.a = 0;
+        memory[0] = mode == 1 ? 0xFB : 0xF3; /* EI or DI */
+        memory[1] = 0x76;
+        memory[2] = 0x3C; /* INC A must never execute */
+        unsigned refreshes = 0;
+        for (unsigned tick = 0; tick < 96; ++tick) {
+            if (tick == 24) {
+                CHECK((pins & Z80_HALT) != 0);
+                memory[1] = 0x3C; /* A bus master changes RAM during HALT. */
+            }
+            if (tick >= 24 && tick < 48 && (pins & Z80_RFSH))
+                ++refreshes;
+            if (tick == 48)
+                pins |= mode == 2 ? Z80_NMI : Z80_INT;
+            if (pins & Z80_MREQ) {
+                if (pins & Z80_RD)
+                    Z80_SET_DATA(pins, memory[Z80_GET_ADDR(pins)]);
+                if (pins & Z80_WR)
+                    memory[Z80_GET_ADDR(pins)] = Z80_GET_DATA(pins);
+            }
+            pins = z80_tick(&cpu, pins);
+            if (mode && z80_opdone(&cpu) && Z80_GET_ADDR(pins) == (mode == 1 ? 0x38 : 0x66))
+                break;
+        }
+        CHECK(refreshes == 6);
+        CHECK(cpu.a == 0);
+        CHECK(((pins & Z80_HALT) != 0) == (mode == 0));
+        CHECK(cpu.sp == (mode ? 0x8FFE : 0x9000));
+        if (mode) {
+            CHECK(memory[0x8FFE] == 2 && memory[0x8FFF] == 0);
+            CHECK(Z80_GET_ADDR(pins) == (mode == 1 ? 0x38 : 0x66));
+        }
     }
-    CHECK(cpu.a == 1);
-    CHECK((pins & Z80_HALT) == 0);
+}
+
+static void test_ld_a_ir_interrupt(void)
+{
+    for (unsigned op = 0x57; op <= 0x5F; op += 8) {
+        for (unsigned mode = 0; mode < 4; ++mode) {
+            z80_t cpu;
+            uint64_t pins = z80_init(&cpu);
+            cpu.iff1 = mode != 2;
+            cpu.iff2 = true;
+            cpu.im = 1;
+            cpu.f = Z80_CF;
+            z80_set_z80n_enabled(&cpu, mode == 3);
+            for (unsigned tick = 0; tick < 10; ++tick) {
+                if (tick == 6 && mode != 0)
+                    pins |= Z80_INT;
+                if (pins & Z80_RD)
+                    Z80_SET_DATA(pins, (Z80_GET_ADDR(pins) == 0 ? 0xED : op));
+                pins = z80_tick(&cpu, pins);
+            }
+            CHECK(((cpu.f & Z80_PF) != 0) == (mode != 1));
+            CHECK((cpu.f & Z80_CF) != 0);
+        }
+    }
 }
 
 /* ZX Spectrum Next ED-prefixed instructions (z80n extensions): measured
@@ -218,6 +261,60 @@ static void test_scf_ccf_q_factor(void)
     }
 }
 
+/* LD A,(DE) sets WZ to DE+1. BIT (HL) must retain that address. */
+static void test_bit_hl_wz_flags(void)
+{
+    /* LD HL,2000h; LD A,(DE) with DE=0801h; BIT 0,(HL); HALT */
+    static const uint8_t program[] = { 0x21, 0x00, 0x20, 0x11, 0x01, 0x08, 0x1A, 0xCB, 0x46, 0x76 };
+    uint8_t memory[65536] = {0};
+    z80_t cpu;
+    uint64_t pins = z80_init(&cpu);
+    memcpy(memory, program, sizeof(program));
+    memory[0x2000] = 0x01; /* bit 0 set, sign clear */
+    pins = z80_prefetch(&cpu, 0);
+    for (unsigned tick = 0; tick < 300; ++tick) {
+        if ((pins & Z80_MREQ) != 0 && (pins & Z80_RD) != 0)
+            Z80_SET_DATA(pins, memory[Z80_GET_ADDR(pins)]);
+        pins = z80_tick(&cpu, pins);
+    }
+    CHECK(cpu.wz == 0x0802);
+    CHECK((cpu.f & Z80_YF) == 0);
+    CHECK((cpu.f & Z80_XF) != 0);
+    CHECK((cpu.f & Z80_HF) != 0);
+}
+
+/* DDCB instructions increment R twice (DD fetch + CB fetch), like CB
+   instructions increment it for their two M1 fetches. */
+static unsigned r_after_one_instruction(const uint8_t *program, size_t size)
+{
+    uint8_t memory[65536] = {0};
+    z80_t cpu;
+    uint64_t pins = z80_init(&cpu);
+    bool armed = false;
+    memcpy(memory, program, size);
+    pins = z80_prefetch(&cpu, 0);
+    for (unsigned tick = 0; tick < 200; ++tick) {
+        if ((pins & Z80_MREQ) != 0 && (pins & Z80_RD) != 0)
+            Z80_SET_DATA(pins, memory[Z80_GET_ADDR(pins)]);
+        pins = z80_tick(&cpu, pins);
+        if (!z80_opdone(&cpu))
+            armed = true;
+        else if (armed)
+            break;
+    }
+    return cpu.r & 0x7F;
+}
+
+static void test_ddcb_refresh_count(void)
+{
+    static const uint8_t cb_bit[] = { 0xCB, 0x46 };              /* BIT 0,(HL) */
+    static const uint8_t ddcb_bit[] = { 0xDD, 0xCB, 0x00, 0x46 }; /* BIT 0,(IX+0) */
+    const unsigned cb_r = r_after_one_instruction(cb_bit, sizeof(cb_bit));
+    const unsigned ddcb_r = r_after_one_instruction(ddcb_bit, sizeof(ddcb_bit));
+    CHECK(cb_r == 2);
+    CHECK(ddcb_r == 2);
+}
+
 int main(void)
 {
     static const uint8_t nop[] = { 0x00 };
@@ -247,9 +344,12 @@ int main(void)
     expect(ed_ldi, sizeof(ed_ldi), 16);
     expect(dd_ld, sizeof(dd_ld), 14);
     expect(dd_mem, sizeof(dd_mem), 19);
-    test_halt_wakes_when_interrupts_disabled();
+    test_halt_interrupts();
+    test_ld_a_ir_interrupt();
     test_z80n_timings();
     test_scf_ccf_q_factor();
+    test_bit_hl_wz_flags();
+    test_ddcb_refresh_count();
 
     if (failures != 0) {
         fprintf(stderr, "%d Z80 timing checks failed.\n", failures);

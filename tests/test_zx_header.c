@@ -89,6 +89,75 @@ static bool test_plus3_sector_transfer(void)
     return true;
 }
 
+static bool plus3_wp_write_test_sector(
+    void *user_data, uint8_t drive, uint8_t c, uint8_t h, uint8_t r, uint8_t n,
+    const uint8_t *buffer, uint32_t size)
+{
+    (void)user_data; (void)drive; (void)c; (void)h; (void)r; (void)n;
+    (void)buffer; (void)size;
+    return false; /* every write (including the WP probe) fails */
+}
+
+static bool plus3_scan_test_id(
+    void *user_data, uint8_t drive, uint8_t c, uint8_t h, uint8_t index,
+    uint8_t *id_c, uint8_t *id_h, uint8_t *id_r, uint8_t *id_n,
+    uint8_t *st1, uint8_t *st2)
+{
+    (void)user_data;
+    if (drive || c || h || index >= 3) return false;
+    if (id_c) *id_c = 0;
+    if (id_h) *id_h = 0;
+    if (id_r) *id_r = (uint8_t)(index + 1);
+    if (id_n) *id_n = 0;
+    if (st1) *st1 = 0;
+    if (st2) *st2 = 0;
+    return true;
+}
+
+/* Write-protect probe failures report ST1 bit 3 (0x08), and the Scan
+   commands compare ID R bytes (equal / low-or-equal / high-or-equal). */
+static bool test_plus3_wp_and_scan(void)
+{
+    static zx_t sys;
+    uint8_t sector[128] = {0};
+    const uint8_t wparams[] = {0, 0, 0, 1, 0, 1, 0x2A, 0x80};
+    memset(&sys, 0, sizeof(sys));
+    sys.type = ZX_TYPE_PLUS3;
+    sys.freq_hz = 3546894;
+    sys.disk_user_data = sector;
+    sys.disk_ready = plus3_drive_ready;
+    sys.disk_read_sector = plus3_read_test_sector;
+    sys.disk_write_sector = plus3_wp_write_test_sector;
+    sys.disk_sector_id = plus3_scan_test_id;
+
+    _zx_plus3_fdc_write(&sys, 0x45); /* Write Data */
+    for (unsigned i = 0; i < sizeof(wparams); ++i)
+        _zx_plus3_fdc_write(&sys, wparams[i]);
+    if (_zx_plus3_fdc_read(&sys) != 0x40) return false; /* ST0 */
+    if (_zx_plus3_fdc_read(&sys) != 0x08) return false; /* ST1 write-protect */
+    if (_zx_plus3_fdc_read(&sys) != 0x00) return false; /* ST2 */
+    for (unsigned i = 0; i < 4; ++i) (void)_zx_plus3_fdc_read(&sys);
+
+    struct { uint8_t command, want_r, found_r, st0, st1; } scans[] = {
+        {0x11, 2, 2, 0x00, 0x00}, /* Scan Equal */
+        {0x11, 9, 9, 0x40, 0x04}, /* Scan Equal: not found */
+        {0x19, 2, 1, 0x00, 0x00}, /* Scan Low Or Equal */
+        {0x1D, 2, 2, 0x00, 0x00}, /* Scan High Or Equal */
+    };
+    for (unsigned s = 0; s < sizeof(scans) / sizeof(scans[0]); ++s) {
+        const uint8_t params[] = {0, 0, 0, scans[s].want_r, 0, 3, 0x2A, 0x80};
+        _zx_plus3_fdc_write(&sys, scans[s].command);
+        for (unsigned i = 0; i < sizeof(params); ++i)
+            _zx_plus3_fdc_write(&sys, params[i]);
+        uint8_t results[7];
+        for (unsigned i = 0; i < 7; ++i) results[i] = _zx_plus3_fdc_read(&sys);
+        if (results[0] != scans[s].st0 || results[1] != scans[s].st1 ||
+            results[2] != 0x00 || results[5] != scans[s].found_r)
+            return false;
+    }
+    return true;
+}
+
 static int test_cpu_port_reads(void)
 {
     static zx_t sys;
@@ -247,6 +316,10 @@ int main(void)
     if (!test_plus3_sector_transfer()) {
         fputs("FAIL: +3 floppy controller sector transfer\n", stderr);
         return 1;
+    }
+    if (!test_plus3_wp_and_scan()) {
+        fputs("FAIL: +3 floppy write-protect status / scan commands\n", stderr);
+        return 15;
     }
     puts("ZX ULA, gate-array floating-bus, and +3 floppy checks passed.");
     return 0;

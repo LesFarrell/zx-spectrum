@@ -657,6 +657,10 @@ static void spectrum_init_machine(Spectrum *spec)
         desc.roms.zx48k.size = sizeof(spec->rom[spec->rom48_index]);
     }
     zx_init(&spec->machine, &desc);
+    /* zx_init treats a zero volume as "use default"; an explicit
+       wrapper configuration of zero (mute) must survive a rebuild. */
+    spec->machine.beeper.base_volume = spec->beeper_volume;
+    spec->machine.ay.mag = spec->ay_volume;
     wd1772_init(&spec->plusd_fdc, spectrum_plusd_read_sector,
                 spectrum_plusd_write_sector, spec);
     wd1772_init(&spec->disciple_fdc, spectrum_disciple_read_sector,
@@ -1632,6 +1636,26 @@ static zx_t *spectrum_snapshot_view(
     view->disciple_ram = copy->disciple_ram;
     view->didaktik_ram = copy->didaktik_ram;
     view->opus_ram = copy->opus_ram;
+    /* The saved copy cannot serialise external device paging (their
+       buffers live outside zx_t), so a snapshot view would tick
+       against the internal ROMs and export wrong state (e.g. a 128K
+       SNA TR-DOS flag read from the always-unpaged view) when the
+       live machine has a +D/DISCiPLE/Beta/Didaktik/Opus paged in.
+       Restore the live enabled/paged flags and rebuild the overlay
+       map over the rebound buffers so the view executes the same
+       memory the live machine does. */
+    view->plusd_enabled = spec->machine.plusd_enabled;
+    view->disciple_enabled = spec->machine.disciple_enabled;
+    view->beta_enabled = spec->machine.beta_enabled;
+    view->didaktik_enabled = spec->machine.didaktik_enabled;
+    view->opus_enabled = spec->machine.opus_enabled;
+    view->plusd_paged = spec->machine.plusd_paged;
+    view->disciple_paged = spec->machine.disciple_paged;
+    view->disciple_swapped = spec->machine.disciple_swapped;
+    view->beta_paged = spec->machine.beta_paged;
+    view->didaktik_paged = spec->machine.didaktik_paged;
+    view->opus_paged = spec->machine.opus_paged;
+    _zx_reapply_paged_overlays(view);
     view->microdrive_ready = NULL;
     view->microdrive_write_protected = NULL;
     view->microdrive_length = NULL;
@@ -2008,6 +2032,15 @@ bool spectrum_save_runtime_state(
         return false;
     }
     *version = zx_save_snapshot(&spec->machine, state);
+    /* zx_save_snapshot strips external-device paging; a rewind
+       restore must bring it back, so preserve the live flags in the
+       runtime capture (the map is rebuilt on load). */
+    state->plusd_paged = spec->machine.plusd_paged;
+    state->disciple_paged = spec->machine.disciple_paged;
+    state->disciple_swapped = spec->machine.disciple_swapped;
+    state->beta_paged = spec->machine.beta_paged;
+    state->didaktik_paged = spec->machine.didaktik_paged;
+    state->opus_paged = spec->machine.opus_paged;
     return true;
 }
 
@@ -2033,6 +2066,10 @@ bool spectrum_load_runtime_state(
             return false;
         }
     }
+    /* Rebuild any peripheral overlay windows the capture had paged
+       (their pages were stripped from the saved map; the flags were
+       preserved by spectrum_save_runtime_state). */
+    _zx_reapply_paged_overlays(&spec->machine);
     /* The WD expansion controllers are external to the saved zx_t clock. */
     spectrum_cancel_wd_transfers(spec);
     spectrum_render_frame(spec);
@@ -2268,6 +2305,26 @@ bool spectrum_save_snapshot_szx_file(
     view->disciple_ram = copy->disciple_ram;
     view->didaktik_ram = copy->didaktik_ram;
     view->opus_ram = copy->opus_ram;
+    /* The saved copy cannot serialise external device paging (their
+       buffers live outside zx_t), so a snapshot view would tick
+       against the internal ROMs and export wrong state (e.g. a 128K
+       SNA TR-DOS flag read from the always-unpaged view) when the
+       live machine has a +D/DISCiPLE/Beta/Didaktik/Opus paged in.
+       Restore the live enabled/paged flags and rebuild the overlay
+       map over the rebound buffers so the view executes the same
+       memory the live machine does. */
+    view->plusd_enabled = spec->machine.plusd_enabled;
+    view->disciple_enabled = spec->machine.disciple_enabled;
+    view->beta_enabled = spec->machine.beta_enabled;
+    view->didaktik_enabled = spec->machine.didaktik_enabled;
+    view->opus_enabled = spec->machine.opus_enabled;
+    view->plusd_paged = spec->machine.plusd_paged;
+    view->disciple_paged = spec->machine.disciple_paged;
+    view->disciple_swapped = spec->machine.disciple_swapped;
+    view->beta_paged = spec->machine.beta_paged;
+    view->didaktik_paged = spec->machine.didaktik_paged;
+    view->opus_paged = spec->machine.opus_paged;
+    _zx_reapply_paged_overlays(view);
     view->microdrive_ready = NULL;
     view->plusd_port_in = NULL;
     view->plusd_port_out = NULL;

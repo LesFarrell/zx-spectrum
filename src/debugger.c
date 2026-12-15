@@ -43,7 +43,7 @@ static HWND app_debugger_create_tooltips(HWND hwnd) {
         {APP_CTRL_DEBUG_GO, "Show the entered address in the debugger views (Ctrl+G)."},
         {APP_CTRL_DEBUG_RUN_TO, "Resume execution and stop at the entered address (Ctrl+T)."},
         {APP_CTRL_DEBUG_RUN_AT, "Set the program counter to the entered address and run (Ctrl+R)."},
-        {APP_CTRL_DEBUG_SYNC, "Keep the disassembly and memory views aligned with the program counter."},
+        {APP_CTRL_DEBUG_SYNC, "Follow execution about ten times per second. Clear to browse a fixed address."},
         {APP_CTRL_DEBUG_BREAKPOINT_TOGGLE, "Add or remove an execution breakpoint at the entered address (F9)."},
         {APP_CTRL_DEBUG_WATCHPOINT_TOGGLE, "Add or remove a memory-write watchpoint at the entered address (Ctrl+W)."},
         {APP_CTRL_DEBUG_REMOVE_SELECTED, "Delete the selected breakpoint or watchpoint."},
@@ -226,7 +226,8 @@ static uint16_t app_debug_current_pc(const AppState *app) {
     if (app_debug_at_instruction_boundary(app)) {
         return Z80_GET_ADDR(pins);
     }
-    return app_debug_cpu_const(app)->pc;
+    /* Between fetches the raw PC may be part-way through an operand. */
+    return app_debug_cpu_const(app)->instruction_start;
 }
 
 /* Configures the read-only disassembly editor. Margin 0 carries real Z80
@@ -1762,7 +1763,7 @@ static void app_debug_render(AppState *app) {
 
 /* Renders registers, flags, paging state, disassembly, and nearby memory into
    the debugger's read-only text view. */
-static void app_debug_refresh_window(AppState *app) {
+static void app_debug_refresh_snapshot(AppState *app, bool live) {
     char stack_buffer[16384];
     char *buffer = stack_buffer;
     const size_t buffer_size = sizeof(stack_buffer);
@@ -1774,7 +1775,7 @@ static void app_debug_refresh_window(AppState *app) {
     uint16_t stack_addresses[4];
     const z80_t *cpu;
 
-    if (app->main_hwnd != NULL) {
+    if (!live && app->main_hwnd != NULL) {
         app_update_runtime_menu(app->main_hwnd, app);
     }
     buffer[0] = '\0';
@@ -1813,7 +1814,13 @@ static void app_debug_refresh_window(AppState *app) {
         app_debug_set_view_address(app, app_debug_current_pc(app), true);
     } else if (app->debug.debugger_view_sync_pc) {
         app->debug.debugger_view_address = app_debug_current_pc(app);
-        app_debug_sync_view_controls(app);
+        if (!live) {
+            app_debug_sync_view_controls(app);
+        } else if (GetFocus() != app->debug.debugger_address_edit) {
+            char address[16];
+            snprintf(address, sizeof(address), "%04Xh", app->debug.debugger_view_address);
+            SetWindowTextA(app->debug.debugger_address_edit, address);
+        }
     }
     app_append_textf(buffer, buffer_size, &used, "%-7s  Model:%s\r\n",
         app->debug.paused ? "PAUSED" : "RUNNING",
@@ -1836,7 +1843,9 @@ static void app_debug_refresh_window(AppState *app) {
             speeds[next->nextregs[0x07] & 3], (unsigned)next->rom_bank, next->port_7ffd, next->port_1ffd);
         app_append_textf(buffer, buffer_size, &used, "Layers NR15:%02X L2:%s divMMC:%s MF:%s\r\n",
             next->nextregs[0x15], (next->layer2_control & 0x02) ? "on" : "off",
-            next->divmmc_automap ? "mapped" : "off", next->multiface_paged ? "paged" : "off");
+            (!next->loader_active && !next->multiface_paged &&
+             (next->divmmc_automap || (next->divmmc_control & 0x80))) ? "mapped" : "off",
+            next->multiface_paged ? "paged" : "off");
     } else {
         app_append_textf(buffer, buffer_size, &used, "FE:%02X  7FFD:%02X  Bank:%u  Lock:%s\r\n",
             app->spec.machine.last_fe_out, app->spec.machine.last_mem_config,
@@ -1877,6 +1886,9 @@ static void app_debug_refresh_window(AppState *app) {
         addr = (uint16_t)(addr + len);
     }
     app_debug_set_disassembly(app, buffer, disassembly_addresses, APP_DEBUG_DISASSEMBLY_LINE_COUNT);
+    if (app->debug.debugger_view_sync_pc) {
+        SendMessageA(app->debug.debugger_text, SCI_SETFIRSTVISIBLELINE, 0, 0);
+    }
     used = 0;
     buffer[0] = '\0';
 
@@ -1904,8 +1916,24 @@ static void app_debug_refresh_window(AppState *app) {
         app_append_textf(buffer, buffer_size, &used, "  |%s|\r\n", ascii);
     }
     app_debug_set_memory(app->debug.debugger_memory_text, buffer, memory_addresses, NULL, 6);
-    app_debug_refresh_points_list(app);
-    app_debug_update_controls(app);
+    if (!live) {
+        app_debug_refresh_points_list(app);
+        app_debug_update_controls(app);
+    }
+}
+
+static void app_debug_refresh_window(AppState *app) {
+    app_debug_refresh_snapshot(app, false);
+}
+
+static void app_debug_refresh_running(AppState *app, ULONGLONG now) {
+    if (app->debug.paused || !app->debug.debugger_view_sync_pc ||
+        now - app->debug.debugger_last_refresh_ms < 100 ||
+        IsIconic(app->debug.debugger_hwnd)) {
+        return;
+    }
+    app->debug.debugger_last_refresh_ms = now;
+    app_debug_refresh_snapshot(app, true);
 }
 
 /* Records why execution stopped and requests the stop. */
@@ -1979,6 +2007,7 @@ static void app_debug_callback(void *user_data, uint64_t pins) {
                                      app->debug.debugger_skip_breakpoint_address == next_pc;
 
         app->debug.instruction_pc = next_pc;
+        app->debug.debugger_boundary_checked = true;
         if (skip_breakpoint) {
             app->debug.debugger_skip_breakpoint_once = false;
         }
@@ -2044,6 +2073,7 @@ static void app_debug_exec_armed_slice(AppState *app) {
 }
 
 static void app_debug_clear_stop_state(AppState *app) {
+    app->debug.debugger_boundary_checked = false;
     app->debug.stop_requested = false;
     app->debug.point_hit = false;
     app->debug.debugger_run_to_hit = false;
@@ -2191,7 +2221,7 @@ static void app_debug_run_to_address(AppState *app, uint16_t address) {
 static void app_debug_run_frame(AppState *app, bool render_frame) {
     const bool debugger_active = app->debug.debugger_hwnd != NULL;
     const bool armed = debugger_active &&
-                       (app_debug_has_enabled_points(app) || app->debug.debugger_run_to_active ||
+                       (app->debug.access_pending || app_debug_has_enabled_points(app) || app->debug.debugger_run_to_active ||
                         app->debug.step_out_active);
 
     if (!app_debug_ready(app)) {
@@ -2204,7 +2234,8 @@ static void app_debug_run_frame(AppState *app, bool render_frame) {
         if (app_debug_at_instruction_boundary(app)) {
             app->debug.debugger_skip_breakpoint_once = false;
         }
-    } else if (debugger_active && app_debug_at_instruction_boundary(app)) {
+    } else if (debugger_active && !app->debug.debugger_boundary_checked &&
+               app_debug_at_instruction_boundary(app)) {
         const uint16_t pc = app_debug_current_pc(app);
         const int index = app->debug.point_count > 0
             ? app_debug_match_point(app, APP_DEBUG_POINT_EXEC, pc, pc, 0)
@@ -2226,7 +2257,9 @@ static void app_debug_run_frame(AppState *app, bool render_frame) {
         }
     }
 
-    app_debug_clear_stop_state(app);
+    /* A bus access can straddle frames. Keep the pending hit until the
+       next opcode fetch, and count a fetch on the frame edge only once. */
+    app->debug.debugger_boundary_checked = false;
     if (armed) {
         app_debug_exec_armed_slice(app);
     } else if (app_debug_is_next(app)) {
@@ -2246,6 +2279,8 @@ static void app_debug_run_frame(AppState *app, bool render_frame) {
         }
         app_debug_render(app);
         app_debug_refresh_window(app);
+    } else if (debugger_active) {
+        app_debug_refresh_running(app, GetTickCount64());
     }
 }
 
@@ -3439,7 +3474,9 @@ static INT_PTR CALLBACK app_debugger_dlgproc(HWND hwnd, UINT msg, WPARAM wparam,
                 }
                 app->debug.paused = false;
                 app->debug.stepping = false;
-                app->debug.stop_requested = false;
+                app_debug_clear_stop_state(app);
+                app->debug.debugger_skip_breakpoint_once = false;
+                app->debug.debugger_last_refresh_ms = 0;
                 app->debug.debugger_run_to_active = false;
                 app->debug.debugger_run_to_hit = false;
                 app->debug.debugger_panel = NULL;

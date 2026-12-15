@@ -215,6 +215,12 @@ static void test_wd1772_extended_commands(void)
         wd1772_write_register(&fdc, 3, 0x4E);
     CHECK(fake.writes == 3 && fake.bytes[0] == 0xE5);
     CHECK(wd1772_read_register(&fdc, 0) == 0);
+
+    /* Idle index pulse: Type I status bit 1 pulses once per revolution,
+       but the DRQ pin (Beta port FF bit 6) must stay low at idle. */
+    wd1772_sync(&fdc, fdc.now + 1000, 3500000);
+    CHECK((wd1772_read_register(&fdc, 0) & 0x02) != 0);
+    CHECK((wd1772_request_lines(&fdc) & 0x40) == 0);
 }
 
 static void test_disk(void)

@@ -309,8 +309,41 @@ static void _kbd_update_scanout_masks(kbd_t* kbd) {
     for (int line = 0; line < KBD_MAX_LINES; line++) {
         kbd->scanout_column_masks[line] = _kbd_test_columns(kbd, (1<<line));
     }
+    /* Matrix ghosting (phantom keys): with keys at (r,c2), (r2,c) and
+       (r2,c2) pressed, scanning row r also reads column c as pressed
+       through the sneak path r->c2->r2->c. Apply the closure over the
+       direct matrix to a fixed point, as real membrane matrices do. */
+    for (int iter = 0; iter < KBD_MAX_LINES; iter++) {
+        bool changed = false;
+        for (int line = 0; line < KBD_MAX_LINES; line++) {
+            uint16_t cols = kbd->scanout_column_masks[line];
+            uint16_t add = 0;
+            for (int other = 0; other < KBD_MAX_LINES; other++) {
+                if (other == line) continue;
+                const uint16_t other_cols = kbd->scanout_column_masks[other];
+                /* Three-corner sneak path: this row shares some corner
+                   column c2 with the other row, so every other column
+                   of the other row reads as pressed in this row too. */
+                if ((cols & other_cols) != 0) {
+                    add |= other_cols & ~cols;
+                }
+            }
+            add &= (uint16_t)~cols;
+            if (add != 0) {
+                kbd->scanout_column_masks[line] = (uint16_t)(cols | add);
+                changed = true;
+            }
+        }
+        if (!changed) break;
+    }
     for (int col = 0; col < KBD_MAX_COLUMNS; col++) {
-        kbd->scanout_line_masks[col] = _kbd_test_lines(kbd, (1<<col));
+        uint16_t lines = 0;
+        for (int line = 0; line < KBD_MAX_LINES; line++) {
+            if (kbd->scanout_column_masks[line] & (1<<col)) {
+                lines |= (uint16_t)(1<<line);
+            }
+        }
+        kbd->scanout_line_masks[col] = lines;
     }
     kbd->cur_column_mask = 0;
     kbd->cur_scanout_line_mask = 0;

@@ -208,6 +208,11 @@ bool next_state_restore(NextMachine *machine, const NextState *state)
     if (copy->dma.next_due < copy->ticks || copy->dma.next_due > copy->ticks + 20000)
         copy->dma.next_due = copy->ticks;
     copy->frame_int_disabled = (copy->nextregs[0x22] & 0x04) != 0;
+    /* Older version-6 states stored the two interrupt aliases independently. */
+    copy->nextregs[0xC4] = (copy->nextregs[0xC4] & 0x80) |
+                           (copy->nextregs[0x22] & 2) | (copy->frame_int_disabled ? 0 : 1);
+    copy->raster_pending &= (copy->nextregs[0xC0] & 1) ? 3 : 0;
+    next_update_line_interrupt(copy);
     /* The ULA fetch cache is purely derived; never trust a saved one. */
     memset(copy->ula_cells, 0, sizeof(copy->ula_cells));
     copy->ula_fetch_clock = 0;

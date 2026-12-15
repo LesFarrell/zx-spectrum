@@ -323,6 +323,7 @@ typedef struct {
     uint32_t speech_step_accum;
     float speech_level_sum;
     uint32_t speech_level_count;
+    float speech_last_level; /* last 10 kHz SP0256 level, held between steps */
     float beeper_dc;        /* long-window DC follower for the beeper mix */
     uint32_t ay_clock_accum; /* fractional AY clock accumulator (Fuller) */
     uint32_t tick_count;
@@ -1063,6 +1064,7 @@ void zx_reset(zx_t* sys) {
     sys->speech_step_accum = 0;
     sys->speech_level_sum = 0.0f;
     sys->speech_level_count = 0;
+    sys->speech_last_level = 0.0f;
     sys->beeper_dc = 0.0f;
     sys->ay_clock_accum = 0;
     sys->multiface_paged = false;
@@ -1758,7 +1760,8 @@ static void _zx_plus3_fdc_complete_sector(zx_t* sys, bool writing) {
             (uint8_t)((sys->plus3_fdc.command & 0x1F) == 0x09 ? 0x80 : 0);
         uint32_t size = sys->plus3_fdc.transfer_size;
         if (sys->disk_write_sector == 0) {
-            _zx_plus3_fdc_finish_data(sys, (uint8_t)(0x40 | head_drive), 0x02, 0);
+            _zx_plus3_fdc_finish_data(sys, (uint8_t)(0x40 | head_drive), 0x08, 0); /* ST1 write-protect */
+
             return;
         }
         if (sys->plus3_fdc.transfer_n == 0 && size < 128) {
@@ -1810,10 +1813,19 @@ static void _zx_plus3_fdc_complete_sector(zx_t* sys, bool writing) {
     }
 
     if ((sys->plus3_fdc.command & 0x80) != 0 && head == 0) {
-        /* Multi-track continues on side 1 from sector 1. */
+        /* Multi-track continues on side 1 from its first sector
+           (not necessarily sector 1 on skewed/non-consecutive tracks). */
+        uint8_t first_r = 1;
+        if (sys->disk_sector_id != 0) {
+            uint8_t id_r = 0;
+            if (sys->disk_sector_id(sys->disk_user_data, drive, cylinder, 1, 0,
+                    0, 0, &id_r, 0, 0, 0)) {
+                first_r = id_r;
+            }
+        }
         sys->plus3_fdc.params[0] |= 0x04;
         sys->plus3_fdc.transfer_h = 1;
-        sys->plus3_fdc.transfer_r = 1;
+        sys->plus3_fdc.transfer_r = first_r;
         if (writing) {
             sys->plus3_fdc.transfer_pos = 0;
             sys->plus3_fdc.data_ready_tick =
@@ -1867,7 +1879,8 @@ static void _zx_plus3_fdc_begin_data(zx_t* sys, bool writing) {
         if (sys->disk_write_sector == 0 ||
             !sys->disk_write_sector(
                 sys->disk_user_data, drive, 0, 0, 0, 0, 0, 0)) {
-            _zx_plus3_fdc_finish_data(sys, (uint8_t)(0x40 | head_drive), 0x02, 0);
+            _zx_plus3_fdc_finish_data(sys, (uint8_t)(0x40 | head_drive), 0x08, 0); /* ST1 write-protect */
+
             return;
         }
         if (size == 0 || size > sizeof(sys->plus3_fdc.transfer)) {
@@ -2016,13 +2029,15 @@ static void _zx_plus3_fdc_execute(zx_t* sys) {
             }
             else if (sys->disk_format_track == NULL || sys->disk_write_sector == NULL ||
                      !sys->disk_write_sector(sys->disk_user_data, drive, 0, 0, 0, 0, 0, 0)) {
-                _zx_plus3_fdc_finish_data(sys, (uint8_t)(0x40 | head_drive), 0x02, 0);
+                _zx_plus3_fdc_finish_data(sys, (uint8_t)(0x40 | head_drive), 0x08, 0); /* ST1 write-protect */
+
             }
             else if (sys->plus3_fdc.params[2] == 0) {
                 _zx_plus3_fdc_finish_data(sys, (uint8_t)(0x40 | head_drive), 0x04, 0);
             }
             else {
                 sys->plus3_fdc.transfer_size = 4u * sys->plus3_fdc.params[2];
+                sys->plus3_fdc.transfer_st1 = 0;
                 sys->plus3_fdc.transfer_pos = 0;
                 sys->plus3_fdc.data_ready_tick = sys->tick_count + _zx_plus3_fdc_byte_ticks(sys);
                 sys->plus3_fdc.transfer_mode = _ZX_PLUS3_FDC_TRANSFER_WRITE;
@@ -2031,12 +2046,44 @@ static void _zx_plus3_fdc_execute(zx_t* sys) {
         case 0x11: /* Scan Equal */
         case 0x19: /* Scan Low Or Equal */
         case 0x1D: /* Scan High Or Equal */
+        {
+            /* The 765 scans the track's ID fields comparing the R byte
+               against the parameter (equal / low-or-equal / high-or-equal). */
+            const uint8_t want = sys->plus3_fdc.params[3];
+            const uint8_t count = _zx_plus3_fdc_sector_count(
+                sys, drive, sys->plus3_fdc.params[1], sys->plus3_fdc.params[2]);
+            bool found = false;
             sys->plus3_fdc.transfer_c = sys->plus3_fdc.params[1];
             sys->plus3_fdc.transfer_h = sys->plus3_fdc.params[2];
-            sys->plus3_fdc.transfer_r = sys->plus3_fdc.params[3];
+            sys->plus3_fdc.transfer_r = want;
             sys->plus3_fdc.transfer_n = sys->plus3_fdc.params[4];
-            _zx_plus3_fdc_finish_data(sys, (uint8_t)(0x40 | head_drive), 0x04, 0);
+            if (!_zx_plus3_disk_ready(sys, drive)) {
+                _zx_plus3_fdc_finish_data(sys, (uint8_t)(0x48 | head_drive), 0, 0);
+                break;
+            }
+            for (uint8_t index = 0; index < count && !found; ++index) {
+                uint8_t id_c = 0, id_h = 0, id_r = 0, id_n = 0;
+                if (sys->disk_sector_id == 0 ||
+                    !sys->disk_sector_id(sys->disk_user_data, drive,
+                        sys->plus3_fdc.params[1], sys->plus3_fdc.params[2], index,
+                        &id_c, &id_h, &id_r, &id_n, 0, 0)) {
+                    continue;
+                }
+                const bool match = operation == 0x11 ? id_r == want :
+                    operation == 0x19 ? id_r <= want : id_r >= want;
+                if (match) {
+                    sys->plus3_fdc.transfer_c = id_c;
+                    sys->plus3_fdc.transfer_h = id_h;
+                    sys->plus3_fdc.transfer_r = id_r;
+                    sys->plus3_fdc.transfer_n = id_n;
+                    found = true;
+                }
+            }
+            _zx_plus3_fdc_finish_data(sys,
+                (uint8_t)(head_drive | (found ? 0 : 0x40)),
+                (uint8_t)(found ? 0 : 0x04), 0);
             break;
+        }
         default: /* Invalid command */
             results[0] = 0x80;
             _zx_plus3_fdc_set_results(sys, results, 1);
@@ -2071,6 +2118,8 @@ static void _zx_plus3_fdc_write(zx_t* sys, uint8_t data) {
     }
     if (sys->plus3_fdc.transfer_mode == _ZX_PLUS3_FDC_TRANSFER_WRITE) {
         if (!_zx_plus3_fdc_data_ready(sys)) {
+            /* ST1 overrun bit (0x10): byte arrived with no consumer. */
+            sys->plus3_fdc.transfer_st1 |= 0x10;
             return;
         }
         sys->plus3_fdc.transfer[sys->plus3_fdc.transfer_pos++] = data;
@@ -2090,7 +2139,7 @@ static void _zx_plus3_fdc_write(zx_t* sys, uint8_t data) {
                 sys->plus3_fdc.transfer_r = last[2];
                 sys->plus3_fdc.transfer_n = last[3];
                 _zx_plus3_fdc_finish_data(sys, (uint8_t)(head_drive | (ok ? 0 : 0x40)),
-                                         ok ? 0 : 0x04, 0);
+                                         (uint8_t)((ok ? 0 : 0x04) | sys->plus3_fdc.transfer_st1), 0);
             }
             else {
                 _zx_plus3_fdc_complete_sector(sys, true);
@@ -2119,6 +2168,8 @@ static uint8_t _zx_plus3_fdc_read(zx_t* sys) {
     if (sys->plus3_fdc.transfer_mode == _ZX_PLUS3_FDC_TRANSFER_READ &&
         sys->plus3_fdc.transfer_pos < sys->plus3_fdc.transfer_size) {
         if (!_zx_plus3_fdc_data_ready(sys)) {
+            /* ST1 overrun bit (0x10): host read with no byte ready. */
+            sys->plus3_fdc.transfer_st1 |= 0x10;
             return data;
         }
         data = sys->plus3_fdc.transfer[sys->plus3_fdc.transfer_pos++];
@@ -3306,8 +3357,17 @@ static _ZX_FORCE_INLINE uint64_t _zx_tick(zx_t* sys, uint64_t pins) {
         if (sys->covox_enabled) {
             sample += ((float)(int)sys->covox_value - 128.0f) / 128.0f * 0.20f;
         }
-        if (sys->uspeech_enabled && sys->speech_level_count > 0) {
-            sample += (sys->speech_level_sum / (float)sys->speech_level_count) * 0.5f;
+        if (sys->uspeech_enabled) {
+            /* The SP0256 steps at 10 kHz while host samples arrive at
+               e.g. 44.1 kHz: most host windows contain no step. Hold
+               the last step's level (zero-order hold) instead of
+               emitting silence in those windows, which gated the
+               speech to roughly a quarter of its frames. */
+            if (sys->speech_level_count > 0) {
+                sys->speech_last_level =
+                    sys->speech_level_sum / (float)sys->speech_level_count;
+            }
+            sample += sys->speech_last_level * 0.5f;
         }
         sys->speech_level_sum = 0.0f;
         sys->speech_level_count = 0;
@@ -3535,6 +3595,7 @@ void zx_set_uspeech_enabled(zx_t* sys, bool enabled) {
         sp0256_reset(&sys->speech);
         sys->speech_level_sum = 0.0f;
         sys->speech_level_count = 0;
+        sys->speech_last_level = 0.0f;
     }
 }
 
@@ -3721,17 +3782,20 @@ static void _zx_disciple_unpage(zx_t* sys) {
 static void _zx_beta_page(zx_t* sys) {
     if (sys->beta_enabled && !sys->beta_paged) {
         sys->beta_paged = true;
-        mem_map_rom(&sys->mem, 0, 0x0000, 0x4000, sys->beta_rom);
+        /* Rebuild through the shared overlay pass so a paged
+           Multiface/uSpeech keeps its priority over the TR-DOS ROM,
+           as every other device's page-in does. */
+        _zx_init_memory_map(sys);
     }
 }
 
 static void _zx_beta_unpage(zx_t* sys) {
     if (sys->beta_paged) {
         sys->beta_paged = false;
-        const unsigned rom = sys->type == ZX_TYPE_128 ? (sys->last_mem_config >> 4) & 1 : 0;
-        mem_map_rom(&sys->mem, 0, 0x0000, 0x4000, sys->rom[rom]);
-        if (sys->interface1_paged) _zx_interface1_page(sys);
-        if (sys->multiface_paged) _zx_multiface_page(sys);
+        /* Re-apply every other paged overlay (+D, DISCiPLE, Didaktik,
+           Opus, uSpeech) instead of restoring only ROM/IF1/Multiface
+           and silently unmapping the rest. */
+        _zx_init_memory_map(sys);
     }
 }
 
@@ -4006,6 +4070,12 @@ bool zx_quickload(zx_t* sys, chips_range_t data) {
     /* A snapshot load starts from the plain machine map: drop any
        peripheral ROM/RAM left paged by the previous session. */
     zx_unpage_peripherals(sys);
+    /* Banks the file does not list start from zeroed RAM rather than
+       leaking the previous session's contents (SNA/SZX loads require
+       full bank sets), and video extensions start from their reset
+       state: the .z80 format carries neither Timex nor ULAplus. */
+    _zx_ulaplus_reset(sys);
+    memset(sys->ram, 0, sizeof(sys->ram));
     if (is_version1) {
         const size_t src_len = (size_t)(end_ptr - ptr);
         if (flags0 & (1<<5)) {
@@ -4319,7 +4389,10 @@ bool zx_load_snapshot(zx_t* sys, uint32_t version, zx_t* src) {
     if (im.cpu.hlx_idx > 2) {
         im.cpu.hlx_idx = 0;
     }
-    if (im.cpu.step > 1674) {
+    /* Legitimate in-flight fetch steps run to 1708 (the NMI response
+       sequence); only steps beyond that are corrupt and need the
+       prefetch fallback. */
+    if (im.cpu.step > 1708) {
         im.pins = z80_prefetch(&im.cpu, im.cpu.pc);
     }
     if (im.plus3_fdc.transfer_size > sizeof(im.plus3_fdc.transfer)) {
