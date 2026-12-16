@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="windows-1252"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Choosing a machine and ROM</title><link rel="stylesheet" href="help.css"></head>
+<body>
+<nav aria-label="Manual"><a href="start.html">Help contents</a> | <a href="start.html#search">Search the manual</a></nav>
+<h1>Choosing a machine and ROM</h1>
+<p>Save your work before switching machines. Choose a model from <strong>Machine</strong> or use a shortcut in the main window. For a game with several releases, start with the model named on the tape or disk.</p>
+<h2 id="models">Which model should I use?</h2>
+<table>
+<tr><th scope="col">Model</th><th scope="col">Shortcut</th><th scope="col">When to use it</th><th scope="col">Default ROM</th></tr>
+<tr><td>48K</td><td>Ctrl+1</td><td>Original 48K BASIC and games that depend on 48K timing or beeper sound.</td><td><code>48.rom</code></td></tr>
+<tr><td>128K</td><td>Ctrl+2</td><td>128K tapes, banked RAM and AY music. Select Tape Loader at the startup menu.</td><td><code>128.rom</code></td></tr>
+<tr><td>+3</td><td>Ctrl+3</td><td>Use the built-in floppy controller for <a href="media.html#floppy-disks">DSK images</a>. Opening a DSK in Drive 1 selects the +3 automatically.</td><td><code>plus3.rom</code></td></tr>
+<tr><td>+2</td><td>Ctrl+4</td><td>Use the +2 ROM with 128K-style paging. This model also supports Interface 1.</td><td><code>plus2.rom</code></td></tr>
+<tr><td>+2A</td><td>Ctrl+5</td><td>Use the +2A ROM and +3-style all-RAM modes. Choose the +3 if you need its floppy controller.</td><td><code>plus2a.rom</code></td></tr>
+<tr><td>ZX Spectrum Next</td><td>Ctrl+6</td><td>Boot NextZXOS and run NEX or SNX software. Use native NSTATE files for saved sessions.</td><td>See <a href="next.html#set-up-nextzxos">Next firmware and SD image</a>.</td></tr>
+<tr><td>Pentagon 128K</td><td>Ctrl+7</td><td>Use for demos and games that depend on Pentagon timing. It runs at 3.5 MHz with 71,680 T-states per frame and uncontended RAM.</td><td><code>128p-0.rom</code> and <code>128p-1.rom</code></td></tr>
+</table>
+<p>See <a href="hardware.html">Hardware and peripherals</a> for joystick interfaces, sound expansions and Multiface ROMs.</p>
+<h2 id="roms">ROM files and alternatives</h2>
+<p>Keep classic ROMs in <code>roms</code> beside <code>zx-spectrum.exe</code>. If the 48K or +2 ROM is missing, the emulator can use <code>128.rom</code>. It also uses that file if either Pentagon ROM is missing. The +2A can use <code>plus3.rom</code>. A fallback keeps the selected machine's timing but can change the startup menu or BASIC behaviour.</p>
+<p>To try another ROM, select the classic model first and choose <strong>Machine &gt; Load Custom ROM</strong>. The machine restarts and the choice applies to that model for this session only.</p>
+<ul>
+<li>48K accepts a 16 KB or 32 KB file.</li>
+<li>128K, +2 and Pentagon accept one 32 KB file or two 16 KB files. Select the first half, then the second when prompted.</li>
+<li>+2A and +3 require one combined 64 KB file.</li>
+</ul>
+<h2 id="startup">Startup and media</h2>
+<p>A plain launch restores the last available machine. Without a saved choice, the emulator tries +3, then 128K, then 48K. To request a classic model at startup, run <code>zx-spectrum.exe</code> with <code>--48</code>, <code>--128</code>, <code>--plus3</code>, <code>--plus2</code>, <code>--plus2a</code> or <code>--pentagon</code>.</p>
+<p>Opening a TAP from Explorer normally starts the 128K Tape Loader when <code>128.rom</code> is available. To use a specific model, start the emulator first, select the model and use <a href="media.html#tape">Tape &gt; Open Tape</a>. Turn off auto-load on classic machines for manual loading.</p>
+<p>For a Pentagon game in a 128K SNA file, select Pentagon before opening the file. SNA cannot identify the Pentagon. Save as <a href="media.html#snapshots-and-screens">Z80 or SZX</a> to keep the model information.</p>
+</body></html>

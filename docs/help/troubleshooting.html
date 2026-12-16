@@ -3,21 +3,30 @@
 <body>
 <nav aria-label="Manual"><a href="start.html">Help contents</a> | <a href="start.html#search">Search the manual</a></nav>
 <h1>Troubleshooting</h1>
-<nav class="page-topics" aria-label="On this page"><strong>On this page</strong><ul><li><a href="#a-model-or-disk-will-not-start">A model or disk will not start</a></li><li><a href="#a-tape-sits-at-the-basic-prompt">A tape sits at the BASIC prompt</a></li><li><a href="#disk-changes-are-missing-after-reopening">Disk changes are missing after reopening</a></li><li><a href="#help-will-not-open">Help will not open</a></li><li><a href="#the-next-cannot-see-a-windows-file">The Next cannot see a Windows file</a></li><li><a href="#a-next-game-starts-with-a-blank-or-garbled-screen">A Next game starts with a blank or garbled screen</a></li></ul></nav>
+<nav class="page-topics" aria-label="On this page"><strong>On this page</strong><ul><li><a href="#a-model-or-disk-will-not-start">A model or disk will not start</a></li><li><a href="#a-tape-sits-at-the-basic-prompt">A tape sits at the BASIC prompt</a></li><li><a href="#disk-changes-are-missing-after-reopening">Disk changes are missing after reopening</a></li><li><a href="#joystick">A joystick does not respond</a></li><li><a href="#help-will-not-open">Help will not open</a></li><li><a href="#the-next-cannot-see-a-windows-file">The Next cannot see a Windows file</a></li><li><a href="#a-next-game-starts-with-a-blank-or-garbled-screen">A Next game starts with a blank or garbled screen</a></li></ul></nav>
 <h2 id="a-model-or-disk-will-not-start">A model or disk will not start</h2>
-<p>Check that the model's ROM and any disk controller ROM are in the <code>roms</code> folder beside the emulator. Try booting 48K with the bundled <code>48.rom</code> to confirm the application starts. For Next, check the <a href="next.html">NextZXOS package layout</a>.</p>
+<p>See the <a href="machines.html#roms">ROM requirements and fallbacks</a>. Check that the model's ROM and any disk controller ROM are in the <code>roms</code> folder beside the emulator. Try booting 48K with the bundled <code>48.rom</code> to confirm the application starts. For Next, check the <a href="next.html">NextZXOS package layout</a>.</p>
 <h2 id="a-tape-sits-at-the-basic-prompt">A tape sits at the BASIC prompt</h2>
 <ol>
   <li>On a classic model, check <strong>Tape &gt; Auto-load Tapes On Open</strong> or type <code>LOAD ""</code> in BASIC.</li>
   <li>If the game uses a custom tape loader, press <kbd>F3</kbd> to play the tape.</li>
-  <li>If a custom loader still stalls on a classic model, turn off <strong>Use Fast Tape Loading</strong> and restart the loader.</li>
+  <li>If a custom loader still stalls on a classic model, turn off <strong>Use Fast Tape Loading</strong> and reopen the tape and restart the loader. F4 stops playback without rewinding.</li>
 </ol>
 <h2 id="disk-changes-are-missing-after-reopening">Disk changes are missing after reopening</h2>
-<p>Save from the matching drive's menu after writing in the guest. If Save is disabled, check that the drive has a writable image. Images opened inside ZIP and formats such as SCL, SAD, UDI and TD0 are read-only. Open a writable image directly to save changes back to it.</p>
+<p>Use <strong>Save Drive 1</strong> or <strong>Save Drive 2</strong> after writing in the guest. <strong>Eject Drive 2</strong> discards unsaved changes without prompting. If Save is disabled, check that the drive has a writable image. Images opened inside ZIP and formats such as SCL, SAD, UDI and TD0 are read-only. Open a writable image directly to save changes back to it.</p>
+<h2 id="joystick">A joystick does not respond</h2>
+<p>Match the game and emulator <a href="hardware.html#joysticks">joystick settings</a>. On classic machines, turn off AMX Mouse when using a Kempston joystick. Both read port <code>1Fh</code>. On the Next, check the connector modes in NextReg <code>$05</code>.</p>
 <h2 id="help-will-not-open">Help will not open</h2>
 <p>Keep the packaged <code>help</code> folder beside <code>zx-spectrum.exe</code>. Rebuilding regenerates the search index. You can also open <code>help\start.html</code> directly in a browser.</p>
 <h2 id="the-next-cannot-see-a-windows-file">The Next cannot see a Windows file</h2>
-<p>Check that it is in the local <code>sdcard</code> folder and restart the emulator so it can import the file during boot. An SD image placed inside that folder is imported as a file. Mount it with <strong>Disk &gt; Open Next SD Card Image</strong>.</p>
+<ul>
+<li>Close the emulator, check the folder beside <code>zx-spectrum.exe</code> and restart. Use a local folder with ordinary files. Import skips symbolic links and junctions.</li>
+<li>If an updated file is missing, compare its modification time with the card copy. An older or equal timestamp does not replace the card file. Check for a file and folder sharing the same name on opposite sides.</li>
+<li>For an import error, check free space on the card and the Windows profile drive. Import can require a temporary copy of the entire image. Individual files must be smaller than 4 GB (4,294,967,296 bytes).</li>
+<li>If a save is missing in Windows, check for it in the NextZXOS Browser before rebuilding the card. Back up the working image first. Custom images keep saves inside the image.</li>
+<li>To use an image as a card, <a href="next.html#sd-images">mount it from Disk</a>. If writes fail, check file permissions and close other programs using the image.</li>
+</ul>
+
 <h2 id="a-next-game-starts-with-a-blank-or-garbled-screen">A Next game starts with a blank or garbled screen</h2>
 <ol>
   <li>Copy the whole game folder into <code>sdcard</code>, including any data files.</li>

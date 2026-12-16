@@ -3,7 +3,7 @@
 <body>
 <nav aria-label="Manual"><a href="start.html">Help contents</a> | <a href="start.html#search">Search the manual</a></nav>
 <h1>ZX Spectrum Next</h1>
-<nav class="page-topics" aria-label="On this page"><strong>On this page</strong><ul><li><a href="#set-up-nextzxos">Set up NextZXOS</a></li><li><a href="#sd-card">SD card files</a></li><li><a href="#launch">Launching Next programs</a></li><li><a href="#tapes-on-the-next">Tapes on the Next</a></li><li><a href="#networking">Networking</a></li></ul></nav>
+<nav class="page-topics" aria-label="On this page"><strong>On this page</strong><ul><li><a href="#set-up-nextzxos">Set up NextZXOS</a></li><li><a href="#sd-card">SD card files</a></li><li><a href="#launch">Launching Next programs</a></li><li><a href="#tapes-on-the-next">Tapes on the Next</a></li><li><a href="#save-states">Save states and rewind</a></li><li><a href="#graphics">Graphics inspector</a></li><li><a href="#hardware">Hardware inspector</a></li><li><a href="#networking">Networking</a></li></ul></nav>
 <h2 id="set-up-nextzxos">Set up NextZXOS</h2>
 <ol>
   <li>The boot SD image lives in <code>nextzxos</code> beside the emulator as <code>zxspecemu-next-boot.img</code> (the renamed official <code>cspect-next-1gb-fixed.img</code> template, included with the installer). An official <code>cspect-next-*.img</code> dropped into <code>nextzxos</code> or a <code>sn-emulator-*</code> subfolder is also accepted when the renamed file is absent.</li>
@@ -17,23 +17,54 @@
   <li>Choose <strong>Machine &gt; ZX Spectrum Next</strong> or press <kbd>Ctrl+6</kbd>.</li>
 </ol>
 <h2 id="sd-card">SD card files</h2>
-<h3>Using a Windows folder</h3>
-<p>Copy the files and folders from your Spectrum Next SD card into the <code>sdcard</code> folder beside <code>zx-spectrum.exe</code> (<code>redist\sdcard</code> in a repository build). Keep the original folder structure.</p>
-<p>The <code>sdcard</code> folder is the card. There is no <code>sdcard.img</code> to manage: the guest runs on a working image kept in your Windows profile (<code>zxspecemu-next-sdcard.img</code> in <code>%APPDATA%</code>), rebuilt from the boot image plus this folder whenever it is missing. Restart the emulator after adding or updating files in Windows; it imports new files and files with newer timestamps when it mounts the card.</p>
-<p class="note"><strong>Where saves go</strong> Files you save in NextZXOS are exported back into the <code>sdcard</code> folder when the emulator closes.</p>
-<h3>Using an SD card image</h3>
-<p>Switch to the Next, then choose <strong>Disk &gt; Open Next SD Card Image</strong> to mount an <code>.img</code> file for the session. The emulator tries read/write access first, then read-only, and resets the Next after mounting it. An <code>.img</code> placed inside the <code>sdcard</code> folder is imported as an ordinary file.</p>
+<p>For most games, use the <a href="#sd-folder">Windows folder</a>. If you already have a complete card image, <a href="#sd-images">mount the image</a> in either slot. Use slot 2 to keep your usual boot card in slot 1.</p>
+<h3 id="sd-folder">Copy a game from Windows</h3>
+<ol>
+<li>Close the emulator and open the <code>sdcard</code> folder beside <code>zx-spectrum.exe</code>. In a repository build this is <code>redist\sdcard</code>.</li>
+<li>Copy the whole game folder, including any data files. For example, place <code>demo.nex</code> in <code>sdcard\games\demo\</code>.</li>
+<li>Restart the emulator, press <kbd>Ctrl+6</kbd> and open <code>/games/demo/demo.nex</code> in the NextZXOS Browser.</li>
+<li>Save in the program and wait for disk activity to finish. Exit the emulator normally, then check the corresponding Windows folder for the save.</li>
+</ol>
+<h3>How the default card works</h3>
+<p>NextZXOS reads and writes a working image at <code>%APPDATA%\zxspecemu-next-sdcard.img</code>. The emulator creates it from the boot template in <code>nextzxos</code> and the files in <code>sdcard</code>. If an older <code>sdcard.img</code> exists beside the executable and no working image exists, the emulator migrates it first.</p>
+<ul>
+<li>At mount, the emulator exports eligible card changes before importing new or newer Windows files. Restart after editing the Windows folder. A machine reset alone does not import changes.</li>
+<li>At normal exit or before replacing the default card, the emulator tries to copy saves back to Windows. Files found only on the card and dated before the working image was created are skipped, including most original system files.</li>
+<li>The newer modification time wins. Equal timestamps leave both copies unchanged. Deleting a file on one side does not delete the other copy, so the file can reappear.</li>
+</ul>
+<p class="note"><strong>Back up both the folder and the working image with the emulator closed.</strong> The folder may omit card-only files. Replacing the boot template does not update an existing card.</p>
+<h3 id="sd-images">Mount or eject an image</h3>
+<p>With the Next running, choose a command under <strong>Disk</strong>. Use a raw image containing one or more complete 512-byte sectors. An <code>.img</code> copied into the Windows folder is just a file on the card.</p>
+<table>
+<tr><th scope="col">Disk command</th><th scope="col">What happens</th></tr>
+<tr><td>Open Next SD Card Image</td><td>Replaces slot 1 and resets the Next. Choose a bootable image. Restart the emulator to return to the default card.</td></tr>
+<tr><td>Open Next Second SD Card Image</td><td>Mounts or replaces slot 2 without resetting the Next or changing slot 1.</td></tr>
+<tr><td>Eject Next Second SD Card</td><td>Closes slot 2. Finish saving and close any files on that card first.</td></tr>
+</table>
+<p>The emulator tries read/write access first and falls back to read-only. Writes change the selected image directly. Neither custom image syncs with the Windows folder. Make a backup before experimenting.</p>
+<p>For missing files or import errors, see <a href="troubleshooting.html#the-next-cannot-see-a-windows-file">SD card troubleshooting</a>.</p>
+
 <h2 id="launch">Launching Next programs</h2>
 <p>Press <kbd>Ctrl+O</kbd> or drag a NEX or SNX file onto the emulator window. You can also open these files from a ZIP archive.</p>
 <p>If a game needs extra files or NextZXOS services, copy its whole folder to <code>sdcard</code> and open the game from the <strong>NextZXOS Browser</strong>. This also lets NextZXOS supply the open file handle requested by some NEX games.</p>
 <h2 id="tapes-on-the-next">Tapes on the Next</h2>
-<p>The Next can flash-load standard tape blocks when the mapped 48K ROM loader is in use. For custom loaders, start the program and use <strong>Tape &gt; Play Tape</strong>. Use <strong>Tape &gt; Record Cassette Output</strong> to capture MIC output to TZX. SCR export and the Poke tool are classic-only.</p>
-<h2>Save states and rewind</h2>
-<p>Save a .nstate file with Ctrl+S and open it with Ctrl+O. Choose one of ten slots under File. The slot menu shows previews and save times. F7 overwrites that slot and F8 restores it. Ctrl+Backspace rewinds up to two seconds. Stop tapes and wait for automatic loading to finish before saving.</p>
-<p>Use the same Windows profile, a compatible build and the original mounted SD images. SD writes persist and clear rewind history. Restoring resets live connections and UART queues.</p>
-<p>Enable <strong>File &gt; Save Next State on Exit</strong> to keep a separate exit save. Use <strong>Restore Next Exit State</strong> to resume it. The option defaults to off.</p>
-<h2>Inspectors</h2>
-<p>Ctrl+Shift+G opens graphics views for the live frame, isolated layers, sprite patterns and palettes. Select a sprite for attributes. Point at a pixel for colour and position details in the title bar. Click a pixel to pin its coordinates and click it again to release. Export BMP saves the current view. Ctrl+Shift+H shows CPU, MMU, SD, registers, DMA, Copper, sound, CTC and UARTs. An asterisk marks recently changed register values. Choose <strong>NextReg differences</strong> to compare values with those at opening. Click <strong>Set register baseline</strong> for a new comparison. Freeze holds either view while the machine runs.</p>
+<p>Use <strong>Tape &gt; Open Tape</strong> to insert TAP, TZX or PZX files while staying on the Next. Dragging a TZX or PZX into the window switches to 128K. The Next can flash-load standard tape blocks when the mapped 48K ROM loader is in use. For custom loaders, start the program and use <strong>Tape &gt; Play Tape</strong>. Use <strong>Tape &gt; Record Cassette Output</strong> to capture MIC output to TZX. SCR export and the Poke tool are classic-only.</p>
+<h2 id="save-states">Save states and rewind</h2>
+<p>Save a .nstate file with Ctrl+S and open it with Ctrl+O. Choose one of ten slots under File. The slot menu shows previews and save times. F7 overwrites that slot and F8 restores it. Ctrl+Backspace rewinds up to two seconds. Stop tape playback and cassette recording and wait for automatic loading to finish before saving. These operations clear rewind history and suspend new checkpoints until they finish.</p>
+<p>Use the same Windows profile and a compatible build. Mount the original images in the same slots, leaving slot 2 empty if it was empty when saved. Windows file identity matters. A replacement with the same filename can be rejected, and importing Windows files can replace the working image.</p>
+<p>If the original card has changed, the emulator may ask whether to continue. Restoring a state never undoes SD writes. Writing, mounting or ejecting a card clears rewind history. Restoring resets live connections and UART queues.</p>
+
+<h2 id="graphics">Next Graphics Inspector</h2>
+<p>Press <kbd>Ctrl+Shift+G</kbd> to open the graphics inspector. Choose <strong>Live frame</strong> to see the combined picture, or select a layer to inspect it on its own. Isolated layers use the current registers, so changes made by the Copper during a frame may appear only in the live frame.</p>
+<ul>
+  <li>Select a sprite to see its attributes and apply its palette offset to the pattern sheets.</li>
+  <li>Point at a pixel to read its position and colour in the title bar. Click to pin the coordinates and track colour changes. Click the same pixel again to release it.</li>
+  <li>The view updates every 200 ms. Click <strong>Freeze</strong> to hold a sample while emulation continues. Choose <strong>Export BMP</strong> to save the view at its native resolution. Click <strong>Freeze</strong> again to resume updates and change pages or sprites.</li>
+</ul>
+<h2 id="hardware">Next Hardware Inspector</h2>
+<p>See <a href="hardware.html#next-input">controllers and mouse</a> and <a href="hardware.html#multiface">M1 and Drive buttons</a> for the settings that control these devices.</p>
+<p>Press <kbd>Ctrl+Shift+H</kbd> to inspect the CPU, MMU, SD card, registers, DMA, Copper, sound, CTC and UARTs. An asterisk marks recent register changes. Sampling every 200 ms can miss brief changes. <strong>Freeze</strong> holds the display while emulation continues.</p>
+<p>Choose <strong>NextReg differences</strong> to compare current values with those recorded when the inspector opened. With updates running, click <strong>Set register baseline</strong> just before the operation you want to check.</p>
 <h2 id="networking">Networking</h2>
 <p><strong>Machine &gt; Next Pi Accelerator UART</strong> accepts one local serial client on <code>127.0.0.1:8765</code>. Connect an external Pi service there. The emulator does not run a Pi operating system.</p>
 <p>For Pi wiring, write <code>$30</code> to NextReg <code>$A0</code>, then <code>$40</code> to port <code>$153B</code> to select the Pi. Use <code>$00</code> on that port to select the ESP. Write <code>$18</code> to <code>$163B</code> for 8N1 and to release UART reset.</p>

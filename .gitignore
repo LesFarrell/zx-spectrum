@@ -4,15 +4,27 @@ src/*.z80
 src/*.tap
 src/examples/*.tap
 src/*.mdr
-src/*.o
-*.obj
-src/*.res
-src/*.pdb
-src/*.exe
 src/Scintilla.dll
 /bin/
 /build/
 /redist/
-*.pdb
 .z80emu-zexall/
 games
+
+# Compiler and linker output
+*.o
+*.obj
+*.res
+*.pdb
+*.exe
+*.ilk
+*.idb
+*.pch
+*.iobj
+*.ipdb
+*.exp
+/.vs/
+
+# ZEXALL test output
+/zexall.out
+/zexall.err

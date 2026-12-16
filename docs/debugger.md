@@ -23,7 +23,7 @@ or port access while it is open.
 - **Memory** and **Stack** - hex and ASCII dumps around the view address and
   SP.
 
-`F1` or `Help -> Debugger Help` shows a quick reference.
+`F1` or `Help -> Debugger Help` opens the debugger manual in your default browser.
 
 ## Numbers
 
@@ -44,14 +44,42 @@ Hit counts (`hits N`) and breakpoint numbers (`del 2`) are decimal.
 | --- | --- | --- |
 | `F5` | Run / Pause | Resume or pause the machine |
 | `F11` | Step | Execute one instruction |
-| `F10` | Step Over | Run a `CALL`, `RST`, `DJNZ`, or repeating block instruction (`LDIR`, `CPIR`, `INIR`, `OTIR`, …) to completion |
-| `Shift+F11` | Step Out | Run until the current subroutine returns (SP rises above its value at the start) |
-| `Ctrl+Enter` | Run To | Run until execution reaches the address in the address box |
-| `Shift+Enter` | Run @ | Set PC to the address in the address box and resume |
+| `F10` | Step Over | Step over calls, most restarts and, by default, loops |
+| `Ctrl+F10` | Run to Cursor | Run to the selected disassembly line |
+| `Shift+F11` | Step Out | Run until SP rises past its starting value or the saved return address is reached |
+| `Ctrl+T` or `Ctrl+Enter` | Run To | Run until execution reaches the address in the address box |
+| `Ctrl+R` or `Shift+Enter` | Run @ | Set PC to the address in the address box and resume |
 
-Navigation: `Enter` or **Go** moves the view to the typed address, `Ctrl+P`
-and `Ctrl+S` jump to PC and SP, and `PgUp`/`PgDn` page by 256 bytes. With
-**Sync PC** checked the view follows PC while the machine runs.
+The Enter shortcuts apply in the address box. **Run To** lets the program
+reach the address itself. **Run @** sets PC directly and starts there.
+
+### Run menu options
+
+All three options start enabled and are saved between sessions.
+
+- **Step Over Loops (DJNZ/Block)** makes `F10` run to the instruction after
+  `DJNZ` or a repeating block instruction such as `LDIR`. Clear it to step
+  one iteration at a time. `RST 08h` and `RST 28h` always single-step
+  because they can consume data after the opcode.
+- **Step Out to Return Address** also stops when PC reaches the word read
+  from the top of the stack at the start of Step Out. Clear it to rely on SP alone.
+- **Break on Invalid Condition** stops on a matching access if an existing
+  condition cannot be evaluated. Clear it to skip that match.
+
+### Navigation
+
+Use `Ctrl+G`, `Enter` in the address box or **Go** to view an address.
+`Ctrl+P` and `Ctrl+S` jump to PC and SP. `PgUp` and `PgDn` move by 256 bytes.
+In the address box, `Up` and `Down` move by 16 bytes, `Ctrl+Home` and
+`Ctrl+End` jump to PC and SP, and `Esc` restores the current view address.
+`Ctrl+PgUp` and `Ctrl+PgDn` visit the previous and next enabled execution
+breakpoints.
+
+With **Sync PC** on, the disassembly follows the program counter and the
+panes refresh up to ten times per second while the machine runs. Clear
+**Sync PC** to keep a chosen address in view. Click **Refresh** for a new
+snapshot at that address. Press `F5` to pause if you need to examine a
+single instruction.
 
 ## Breakpoints
 
@@ -77,7 +105,9 @@ where `PC` is the instruction that made the access.
 
 ### Options
 
-Options follow the range, in any order:
+Use the options you need in the order shown below. For example,
+`bw 4000-57FF =FF if A=3 hits 2 off` creates a disabled write watchpoint.
+Once enabled, it stops on the second matching write and each match after it.
 
 | Option | Meaning |
 | --- | --- |
@@ -112,8 +142,10 @@ bo 243B if (NR(07)&3)=3         Next: stop on a NextReg select while at 28 MHz
 
 In the list, double-click an entry to enable or disable it, and press
 `Delete` or click **Remove Sel** to remove the selected entry. `F9` (Toggle BP)
-and `Ctrl+W` (Toggle WP) add or remove a plain execution breakpoint or write
-watchpoint at the address in the address box.
+and `Ctrl+W` (Toggle WP) toggle an execution breakpoint or write watchpoint
+at the address in the address box. If a matching single-address entry already
+exists, the shortcut removes it, including any condition or hit threshold.
+Double-click the entry to disable it without losing its settings.
 
 Breakpoints are saved in the settings file (`%APPDATA%\zxspecemu.ini`,
 section `[debugger_points]`) whenever they change and are restored the next
@@ -138,9 +170,8 @@ A condition is an expression that is true when it is non-zero. It can use:
 
 Bare numbers in conditions are hexadecimal like everywhere else, so
 `HL>4000` compares with 4000h. A name that is not a register, such as `DE00`,
-is read as a hex number. A condition that does not parse is rejected when the breakpoint is added. If
-one stops parsing later (for example after editing the settings file) the
-breakpoint stops every time so you can fix it.
+is read as a hex number. The debugger rejects invalid conditions when you
+add a breakpoint. For existing conditions, see [Run menu options](#run-menu-options).
 
 ## Changing registers and memory
 

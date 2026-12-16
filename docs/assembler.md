@@ -1,8 +1,7 @@
 # Assembler
 
 `Tools -> Assembler...` (`Ctrl+Shift+A`) opens a Z80 assembler that writes
-straight into the running machine's RAM. It is meant for patches, experiments,
-and small programs rather than as a full macro assembler.
+straight into the running machine's RAM. Use it to try patches, write small programs and debug them in place.
 
 ## Editor
 
@@ -14,7 +13,9 @@ and small programs rather than as a full macro assembler.
 | `Ctrl+S` / `Ctrl+Shift+S` | Save / Save As |
 | `Ctrl+Shift+T` | Export the assembled code as a `.tap` file |
 | `Ctrl+B` | Assemble |
-| `Ctrl+F5` | Assemble and run from the `ORG` address |
+| `Ctrl+F5` | Assemble and run from the entry address |
+| `Ctrl+Shift+F5` | Assemble and open the debugger paused at the entry address |
+| `F1` | Open Assembler Help from the source editor |
 | `Ctrl+F` / `Ctrl+H` | Find / Find and Replace (match case, whole word, wraps around) |
 | `Ctrl+Shift+F` | Choose the editor font |
 | `Ctrl+Shift+L` | Format the source |
@@ -24,6 +25,11 @@ and small programs rather than as a full macro assembler.
 The current file is watched for changes made in another editor, and the
 assembler offers to reload it. A manual reload asks before discarding unsaved
 changes.
+
+The first `ORG` sets the entry address. Without one, the assembler uses the
+current PC. For a first test, enter the [macro example](#macros) and press `Ctrl+Shift+F5`.
+Press `F11` in the [debugger](debugger.md#running-and-stepping) to execute
+`LD A,$42`, then again to see `A` change to `$43`.
 
 ## Source syntax
 
@@ -39,7 +45,7 @@ changes.
 
 The assembler accepts a subset of [SjASMPlus syntax](https://z00m128.github.io/sjasmplus/documentation.html).
 Directive names are case-insensitive and accept a leading dot, as in `.org #8000`.
-Keep the colon on labels. Macros and virtual device selection are unsupported.
+Keep the colon on labels. Virtual device selection is unsupported.
 
 | Directive | Meaning |
 | --- | --- |
@@ -56,6 +62,25 @@ Keep the colon on labels. Macros and virtual device selection are unsupported.
 | `ALIGN [boundary[, fill]]` | Pad to a power of two from 1 to 32768 (default 4). Omitted fill writes zeros, overwriting any existing RAM in the gap |
 | `INCBIN "file.bin"` | Copy a binary file into memory |
 | `INCLUDE "file.asm"` | Assemble another source file in place; relative paths start from the current file |
+
+### Macros
+
+```asm
+MACRO loadval,val
+ LD A,val
+ INC A
+ENDM
+ORG $8000
+ loadval $42
+ loadval 1
+ HALT
+```
+
+Define a macro before calling it. The assembler replaces whole parameter
+names outside strings and comments. You can also write `.MACRO`,
+`name MACRO` or `name: MACRO` and end the definition with `.ENDM`.
+A macro can call another macro. Recursive calls and nested definitions
+produce errors.
 
 ### Instructions
 
@@ -101,9 +126,10 @@ Assembled bytes are written to the current machine's memory map. Only RAM at
 `4000`-`FFFF` can be written; ROM addresses are rejected. On the Next the
 bytes go to whatever 8 KB pages are mapped into those slots.
 
-`Export TAP...` writes the output as a single standard `CODE` block, so the
-program must assemble to one contiguous range; sources that use several
-`ORG`s cannot be exported in one block.
+`Export TAP...` saves one nonempty `CODE` block without changing RAM.
+The largest block is 49,152 bytes, from `$4000` through `$FFFF`. Starting at
+`$8000` leaves room for 32,768 bytes. Multiple `ORG` directives are allowed if the emitted bytes stay
+contiguous in source order. Gaps and overlaps prevent export.
 
 ## Examples
 

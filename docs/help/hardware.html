@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="windows-1252"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Hardware and peripherals</title><link rel="stylesheet" href="help.css"></head>
+<body>
+<nav aria-label="Manual"><a href="start.html">Help contents</a> | <a href="start.html#search">Search the manual</a></nav>
+<h1>Hardware and peripherals</h1>
+<p>Choose a <a href="machines.html">machine</a> first. For a game, match the joystick and sound options to the hardware named in its instructions. For example, to use WASD in a Kempston game, choose <strong>Input &gt; Keyboard Joystick &gt; WASD + Space</strong>, then <strong>Input &gt; Joystick Interface &gt; Kempston</strong> and select Kempston in the game.</p>
+<nav class="page-topics" aria-label="On this page"><strong>On this page</strong><ul>
+<li><a href="#joysticks">Joysticks and controllers</a></li>
+<li><a href="#mouse">Mouse</a></li>
+<li><a href="#sound">Sound and speech</a></li>
+<li><a href="#video">Display hardware</a></li>
+<li><a href="#multiface">Multiface and NMI buttons</a></li>
+<li><a href="#storage">Interface 1, serial and disks</a></li>
+</ul></nav>
+<h2 id="joysticks">Joysticks and controllers</h2>
+<p><strong>Keyboard Joystick</strong> selects the Windows keys. Use cursor keys or WASD with Space for fire, or QAOP with M for fire. Choose <strong>None</strong> to use the keys for typing again. An XInput controller uses the D-pad or left stick for directions.</p>
+<h3>Classic machines</h3>
+<p><strong>Joystick Interface</strong> selects what the game reads. The keyboard preset and controller share this choice. On a controller, any face button, shoulder button or trigger fires.</p>
+<table>
+<tr><th scope="col">Interface</th><th scope="col">What the program reads</th></tr>
+<tr><td>Kempston</td><td>Port <code>1Fh</code>. A set bit means pressed.</td></tr>
+<tr><td>Sinclair 1</td><td>Keys 1, 2, 3, 4, 5 for left, right, down, up and fire.</td></tr>
+<tr><td>Sinclair 2</td><td>Keys 6, 7, 8, 9, 0 for left, right, down, up and fire.</td></tr>
+<tr><td>Cursor/Protek/AGF</td><td>Keys 5, 8, 6, 7, 0 for left, right, down, up and fire.</td></tr>
+<tr><td>Fuller</td><td>Port <code>7Fh</code>. A cleared bit means pressed. The Fuller AY sound option is separate.</td></tr>
+</table>
+<h3 id="next-input">Spectrum Next</h3>
+<p>The Next accepts two XInput controllers. The keyboard preset shares the first connector. NextReg <code>$05</code> selects each connector's mode. If both players move together, check whether the software has assigned both connectors to the same port.</p>
+<table>
+<tr><th scope="col">Mode</th><th scope="col">Input</th></tr>
+<tr><td>0, 2 or 3</td><td>Keys 1 to 5, Cursor keys or keys 6 to 0 respectively.</td></tr>
+<tr><td>1 or 4</td><td>Kempston at <code>1Fh</code> or <code>37h</code> respectively. A and B are the two fire buttons.</td></tr>
+<tr><td>5 or 6</td><td>Mega Drive at <code>1Fh</code> or <code>37h</code> respectively. X and Start supply bits 6 and 7.</td></tr>
+</table>
+<p>Use the <a href="next.html#hardware">Next Hardware Inspector</a> to check register settings while a program runs.</p>
+<h2 id="mouse">Mouse</h2>
+<p>Choose one mouse under <strong>Input</strong> and move the pointer over the emulator display. Selecting either mouse turns the other off. Click the checked option again to disable it.</p>
+<ul>
+<li><strong>Kempston Mouse</strong> works on classic machines and the Next. Software reads X at <code>FBDFh</code>, Y at <code>FFDFh</code> and buttons at <code>FADFh</code>. The Next also reports the cumulative wheel count in the upper four bits of the button port.</li>
+<li><strong>AMX Mouse</strong> is for classic software using the Z80 PIO. It supports movement interrupts, data ports <code>1Fh</code> and <code>3Fh</code>, control ports <code>5Fh</code> and <code>7Fh</code>, and buttons at <code>DFh</code>. If a Kempston joystick stops responding, turn off AMX Mouse because both use <code>1Fh</code>.</li>
+</ul>
+<h2 id="sound">Sound and speech</h2>
+<p>Press <kbd>Ctrl+M</kbd> to mute or restore sound. Classic machines have a beeper. The 128K family and Pentagon also have AY sound. Enable optional hardware under <strong>Sound</strong> when the program supports it.</p>
+<table>
+<tr><th scope="col">Option</th><th scope="col">Use</th></tr>
+<tr><td>Fuller AY (48K)</td><td>Add AY sound to the 48K. Port <code>3Fh</code> selects a register or reads its value. Writes to <code>5Fh</code> set the value.</td></tr>
+<tr><td>SpecDrum DAC</td><td>Play samples written to port <code>DFh</code>.</td></tr>
+<tr><td>Covox DAC</td><td>Play samples written to port <code>FBh</code>.</td></tr>
+<tr><td>Currah uSpeech</td><td>Play speech sounds sent directly by software. For the BASIC extension, place a 2 KB <code>uspeech.rom</code> or <code>currah.rom</code> in <code>roms</code> before starting the emulator.</td></tr>
+</table>
+<p>The Next has its own stereo mixer with three AY chips, four 8-bit DACs and a beeper. Check <strong>Sound, CTC and UARTs</strong> in the Next Hardware Inspector.</p>
+<h2 id="video">Display hardware</h2>
+<p>On classic machines, software selects the standard ULA display, ULAplus palette or Timex screen modes. ULAplus uses <code>BF3Bh</code> and <code>FF3Bh</code> for its 64-colour palette. Timex screen 1, hi-colour and hi-resolution modes use <code>FFh</code>.</p>
+<p><strong>View &gt; Integer Scaling</strong> and <strong>Scanlines</strong> change how Windows displays the picture. The emulated program controls the video mode. On the Next, use the <a href="next.html#graphics">Graphics Inspector</a> to examine Layer 2, sprites, tilemaps and palettes.</p>
+<h2 id="multiface">Multiface and NMI buttons</h2>
+<p>For a classic machine, put the matching 8 KB ROM in <code>roms</code> beside the emulator and restart. Choose <strong>Machine &gt; Enable Multiface</strong>, then press <kbd>Alt+F5</kbd> to trigger a non-maskable interrupt (NMI).</p>
+<ul>
+<li>48K uses <code>multiface1.rom</code>.</li>
+<li>128K, +2 and Pentagon 128K use <code>multiface128.rom</code>.</li>
+<li>+2A and +3 use <code>multiface3.rom</code>.</li>
+</ul>
+<p>On the Next, choose <strong>Machine &gt; Next NMI (M1 Button)</strong> or <strong>Next Drive (divMMC NMI)</strong>. NextReg <code>$06</code> bit 3 enables M1 and bit 4 enables Drive. Drive also needs the divMMC port enabled.</p>
+<h2 id="storage">Interface 1, serial and disks</h2>
+<p>For two Microdrives and file-based serial input and output, install <code>Interface1-v2.rom</code> on a 48K, 128K, +2 or Pentagon. Eject any MGT disk first. The MGT interface and Interface 1 compete for ROM paging.</p>
+<ol>
+<li>Open <strong>Microdrive &gt; Interface 1 Serial</strong>. Match the program's baud rate using 1200, 2400, 4800, 9600 or 19200.</li>
+<li>Choose <strong>Open Serial Input File</strong> to supply bytes or <strong>Capture Serial Output</strong> to write them to a file. Choose a new output filename to avoid overwriting an existing capture.</li>
+<li>Choose <strong>Disconnect Serial Files</strong> to close both files.</li>
+</ol>
+<p>See <a href="media.html#microdrives">Microdrive cartridges</a> and <a href="media.html#floppy-disks">floppy controllers and ROMs</a> for disk setup. The Next uses <a href="next.html#sd-card">SD cards</a> and its own <a href="next.html#networking">UARTs and networking</a>.</p>
+</body></html>

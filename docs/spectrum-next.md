@@ -32,10 +32,9 @@ redist\
 | `tbblue_loader.rom` | 8 KB FPGA boot loader (GPL-3.0, see `tbblue_loader-NOTICE.md`) |
 | `zxspecemu-next-boot.img` | SD boot image (the renamed `cspect-next-1gb-fixed.img` template); an official `cspect-next-*.img` dropped into `nextzxos` is also accepted |
 
-Release numbers are not built into the emulator, so a newer package can be
-dropped in without rebuilding. The boot image supplies the initial card; it
-is opened read/write so NextZXOS can save files, and if it cannot be opened
-for writing the card is used read-only.
+The default card uses the boot image as a template. NextZXOS writes to a
+separate working image. See [how files are copied](#use-the-windows-sd-card-folder)
+and [how to mount either slot](#mount-sd-card-images).
 
 Firmware in `nextzxos` or its `sn-emulator-*` subfolders takes precedence over
 the bundled files. Rebuilding leaves your SD image and overrides untouched.
@@ -46,15 +45,16 @@ the bundled files. Rebuilding leaves your SD image and overrides untouched.
   `ZX Spectrum Emulator (Next)`.
 - Opening or dropping a `.nex` file switches to the Next and starts the
   program. NEX files can also be opened from inside a `.zip`.
-- Opening a `.snx` snapshot starts it through NextZXOS, which keeps the file
-  open on the SD card so the game can load more data. The same file must
-  therefore be present on the SD image: files kept under a `nex-corpus\games`
-  folder map to `/games/...` on the card. SNX files cannot be run from a ZIP.
+- SNX snapshots can load directly from Windows or a ZIP archive. Some
+  bundled titles use a matching path on the SD card to launch through
+  NextZXOS. Keep companion files with the game on the card.
 - Programs can also be started from the NextZXOS Browser or command line, as
   on real hardware.
-- `Ctrl+1` to `Ctrl+5` return to the Sinclair models. Opening a tape, disk,
-  snapshot, or other Sinclair file while the Next is running also switches
-  back to the last Sinclair model first.
+- `Ctrl+1` through `Ctrl+5` select Sinclair models. `Ctrl+7` selects Pentagon
+  128K. See the [machine guide](help/machines.html) for the individual keys.
+- Use **Tape > Open Tape** to insert a TAP, TZX or PZX while keeping the Next
+  running. Press `F3` to play and `F4` to stop. Dragging a TZX or PZX onto
+  the window switches to 128K before loading.
 - If the Next was running when the emulator closed, it boots the Next again
   on the next plain launch. Starting with a model flag, ROM path, or media file
   on the command line overrides this.
@@ -62,22 +62,100 @@ the bundled files. Rebuilding leaves your SD image and overrides untouched.
   `zx-spectrum.exe` starts it on the Next.
 
 The keyboard is mapped as on the other models (`Shift` is CAPS SHIFT and
-`Ctrl` is SYMBOL SHIFT). Keyboard joystick presets and XInput controllers
-appear as a Kempston joystick on port `1F`. Pause, the 1x-8x speed settings,
-mute, fullscreen, integer scaling, and scanlines all work on the Next.
+`Ctrl` is SYMBOL SHIFT). Pause, the 1x-8x speed settings, mute, fullscreen,
+integer scaling and scanlines all work on the Next.
+
+### Controllers, mouse and NMI buttons
+
+The Next accepts two XInput controllers. The keyboard joystick preset shares
+the first connector. NextReg `$05` selects keyboard, Kempston or Mega Drive
+input for each connector. The two joystick ports are `$1F` and `$37`.
+If both players control the same character, check that the connectors use
+different ports. See the [controller mappings](help/hardware.html#next-input).
+
+Choose **Input > Kempston Mouse** for movement, three buttons and the wheel.
+The upper four bits of port `$FADF` hold the cumulative wheel count.
+
+Under **Machine**, **Next NMI (M1 Button)** and **Next Drive (divMMC NMI)**
+simulate the two hardware buttons. NextReg `$06` bits 3 and 4 enable M1 and
+Drive respectively. Drive also requires the divMMC port to be enabled.
+
 ### Use the Windows SD card folder
 
-The `sdcard` folder beside the emulator is the SD card from Windows' point
-of view — there is no `sdcard.img` to manage. Copy files and folders in and
-out, keep the usual card structure, and restart the emulator afterwards:
-new files and files with newer timestamps are imported when the card mounts,
-and saves made by NextZXOS are exported back into the folder when the
-emulator closes. Files are never deleted by the sync in either direction.
+For everyday use, put files in `sdcard` beside `zx-spectrum.exe`. The Next
+reads a FAT disk image, so changes in Windows are not visible immediately.
 
-The guest itself runs on a working FAT image cached at
-`%APPDATA%\zxspecemu-next-sdcard.img`. Deleting it is safe: it is rebuilt
-from the boot image plus the folder, and a legacy `sdcard.img` beside the
-folder is migrated to the cache on first use.
+1. Close the emulator. Copy the entire game folder, including its data files,
+   into `sdcard`. For example, put `demo.nex` in `sdcard\games\demo\`.
+2. Start the emulator and press `Ctrl+6` to boot the Next. Open
+   `/games/demo/demo.nex` in the NextZXOS Browser. Launching this way gives
+   the game access to its companion files and NextZXOS services.
+3. Save inside the program, finish any disk activity and exit the emulator
+   normally. Check the corresponding folder in Windows for your save.
+
+#### Where the files live
+
+| Location | Purpose |
+| --- | --- |
+| `nextzxos\zxspecemu-next-boot.img` | Boot template used to create the default card. Replacing the template does not refresh an existing working image. |
+| `sdcard\` beside the executable | Windows folder for exchanging files with the default card. In a repository build this is `redist\sdcard\`. |
+| `%APPDATA%\zxspecemu-next-sdcard.img` | Working image for slot 1. NextZXOS reads and writes sectors here. The emulator uses the executable directory if the Windows application data path is unavailable. |
+
+On first use, the emulator copies the boot template and imports the folder.
+If the working image is missing and an older `sdcard.img` exists beside the
+executable, the emulator migrates that image first. Installations using the
+same Windows profile normally share the working image.
+
+#### When files are copied
+
+- **At mount**, the emulator first exports eligible files from an existing
+  card, then imports missing or newer Windows files. Restart the emulator
+  after editing the folder. Resetting the CPU does not remount the card.
+- **At normal exit**, or before switching slot 1 to a custom image, the
+  emulator closes the default card and tries to export its changes.
+- **If both copies exist**, the newer modification time wins. Equal FAT
+  timestamps leave both copies unchanged, even if the contents differ.
+  Avoid editing the same file in Windows and NextZXOS at the same time.
+- **If only the card has a file**, export skips files dated before the
+  working image was created. This keeps old system files out of the Windows
+  folder. A save with an old date can also be skipped.
+- **Deletions do not sync.** A file removed on one side can reappear from
+  the other. Renaming a file can leave both names present.
+
+Keep a backup of the folder and working image with the emulator closed.
+The folder alone may omit files. Rebuilding the image can lose card-only
+changes and invalidate saved states. Importing changed files uses a temporary
+copy, so leave room for another full image on the working image drive.
+
+### Mount SD card images
+
+Switch to the Next with `Ctrl+6` and use the **Disk** menu. Choose an existing
+raw image with a nonzero size divisible by 512 bytes. Copying an `.img`
+into `sdcard` stores it as an ordinary file. It does not mount the image.
+
+| Disk command | Effect |
+| --- | --- |
+| **Open Next SD Card Image** | Replaces slot 1 for this session and resets the Next. Choose a bootable image to start NextZXOS. Restart the emulator to return to the default folder-backed card. |
+| **Open Next Second SD Card Image** | Mounts or replaces slot 2 without resetting the Next. Use this to keep the default boot card while accessing another image. |
+| **Eject Next Second SD Card** | Closes slot 2 without resetting the Next. Finish writes and close files in the guest first. |
+
+Both commands try read/write access first, then read-only. Writes go directly
+to the selected image. Custom images do not sync with the Windows folder.
+Make a copy before experimenting. If the image cannot be opened for writing,
+check its permissions and whether another application has it open.
+
+**Save states and card changes.** Mount the original images in the same slots
+before restoring a `.nstate`. Leave slot 2 empty if it was empty when saved.
+The emulator checks Windows file identity, so a copy with the same name and
+contents can still be rejected. Importing files can replace the working image
+and change that identity. If the original file has changed, the emulator may
+ask whether to continue. Restoring memory never rolls back card writes.
+Mounting, ejecting or writing to either card clears rewind history.
+
+**For programmers.** With the SD ports enabled, write `$FE` to port `$E7` to
+select slot 1, `$FD` for slot 2 or `$FF` to deselect both. NextReg `$0A` bit 5
+swaps the slot selections. Port `$EB` transfers SPI data. Both cards use
+512-byte sectors.
 
 ### Save states and rewind
 
@@ -94,6 +172,8 @@ the previous one. The ten manual slots remain independent.
 
 Ctrl+Backspace rewinds up to two emulated seconds. Backspace sends DELETE.
 The emulator samples every 25 frames and clears history on SD writes or reset.
+Tape playback, cassette recording and automatic Next program loading also
+clear rewind history. New checkpoints resume when these operations finish.
 Stop tape playback and recording and let any automatic loader finish before saving.
 
 States use Windows profile protection and require a compatible emulator build.
@@ -102,6 +182,12 @@ SD writes. A warning appears if the emulator detects changes to an image.
 Live connections and UART queues reset. Tape position and held keys are not saved.
 
 ### Inspectors
+
+Both inspectors sample the machine every 200 ms. Click **Freeze** to hold
+the current sample while emulation continues. Click it again to resume
+updates and unlock the view selector.
+
+### Next Graphics Inspector
 
 Open **Tools > Next Graphics Inspector** with Ctrl+Shift+G. Compare the live
 frame with isolated ULA/LoRes, Layer 2, tilemap and sprite renders. Isolated
@@ -112,11 +198,16 @@ row order. Point at a pixel to read its coordinates and RGB value in the
 title bar. Click a pixel to pin its coordinates and click it again to release. Pattern views include the pattern number and palette index.
 Palette views include the RGB333 value and priority flag. Export BMP writes the selected view at its native resolution.
 
+Pinning tracks the same pixel as its colour changes. To save a particular
+sample, click **Freeze** before **Export BMP**. Unfreeze the view to
+select another sprite or page.
+
+### Next Hardware Inspector
+
 Open **Tools > Next Hardware Inspector** with Ctrl+Shift+H. Check CPU and
 MMU state, SD writes, NextRegs, DMA and Copper instructions, audio, CTC and
 UART queues. An asterisk marks register values that changed between samples
-within the last second. Sampling runs every 200 ms and can miss shorter events.
-Freeze holds the inspector display while emulation continues.
+within the last second. Changes between samples can go undetected.
 
 Choose **NextReg differences** to compare current values with the values
 when the hardware inspector opened. Use **Set register baseline** immediately
@@ -232,8 +323,8 @@ Multiface, which NextZXOS uses itself.
   four 8-bit DACs, and the beeper, mixed in stereo
 - **DMA**: the zxnDMA, including burst and continuous modes and the
   prescaler
-- **Storage**: divMMC with automatic mapping and SD card access to the
-  NextZXOS image
+- **Storage** includes divMMC automatic mapping, two SD slots, a default
+  folder-backed card and direct access to raw images.
 - **Networking**: both UART FIFO interfaces and an optional ESP-AT device
   backed by asynchronous Windows TCP/UDP sockets
 - **Other**: Multiface NMI (NextZXOS uses it to finish launching snapshots),
@@ -250,8 +341,8 @@ The built-in assembler accepts the Z80N instructions too; see
 
 ## Known limitations
 
-- SNX snapshots only run when the matching file exists on the SD image (see
-  above).
+- Opening a snapshot from a ZIP does not install its companion files on
+  the SD card.
 - Native `.nstate` saves are separate from `.snx` files.
 - The FPGA bitstream itself is not emulated; the boot loader ROM stands in for
   it.

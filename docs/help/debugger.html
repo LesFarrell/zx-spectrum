@@ -11,19 +11,28 @@
 <tr><td>F1</td><td>Open Debugger Help in the default browser.</td></tr>
 <tr><td>F5</td><td>Run or pause.</td></tr>
 <tr><td>F11</td><td>Execute one instruction.</td></tr>
-<tr><td>F10</td><td>Step over calls, DJNZ, repeating block instructions and most RST instructions. RST 08h and RST 28h are single-stepped because they can consume inline data.</td></tr>
+<tr><td>F10</td><td>Step over calls, most RST instructions and, by default, DJNZ and repeating block instructions. RST 08h and RST 28h are single-stepped because they can consume inline data.</td></tr>
 <tr><td>Shift+F11</td><td>Step out of the current subroutine.</td></tr>
-<tr><td>Ctrl+Enter / Run To</td><td>Run until execution reaches the address in the address box.</td></tr>
+<tr><td>Ctrl+T / Run To</td><td>Run until execution reaches the address in the address box.</td></tr>
 <tr><td>Ctrl+F10</td><td>Run to the selected disassembly line.</td></tr>
-<tr><td>Shift+Enter / Run @</td><td>Set PC to the address in the address box and run.</td></tr>
+<tr><td>Ctrl+R / Run @</td><td>Set PC to the address in the address box and run.</td></tr>
 </table>
+<p>In the address box, <kbd>Ctrl+Enter</kbd> also runs to the address. <kbd>Shift+Enter</kbd> sets PC and starts there.</p>
+<h3>Run menu options</h3>
+<p>All three options are on by default. The emulator remembers your choices.</p>
+<ul>
+<li><strong>Step Over Loops (DJNZ/Block)</strong> lets F10 run to the instruction after DJNZ or a repeating block instruction such as LDIR. Clear it to step through individual iterations.</li>
+<li><strong>Step Out to Return Address</strong> lets Shift+F11 stop at the return address read from the stack. Step Out also stops when SP rises past its starting value. Clear the option to use SP alone.</li>
+<li><strong>Break on Invalid Condition</strong> stops when an existing breakpoint matches but its condition cannot be evaluated. Clear it to skip that match.</li>
+</ul>
 <p>To start paused at the entry point of your own program, use <a href="assembler.html#run">Assemble and Debug</a>.</p>
 <h2 id="find-an-address">Find an address</h2>
 <ul>
-  <li>Type an address and click <strong>Go</strong> or press <kbd>Enter</kbd>.</li>
+  <li>Type an address and click <strong>Go</strong> or press <kbd>Ctrl+G</kbd>. In the address box, <kbd>Enter</kbd> goes to the address, <kbd>Esc</kbd> restores the current view address and the up and down arrows move by 16 bytes.</li>
   <li>Use <kbd>Ctrl+P</kbd> for the program counter (PC) or <kbd>Ctrl+S</kbd> for the stack pointer (SP).</li>
   <li>Use <kbd>PgUp</kbd> and <kbd>PgDn</kbd> to move by 256 bytes.</li>
-  <li>Enable <strong>Sync PC</strong> to follow the running program. Click <strong>Refresh</strong> to update the register and memory views.</li>
+  <li>Enable <strong>Sync PC</strong> to follow the program counter. While the machine runs, the panes refresh up to ten times per second.</li>
+  <li>Clear <strong>Sync PC</strong> to keep a chosen address in view. Click <strong>Refresh</strong> for a new snapshot at that address, or press <kbd>F5</kbd> to pause execution.</li>
 </ul>
 <p>From the address box, <kbd>Ctrl+Home</kbd> jumps to PC and <kbd>Ctrl+End</kbd> jumps to SP. Use <kbd>Ctrl+PgUp</kbd> and <kbd>Ctrl+PgDn</kbd> to jump to the previous or next enabled execution breakpoint.</p>
 <h2 id="read-the-debugger-panes">Read the debugger panes</h2>
@@ -33,7 +42,7 @@
 <p>An execution breakpoint stops before an instruction runs. A watchpoint stops when the program accesses memory or a port.</p>
 <ul>
   <li>Click the margin next to an instruction to toggle a breakpoint there.</li>
-  <li>To use the address box, enter an address and press <kbd>F9</kbd> for a breakpoint or <kbd>Ctrl+W</kbd> for a write watchpoint.</li>
+  <li>To use the address box, enter an address and press <kbd>F9</kbd> for a breakpoint or <kbd>Ctrl+W</kbd> for a write watchpoint. Using the shortcut again removes the matching single-address entry, including its condition and hit threshold. Double-click the entry to disable it without losing its settings.</li>
   <li>Double-click a list entry to enable or disable it. Select an entry and press <kbd>Delete</kbd> or click <strong>Remove Sel</strong> to remove it.</li>
 </ul>
 <p>The emulator saves breakpoints and watchpoints with its settings.</p>
@@ -49,6 +58,7 @@
 <tr><td><code>bp 8000 hits 10</code></td><td>Stop on the tenth matching hit and each match after that.</td></tr>
 </table>
 <p>Use <code>bp ADDR</code> or <code>bx ADDR</code> for execution breakpoints, <code>br RANGE</code> and <code>bw RANGE</code> for memory reads and writes, and <code>bi PORT</code> and <code>bo PORT</code> for port input and output. A range can be a single address or <code>START-END</code>. Ports from <code>00</code> through <code>FF</code> match the low byte.</p>
+<p>Use optional arguments in this order <code>RANGE [=VAL] [if COND] [hits N] [off]</code>. Omit the square brackets when typing a command.</p>
 <p>Add <code>=VAL</code> to match read, write, or port data, <code>if COND</code> to test a condition, or <code>hits N</code> to set a hit threshold. For example, <code>bp 8000 if A=3 &amp;&amp; HL&gt;4000 hits 2</code> breaks when the condition has matched twice.</p>
 <p>Add <code>off</code> to create a disabled breakpoint. Use <code>en N</code>, <code>dis N</code>, <code>del N</code>, and <code>reset N</code> to enable, disable, remove, or reset the hit count for breakpoint number N. Each accepts <code>all</code> in place of N.</p>
 <h2 id="numbers-expressions-and-edits">Numbers, expressions, and edits</h2>

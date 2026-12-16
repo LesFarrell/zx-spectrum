@@ -13,6 +13,8 @@ Spectrum Next, and includes a debugger, an assembler, and a poke tool.
   shortcuts, tools, and troubleshooting. Build the emulator to generate the
   searchable copy in `redist/help`.
 
+- [Hardware and peripherals](docs/help/hardware.html) - joystick mappings,
+  mice, sound, video, Multiface and Interface 1 serial files
 - [Spectrum Next](docs/spectrum-next.md) - setting up NextZXOS, running NEX
   and SNX files, and what the Next model emulates
 - [Debugger](docs/debugger.md) - CPU flags, stepping, Run to Cursor,
@@ -32,7 +34,7 @@ Spectrum Next, and includes a debugger, an assembler, and a poke tool.
 - Spectrum +2 model with 128K-compatible paging and optional dedicated ROM
 - Spectrum +2A model with four ROM banks, `0x7FFD`/`0x1FFD` paging, and
   all-RAM modes without the +3 floppy controller
-- ZX Interface 1 on 48K/128K/+2 machines, with shadow-ROM paging and two
+- ZX Interface 1 on 48K, 128K, +2 and Pentagon 128K machines, with shadow-ROM paging and two
   read/write Microdrives using standard `.mdr` cartridge images
 - Spectrum +3 model with four ROM banks, `0x7FFD`/`0x1FFD` paging,
   all-RAM modes, AY audio, and uPD765 floppy-controller emulation
@@ -41,7 +43,7 @@ Spectrum Next, and includes a debugger, an assembler, and a poke tool.
   scanline palette changes, colour-register readback, and the optional Timex
   screen 1, hi-colour, and hi-resolution video modes through port `0xFF`
 - Native CPU and frame timing: 3.5 MHz with 69,888 T-states per 48K frame,
-  and 3.546894 MHz with 70,908 T-states per 128K-family frame
+  and 3.546894 MHz with 70,908 T-states per Sinclair 128K, +2, +2A or +3 frame
 - Memory-side ULA contention timing for 48K and 128K RAM accesses
 - Standard-screen floating-bus reads during active ULA fetches on 48K, 128K
   and +2, plus the latched bus on +2A/+3 printer-status reads such as `0x0FFD`
@@ -58,7 +60,7 @@ Spectrum Next, and includes a debugger, an assembler, and a poke tool.
 - Optional Fuller Audio Box AY on 48K machines, SpecDrum DAC on port `0xDF`,
   and Covox DAC on port `0xFB`
 - Optional Currah uSpeech speech synthesiser (SP0256-AL2) from the Sound
-  menu; place a 2 KB `uspeech.rom` in `roms` for its BASIC extension
+  menu; place a 2 KB `uspeech.rom` or `currah.rom` in `roms` for its BASIC extension
   (direct allophone output works without it)
 - Multiface 1, Multiface 128, and Multiface 3 ROM/RAM paging with software
   page ports, NMI button, lockout state, and 8 KB or 16 KB RAM modes
@@ -82,12 +84,11 @@ Spectrum Next, and includes a debugger, an assembler, and a poke tool.
   `plusd.rom` (G+DOS v1a) and `disciple.rom` (GDOS v3) cover +D and DISCiPLE;
   choose between them under **Disk / MGT Interface** (or `--plusd` / `--disciple`
   on the command line). The loader also recognises SAD, SDF, FDI,
-  UDI, and normal TD0 images. SCL, SAD, UDI, and TD0 are read-only.
-- `.z80` snapshot loading for 48K, 128K, +2, +2A, and +3 snapshots
-- `.z80` snapshot saving for 48K, 128K, +2, +2A, and +3 machines
+  UDI, and both normal and advanced-compressed TD0 images. SCL, SAD, UDI, and TD0 are read-only.
+- `.z80` snapshot loading and saving for all six classic models
 - `.sna` snapshot loading for 48K and 128K snapshots
-- `.sna` snapshot saving for 48K, 128K, and +2 machines
-- `.szx` ZX-State snapshot loading for 48K, 128K, +2, +2A, and +3 machines,
+- `.sna` snapshot saving for 48K, 128K, +2 and Pentagon 128K machines
+- `.szx` ZX-State snapshot loading for all six classic models,
   including zlib-compressed RAM pages, paging, AY, ULAplus `PLTT`, Fuller AY,
   SpecDrum, Covox, and Multiface state
 - Standard, ULAplus, Timex hi-colour, and Timex hi-resolution `.scr` screen
@@ -114,7 +115,7 @@ Spectrum Next, and includes a debugger, an assembler, and a poke tool.
 
 - TR-DOS-paged 128K SNA snapshots load and save when a compatible trdos.rom
   is installed.
-- SZX export covers all five classic models, including +2A/+3 paging and
+- SZX export covers all six classic models, including +2A/+3 paging and
   supported Interface 1 ROM state.
 - Open MDR or RMD cartridges through Open Media or the Microdrive menu.
   Choose the raw blank cartridge format when creating an RMD for guest
@@ -131,8 +132,8 @@ Spectrum Next, and includes a debugger, an assembler, and a poke tool.
   positions from image order and does not model physical gaps or weak bits.
   Read Track reconstructs a byte stream from sector images. Write Track
   supports complete tracks within the image's existing track geometry.
-- SZX machine variants outside the five currently emulated Sinclair models;
-  unrelated peripheral blocks are skipped while core state is restored
+- SZX machine variants outside the six supported classic models.
+  Unrelated peripheral blocks are skipped while core state is restored
 - Changing an existing DSK track's sector count or sizes during guest formatting.
   **Disk / Create Blank +3 Disk** creates a standard 40-track image, and the
   guest can format tracks within that layout.
@@ -180,11 +181,24 @@ The manual opens in your default browser. F1 in the Debugger or Assembler
 source editor opens that tool's topic. Rebuild after editing the HTML source
 in `docs/help` to refresh the packaged files and search index.
 
-With no arguments, the emulator looks for `plus3.rom`, `plus2a.rom`,
-`plus2.rom`, `128.rom`, and `48.rom` in `.\redist\roms`. It enables Interface 1 on
-48K/128K/+2 machines when `Interface1-v2.rom` is present there. When dedicated +2
-or +2A ROMs are absent, the 128K or +3 ROM set is used as a compatible
-fallback. Pentagon uses `128.rom` if its dedicated pair is incomplete. Beta Disk uses `trdos.rom`.
+### Choosing a machine
+
+The [machine guide](docs/help/machines.html) compares all seven models.
+Keep classic ROMs in `redist/roms`. Use **Machine > Load Custom ROM** to
+restart the selected classic model with a different ROM for this session.
+
+| Model | Shortcut | Startup option | Default ROM | Fallback |
+| --- | --- | --- | --- | --- |
+| 48K | Ctrl+1 | `--48` | `48.rom` | `128.rom` |
+| 128K | Ctrl+2 | `--128` | `128.rom` | None |
+| +3 | Ctrl+3 | `--plus3` | `plus3.rom` | None |
+| +2 | Ctrl+4 | `--plus2` | `plus2.rom` | `128.rom` |
+| +2A | Ctrl+5 | `--plus2a` | `plus2a.rom` | `plus3.rom` |
+| ZX Spectrum Next | Ctrl+6 | Open a `.nex` or `.snx` file | [Next firmware and SD image](docs/spectrum-next.md#setting-up-nextzxos) | None |
+| Pentagon 128K | Ctrl+7 | `--pentagon` | `128p-0.rom` and `128p-1.rom` | `128.rom` if either is missing |
+
+`Interface1-v2.rom` enables Interface 1 on 48K, 128K, +2 and Pentagon 128K.
+An active MGT disk interface disables Interface 1. Beta Disk uses `trdos.rom`.
 MGT images use the interface selected under **Disk / MGT Interface**: `plusd.rom`
 for +D or `disciple.rom` for DISCiPLE (both bundled in `roms`). The choice is
 remembered across runs; if the selected ROM is absent, the other is used.
@@ -194,16 +208,18 @@ order is +3, 128K, then 48K.
 
 The ZX Spectrum Next needs the SD image from the NextZXOS emulator package in
 `.\redist\nextzxos`; see [docs/spectrum-next.md](docs/spectrum-next.md#setting-up-nextzxos).
-Put Windows files in `redist/sdcard`: that folder is the SD card you see and
-edit. At mount, new files and files with newer timestamps are imported into
-the guest's working card image (kept in your Windows profile as
-`zxspecemu-next-sdcard.img`, regenerated from the boot template plus the
-folder whenever it is missing), and guest saves are exported back to the
-folder when the emulator closes. Restart the emulator to import changes made
-to the folder while the card was mounted.
-See [Use the Windows SD card folder](docs/spectrum-next.md#use-the-windows-sd-card-folder).
+With the emulator closed, copy complete game folders into `redist/sdcard`.
+On startup, select the Next and launch the game in the NextZXOS Browser.
+The emulator imports files when it mounts the default card and exports
+eligible saves on normal exit. Back up both the folder and the working
+image at `%APPDATA%\zxspecemu-next-sdcard.img`. Deletions do not sync.
 
-Optional Multiface ROMs are discovered in the same folder as
+Use **Disk > Open Next Second SD Card Image** to add a raw image without
+replacing the boot card. Writes to custom images change those files directly.
+See [Windows folder sync](docs/spectrum-next.md#use-the-windows-sd-card-folder)
+and [mounting SD images](docs/spectrum-next.md#mount-sd-card-images).
+
+The emulator looks in `redist/roms` for the optional Multiface files
 `multiface1.rom`, `multiface128.rom`, and `multiface3.rom`. The matching image
 must be exactly 8 KB; enable it from the Machine menu before pressing its NMI
 button.
@@ -274,10 +290,15 @@ Select the MGT disk interface for MGT/IMG images (`--plusd` is the default):
 
 ## Controller
 
-- An XInput-compatible pad is exposed through the interface selected under
+- On classic machines, an XInput pad uses the interface selected under
   `Input -> Joystick Interface`; select `Kempston` for Kempston joystick games
 - D-pad or left stick maps to directions
-- `A`, `B`, `X`, `Y`, shoulders, or triggers map to fire
+- On classic machines, `A`, `B`, `X`, `Y`, shoulders or triggers map to fire.
+- The Next accepts two XInput pads. The keyboard preset shares the first
+  connector. NextReg `$05` selects each connector's mode. See the
+  [Next controller mappings](docs/help/hardware.html#next-input).
+- Enable **Input > Kempston Mouse** for mouse movement, buttons and the
+  wheel on the Next. AMX Mouse is for classic machines.
 
 ## Menu
 
@@ -286,8 +307,8 @@ Select the MGT disk interface for MGT/IMG images (`--plusd` is the default):
 - Opening a NEX or SNX switches to the Next. Launch through the NextZXOS
   Browser when a title needs NextZXOS services, companion data files, or
   an open handle to its own NEX file. Keep the whole game folder on the card.
-- `File -> Save Snapshot...` exports Z80 and SZX on all five classic models
-  and SNA on 48K, 128K, and +2.
+- `File -> Save Snapshot...` exports Z80 and SZX on all six classic models
+  and SNA on 48K, 128K, +2 and Pentagon 128K.
 - `File -> Save Screen...` exports the displayed classic screen as SCR,
   including the extra data for ULAplus and Timex modes when active.
 - `File -> Recent Media` remembers the eight most recently opened media files
@@ -304,7 +325,8 @@ Select the MGT disk interface for MGT/IMG images (`--plusd` is the default):
   classic model. Drive 2 takes a compatible image. At startup, use
   `--disk2=path` to mount the second image.
 - Use `Save Drive 1` or `Save Drive 2` to write changes to a writable image.
-  Ejecting a modified disk offers to save the changes.
+  Drive 1 offers to save changes on eject. **Save Drive 2 before ejecting it.**
+  `Eject Drive 2` discards unsaved changes without prompting.
 - `Microdrive -> Drive 1` and `Drive 2` insert and eject MDR or RMD cartridges
   and control their write-protect state. New Empty Cartridge... creates a
   formatted 254-sector image whose cartridge label comes from the filename;
@@ -314,22 +336,25 @@ Select the MGT disk interface for MGT/IMG images (`--plusd` is the default):
 - On classic models, `Tape -> Auto-load Tapes On Open` starts a BASIC or ROM
   tape loader when you open a tape. With the setting off, the emulator
   inserts and rewinds the tape for manual loading.
-- On the Next, opening a tape inserts and rewinds it while leaving the current
-  program running. Use `Play Tape` for a custom loader that needs live pulses.
+- On the Next, use `Tape -> Open Tape` to insert a tape without stopping the
+  current program. Dragging a TZX or PZX onto the window switches to 128K.
+  Use `Play Tape` for a custom loader that needs live pulses.
 - Tape and snapshot files are read in the background so opening larger `.tap`,
   `.tzx`, `.pzx`, `.z80`, `.sna`, or `.szx` files does not stall the main window
 - Standard ROM `LOAD ""` operations fast-load automatically for `.tap`,
   standard-block `.tzx`, and standard-data `.pzx` files
 - `Tape -> Use Fast Tape Loading` runs custom and turbo tape loaders as quickly as the host CPU allows, without generating intermediate audio or frames; it is enabled by default
 - Use `F3` or `Tape -> Play Tape` only for custom loaders or real-time tape playback
-- Press `F4` or use `Tape -> Stop Tape` to stop real-time playback
+- Press `F4` or use `Tape -> Stop Tape` to stop playback without rewinding.
+  Press `F3` to resume or reopen the tape to start from the beginning.
+  To finish a TZX recording, select `Record Cassette Output` again.
 - `Machine -> Reset` resets the active machine
 - `Tape -> Save BASIC Program to Tape...` writes the current BASIC program as a
   standard two-block `.tap` image
 - `Tape -> Save RAM to Tape...` writes the visible `0x4000`-`0xFFFF` RAM range
   as a CODE block in a `.tap` image
 - `File -> Exit` closes the emulator
-- `Machine` switches among 48K, 128K, +3, +2, +2A, and ZX Spectrum Next. The
+- `Machine` switches among 48K, 128K, +3, +2, +2A, ZX Spectrum Next and Pentagon 128K. The
   machine in use when the emulator closes is started again next time; a model
   flag, ROM path, or media file on the command line takes precedence
 - A `.tap` file opened from Explorer or the command line starts on the 128K
@@ -344,7 +369,8 @@ Select the MGT disk interface for MGT/IMG images (`--plusd` is the default):
 - Next supports `Ctrl+S` for Windows profile-protected `.nstate` files and
   `F7`/`F8` to save/load the selected slot. SD writes persist across restores.
 - Open the Next graphics inspector with `Ctrl+Shift+G` and hardware inspector
-  with `Ctrl+Shift+H`. See [Next controls and limitations](docs/spectrum-next.md).
+  with `Ctrl+Shift+H`. Use **Freeze** to hold a sample while the machine runs.
+  See [Next inspectors](docs/spectrum-next.md#inspectors).
 - `F11` toggles fullscreen; `Escape` leaves fullscreen
 - `View -> Integer Scaling` keeps the image at a centered whole-number scale
 - `View -> Scanlines` applies a lightweight alternating-line display filter;
@@ -357,7 +383,8 @@ Select the MGT disk interface for MGT/IMG images (`--plusd` is the default):
   assembler. Press `Ctrl+F5` to assemble and run, or `Ctrl+Shift+F5` to
   assemble and start paused in the debugger. See [Assembler](docs/assembler.md).
 - `Tools -> Debugger...` (`Ctrl+Shift+D`) opens the debugger on any model,
-  including the Next. Use `Ctrl+F10` to run to the disassembly cursor and
+  including the Next. Enable **Sync PC** for live updates while running.
+  Use `Ctrl+F10` to run to the disassembly cursor and
   `Ctrl+PgUp` / `Ctrl+PgDn` to browse enabled execution breakpoints.
   See [Debugger](docs/debugger.md).
 - `Tools -> Poke...` (`Ctrl+Shift+P`) opens a small RAM poke tool for writing
