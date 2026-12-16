@@ -281,7 +281,6 @@ static void inspector_paint(NextInspector *v)
     HDC dc = BeginPaint(v->window, &ps);
     RECT rect;
     GetClientRect(v->window, &rect);
-    FillRect(dc, &rect, GetSysColorBrush(COLOR_BTNFACE));
     int w = rect.right - 16, h = rect.bottom - 118;
     if (v->width && w > 0 && h > 0)
     {
@@ -297,7 +296,9 @@ static void inspector_paint(NextInspector *v)
         SetRect(&v->image, left, top, left+w, top+h);
         StretchDIBits(dc, left, top, w, h,
                       0, 0, v->width, v->height, v->pixels, &info, DIB_RGB_COLORS, SRCCOPY);
+        ExcludeClipRect(dc, left, top, left + w, top + h);
     }
+    FillRect(dc, &rect, GetSysColorBrush(COLOR_BTNFACE));
     EndPaint(v->window, &ps);
     if (!v->hardware) inspector_pixel(v);
 }
@@ -454,7 +455,7 @@ static void app_open_inspector(AppState *app, bool hardware)
         if (!v) return;
         v->app = app;
         v->hardware = hardware;
-        window = CreateWindowExA(0, wc.lpszClassName,
+        window = CreateWindowExA(hardware ? 0 : WS_EX_COMPOSITED, wc.lpszClassName,
             hardware ? "Next Hardware Inspector" : "Next Graphics Inspector",
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT,
             780, 600, app->main_hwnd, NULL, wc.hInstance, v);

@@ -2263,10 +2263,13 @@ static void next_write_nextreg(NextMachine *machine, uint8_t reg, uint8_t value)
     if (reg == 0x20)
     {
         const uint8_t raster = value >> 6;
-        machine->nextregs[0xC8] |= raster;
+        machine->nextregs[0xC8] |= raster; /* Status latches unmasked. */
+        /* Pending/pulse only for sources $C4 enables, mirroring the
+           tick path in next_raster_interrupt. */
+        const uint8_t enabled = raster & machine->nextregs[0xC4];
         if (machine->nextregs[0xC0] & 1)
-            machine->raster_pending |= raster;
-        else if (raster)
+            machine->raster_pending |= enabled;
+        else if (enabled)
             next_interrupt_pulse(machine);
         next_ctc_interrupt(machine, value & 0x0F);
         return;
@@ -3925,6 +3928,8 @@ void next_machine_set_joystick_mask(NextMachine *machine, unsigned port, uint16_
 
 void next_machine_move_mouse(NextMachine *machine, int dx, int dy)
 {
+    if (machine == NULL || !machine->initialized)
+        return;
     static const int scale[] = {1, 2, 3, 4};
     const int sensitivity = scale[machine->nextregs[0x0A] & 3];
     if (dx > 1000000) dx = 1000000;
@@ -3941,11 +3946,15 @@ void next_machine_move_mouse(NextMachine *machine, int dx, int dy)
 
 void next_machine_set_mouse_buttons(NextMachine *machine, uint8_t buttons)
 {
+    if (machine == NULL || !machine->initialized)
+        return;
     machine->mouse_buttons = buttons & 0x0F;
 }
 
 void next_machine_scroll_mouse(NextMachine *machine, int steps)
 {
+    if (machine == NULL || !machine->initialized)
+        return;
     machine->mouse_wheel = (uint8_t)((machine->mouse_wheel + steps) & 15);
 }
 
@@ -4035,7 +4044,12 @@ static int next_render_tilemap_scanline(
     clip_x_end = ((int)machine->tilemap_clip[1] * 2 + 1) * xscale + (xscale - 1);
     strip_flags = (control & 0x20) != 0;
     bytes_per_tile = strip_flags ? 1 : 2;
-    abs_y = y + machine->tilemap_scroll_y;
+    /* The scroll fields are signed; a negative value would flow through
+       the modulo below into a negative index into map_buf. All current
+       writers keep them non-negative, but clamp defensively. */
+    const int scroll_x = machine->tilemap_scroll_x > 0 ? machine->tilemap_scroll_x : 0;
+    const int scroll_y = machine->tilemap_scroll_y > 0 ? machine->tilemap_scroll_y : 0;
+    abs_y = y + scroll_y;
     tile_y = (abs_y / 8) % 32;
     pixel_row = abs_y % 8;
     textmode = (control & 0x08) != 0;
@@ -4051,7 +4065,7 @@ static int next_render_tilemap_scanline(
         int pixel_in_tile;
         if (x < clip_x_start || x > clip_x_end)
             continue;
-        abs_x = x + machine->tilemap_scroll_x;
+        abs_x = x + scroll_x;
         tile_x = (abs_x / 8) % tiles_per_row;
         map_entry = (map_offset_base + (tile_y * tiles_per_row + tile_x) * bytes_per_tile) % (int)map_len;
         attr = machine->nextregs[0x6C];

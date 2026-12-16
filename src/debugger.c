@@ -1816,7 +1816,8 @@ static void app_debug_refresh_snapshot(AppState *app, bool live) {
         app->debug.debugger_view_address = app_debug_current_pc(app);
         if (!live) {
             app_debug_sync_view_controls(app);
-        } else if (GetFocus() != app->debug.debugger_address_edit) {
+        } else if (app->debug.debugger_address_edit != NULL &&
+                   GetFocus() != app->debug.debugger_address_edit) {
             char address[16];
             snprintf(address, sizeof(address), "%04Xh", app->debug.debugger_view_address);
             SetWindowTextA(app->debug.debugger_address_edit, address);
@@ -3543,10 +3544,10 @@ static void app_open_debugger_window(AppState *app) {
     }
 
     app->debug.debugger_hwnd = CreateWindowExA(
-        0,
+        WS_EX_COMPOSITED, /* Paint the live debugger panes together. */
         "ZXSpecDebuggerWindow",
         "Spectrum Debugger",
-        WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+        WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
         960,

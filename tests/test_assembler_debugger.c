@@ -325,7 +325,7 @@ static void test_debugger_expressions(void)
     char error[256] = {0};
     memset(&test_app, 0, sizeof(test_app));
     spectrum_init(&test_app.spec, SPECTRUM_MODEL_48K);
-    if (!spectrum_load_roms(&test_app.spec, "redist/roms/48.rom", NULL, error, sizeof(error)))
+    if (!spectrum_load_roms(&test_app.spec, "src/roms/48.rom", NULL, error, sizeof(error)))
     {
         fprintf(stderr, "debugger test setup failed: %s\n", error);
         CHECK(false);
@@ -462,7 +462,7 @@ static void test_debugger_disassembly(void)
     };
     memset(&test_app, 0, sizeof(test_app));
     spectrum_init(&test_app.spec, SPECTRUM_MODEL_48K);
-    if (!spectrum_load_roms(&test_app.spec, "redist/roms/48.rom", NULL, error, sizeof(error)))
+    if (!spectrum_load_roms(&test_app.spec, "src/roms/48.rom", NULL, error, sizeof(error)))
     {
         fprintf(stderr, "disassembly test setup failed: %s\n", error);
         CHECK(false);
@@ -501,7 +501,7 @@ static void test_debugger_tracking(void)
     char error[256] = {0};
     memset(app, 0, sizeof(*app));
     spectrum_init(&app->spec, SPECTRUM_MODEL_48K);
-    if (!spectrum_load_roms(&app->spec, "redist/roms/48.rom", NULL, error, sizeof(error))) {
+    if (!spectrum_load_roms(&app->spec, "src/roms/48.rom", NULL, error, sizeof(error))) {
         CHECK(false);
         return;
     }
@@ -578,7 +578,7 @@ static void test_debugger_options(void)
     char error[256] = {0};
     memset(&test_app, 0, sizeof(test_app));
     spectrum_init(&test_app.spec, SPECTRUM_MODEL_48K);
-    if (!spectrum_load_roms(&test_app.spec, "redist/roms/48.rom", NULL, error, sizeof(error)))
+    if (!spectrum_load_roms(&test_app.spec, "src/roms/48.rom", NULL, error, sizeof(error)))
     {
         fprintf(stderr, "debugger options setup failed: %s\n", error);
         CHECK(false);

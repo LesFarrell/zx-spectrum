@@ -238,39 +238,6 @@ static uint32_t _kbd_mod(uint32_t key_mask) {
     return key_mask & ((1<<KBD_MAX_MOD_KEYS)-1)<<(KBD_MAX_COLUMNS+KBD_MAX_LINES);
 }
 
-// internal function to scan keyboard lines by column mask, SLOW!
-static uint16_t _kbd_test_lines(kbd_t* kbd, uint16_t column_mask) {
-    CHIPS_ASSERT(kbd);
-    uint16_t line_bits = 0;
-    for (int key_index = 0; key_index < KBD_MAX_PRESSED_KEYS; key_index++) {
-        const uint32_t key_mask = kbd->key_buffer[key_index].mask;
-        if (key_mask) {
-            const uint16_t key_col_mask = _kbd_columns(key_mask);
-            if ((key_col_mask & column_mask) == key_col_mask) {
-                line_bits |= _kbd_lines(key_mask);
-            }
-            const uint32_t key_mod_mask = _kbd_mod(key_mask);
-            if (key_mod_mask) {
-                for (int mod_index = 0; mod_index < KBD_MAX_MOD_KEYS; mod_index++) {
-                    const uint32_t mod_mask = kbd->mod_masks[mod_index];
-                    if (mod_mask & key_mod_mask) {
-                        const uint16_t mod_col_mask = _kbd_columns(mod_mask);
-                        if (mod_col_mask) {
-                            if ((mod_col_mask & column_mask) == mod_col_mask) {
-                                line_bits |= _kbd_lines(mod_mask);
-                            }
-                        }
-                        else {
-                            line_bits |= _kbd_lines(mod_mask);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    return line_bits;
-}
-
 // internal function to scan keyboard rows by column mask, SLOW!
 static uint16_t _kbd_test_columns(kbd_t* kbd, uint16_t line_mask) {
     CHIPS_ASSERT(kbd);

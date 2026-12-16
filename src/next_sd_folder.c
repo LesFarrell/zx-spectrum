@@ -64,16 +64,19 @@ static FRESULT next_sd_copy_host_file(const wchar_t *source, const char *target,
 {
     /* Copy to a staging name first and rename over the destination;
        truncating the FAT file in place would leave it corrupt if the
-       host copy failed part-way. */
+       host copy failed part-way. The ".nxtmp" suffix can push a target
+       near the FatFs LFN limit (255) past the name limit, though, so
+       such targets fall back to a direct write. */
     char stage[1024];
     const int stage_length = snprintf(stage, sizeof(stage), "%s.nxtmp", target);
-    if (stage_length < 0 || (size_t)stage_length >= sizeof(stage))
-        return FR_INVALID_NAME;
+    const bool staged = stage_length >= 0 && (size_t)stage_length < sizeof(stage) &&
+                        (size_t)stage_length < 256u;
+    const char *out_name = staged ? stage : target;
     FILE *input = _wfsopen(source, L"rb", _SH_DENYWR);
     if (input == NULL)
         return FR_DISK_ERR;
     FIL output;
-    FRESULT result = f_open(&output, stage, FA_CREATE_ALWAYS | FA_WRITE);
+    FRESULT result = f_open(&output, out_name, FA_CREATE_ALWAYS | FA_WRITE);
     if (result == FR_OK)
     {
         uint8_t buffer[32768];
@@ -91,8 +94,8 @@ static FRESULT next_sd_copy_host_file(const wchar_t *source, const char *target,
         if (result == FR_OK)
             result = ferror(input) ? FR_DISK_ERR : closed;
         if (result == FR_OK)
-            result = f_utime(stage, stamp);
-        if (result == FR_OK)
+            result = f_utime(out_name, stamp);
+        if (result == FR_OK && staged)
         {
             result = f_rename(stage, target);
             if (result != FR_OK)
@@ -102,7 +105,7 @@ static FRESULT next_sd_copy_host_file(const wchar_t *source, const char *target,
                 result = f_rename(stage, target);
             }
         }
-        if (result != FR_OK)
+        if (result != FR_OK && staged)
             (void)f_unlink(stage);
     }
     fclose(input);
@@ -473,18 +476,30 @@ static FRESULT next_sd_export_tree(const char *fat_directory, const wchar_t *hos
             }
             else
             {
-                uint32_t host_stamp = 0;
-                bool missing = false, is_dir = false;
-                const uint32_t card_stamp = next_sd_dos_stamp(entry.fdate, entry.ftime);
-                const bool known = next_sd_host_stamp(host_path, &host_stamp, &missing, &is_dir);
-                if (is_dir)
-                    continue; /* Import reports the dir/file conflict. */
-                if (known && !missing && card_stamp <= host_stamp)
-                    continue;
-                if (missing && card_stamp < birth_stamp)
-                    continue; /* Shipped with the boot template, not guest-made. */
-                result = next_sd_export_file(fat_path, host_path, entry.fdate, entry.ftime,
-                                             error, error_size);
+                const DWORD host_attrs = GetFileAttributesW(host_path);
+                if (host_attrs != INVALID_FILE_ATTRIBUTES &&
+                    (host_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+                {
+                    /* A file link planted at the export destination must
+                       not redirect the write outside the sdcard folder,
+                       same threat model as the junction check above. */
+                    result = FR_INVALID_NAME;
+                }
+                else
+                {
+                    uint32_t host_stamp = 0;
+                    bool missing = false, is_dir = false;
+                    const uint32_t card_stamp = next_sd_dos_stamp(entry.fdate, entry.ftime);
+                    const bool known = next_sd_host_stamp(host_path, &host_stamp, &missing, &is_dir);
+                    if (is_dir)
+                        continue; /* Import reports the dir/file conflict. */
+                    if (known && !missing && card_stamp <= host_stamp)
+                        continue;
+                    if (missing && card_stamp < birth_stamp)
+                        continue; /* Shipped with the boot template, not guest-made. */
+                    result = next_sd_export_file(fat_path, host_path, entry.fdate, entry.ftime,
+                                                 error, error_size);
+                }
             }
             if (result != FR_OK)
                 break;

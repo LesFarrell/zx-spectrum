@@ -21,6 +21,12 @@ if errorlevel 1 goto :direct_build
 if exist "redist\zx-spectrum.pdb" del /q "redist\zx-spectrum.pdb"
 
 :success
+REM The Premake post-build copy only runs when MSBuild relinks, so an
+REM incremental no-op build after redist\roms was cleaned would leave
+REM the exe (and tests expecting ROMs beside it) without its ROM set.
+if not exist "redist\roms" mkdir "redist\roms"
+xcopy /q /e /y /i "src\roms" "redist\roms" >nul
+if errorlevel 1 goto :failed
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File "src\build-help.ps1"
 if errorlevel 1 goto :failed
 if not exist "redist\sdcard\" mkdir "redist\sdcard"
