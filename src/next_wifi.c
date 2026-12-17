@@ -584,6 +584,10 @@ static bool next_wifi_stopping(const NextWifi *wifi)
     return WaitForSingleObject(wifi->stop_event, 0) == WAIT_OBJECT_0;
 }
 
+enum { NEXT_WIFI_MAX_PENDING_LOOKUPS = 8 };
+
+static volatile LONG next_wifi_pending_lookups;
+
 typedef struct NextWifiLookup
 {
     wchar_t name[256];
@@ -593,6 +597,11 @@ typedef struct NextWifiLookup
     OVERLAPPED request;
     PTP_WAIT completion;
 } NextWifiLookup;
+
+static void next_wifi_release_lookup_slot(void)
+{
+    InterlockedDecrement(&next_wifi_pending_lookups);
+}
 
 static void next_wifi_free_lookup(NextWifiLookup *lookup)
 {
@@ -604,6 +613,7 @@ static void next_wifi_free_lookup(NextWifiLookup *lookup)
         CloseHandle(lookup->request.hEvent);
     free(lookup);
     WSACleanup();
+    next_wifi_release_lookup_slot();
 }
 
 static void CALLBACK next_wifi_finish_cancelled_lookup(PTP_CALLBACK_INSTANCE instance,
@@ -616,6 +626,8 @@ static void CALLBACK next_wifi_finish_cancelled_lookup(PTP_CALLBACK_INSTANCE ins
     next_wifi_free_lookup(context);
 #ifdef NEXT_WIFI_DNS_TEST
     extern HANDLE next_wifi_test_released;
+    extern volatile LONG next_wifi_test_released_count;
+    InterlockedIncrement(&next_wifi_test_released_count);
     SetEvent(next_wifi_test_released);
 #endif
 }
@@ -626,15 +638,27 @@ static ADDRINFOEXW *next_wifi_lookup(NextWifi *wifi, const char *host,
     HANDLE query = NULL;
     if (next_wifi_stopping(wifi))
         return NULL;
+    /* Abandoned lookups can outlive their worker, so cap the number of
+       in-flight contexts to keep a resolver that ignores cancellation from
+       leaking memory and Winsock references without bound. */
+    if (InterlockedIncrement(&next_wifi_pending_lookups) > NEXT_WIFI_MAX_PENDING_LOOKUPS)
+    {
+        next_wifi_release_lookup_slot();
+        return NULL;
+    }
     NextWifiLookup *lookup = calloc(1, sizeof(*lookup));
     if (lookup == NULL)
+    {
+        next_wifi_release_lookup_slot();
         return NULL;
+    }
     /* Reserve cleanup resources before starting asynchronous I/O. A cancelled
        query can outlive the Wi-Fi worker and its Winsock reference. */
     WSADATA data;
     if (WSAStartup(MAKEWORD(2, 2), &data) != 0)
     {
         free(lookup);
+        next_wifi_release_lookup_slot();
         return NULL;
     }
     lookup->completion = CreateThreadpoolWait(next_wifi_finish_cancelled_lookup, lookup, NULL);
@@ -1521,6 +1545,13 @@ static void next_wifi_begin_send(NextWifi *wifi, const char *arguments, bool exp
     unsigned length = 0;
     int fields;
     int consumed = 0;
+    if (wifi->send_payload != NULL)
+    {
+        /* A previous send has not finished; leave its state untouched and
+           refuse the new request instead of overwriting send_payload. */
+        next_wifi_queue_text(wifi, "busy p...\r\n");
+        return;
+    }
     wifi->send_remote_valid = false;
     wifi->send_expanded = false;
     wifi->send_escaped = false;
@@ -1538,13 +1569,6 @@ static void next_wifi_begin_send(NextWifi *wifi, const char *arguments, bool exp
         length > NEXT_WIFI_MAX_SEND || !wifi->connections[id].active)
     {
         next_wifi_queue_text(wifi, "ERROR\r\n");
-        return;
-    }
-    if (wifi->send_payload != NULL)
-    {
-        /* A previous send has not finished; overwriting send_payload would
-           leak it and silently drop the pending data. */
-        next_wifi_queue_text(wifi, "busy p...\r\n");
         return;
     }
     /* Optional UDP remote override: ,<host>,<port> after the length. */

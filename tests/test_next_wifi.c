@@ -132,6 +132,7 @@ static SOCKET connect_local(unsigned port)
 
 #ifdef NEXT_WIFI_DNS_TEST
 HANDLE next_wifi_test_started, next_wifi_test_completion, next_wifi_test_released;
+volatile LONG next_wifi_test_released_count;
 
 static DWORD WINAPI destroy_wifi(void *wifi)
 {
@@ -139,30 +140,138 @@ static DWORD WINAPI destroy_wifi(void *wifi)
     return 0;
 }
 
+static bool wait_for_released_lookups(LONG expected, DWORD timeout_ms)
+{
+    const ULONGLONG deadline = GetTickCount64() + timeout_ms;
+    while (GetTickCount64() < deadline) {
+        if (next_wifi_test_released_count >= expected)
+            return true;
+        Sleep(5);
+    }
+    return next_wifi_test_released_count >= expected;
+}
+
+static bool destroy_wifi_with_timeout(NextWifi *wifi)
+{
+    HANDLE thread = CreateThread(NULL, 0, destroy_wifi, wifi, 0, NULL);
+    if (thread == NULL) {
+        next_wifi_destroy(wifi);
+        return true;
+    }
+    const DWORD joined = WaitForSingleObject(thread, 2000);
+    if (joined == WAIT_OBJECT_0) {
+        CloseHandle(thread);
+        return true;
+    }
+    /* The destroy thread still owns the Wi-Fi instance; leave it alone. */
+    return false;
+}
+
+static void start_pending_dns(NextWifi *wifi)
+{
+    ResetEvent(next_wifi_test_started);
+    next_wifi_test_completion = NULL;
+    next_wifi_set_enabled(wifi, true);
+    send_text(wifi, "AT+CIPDOMAIN=\"pending.invalid\"\r\n");
+}
+
 static void test_delayed_dns_completion(void)
 {
     NextWifi *wifi = next_wifi_create();
     next_wifi_test_started = CreateEventW(NULL, TRUE, FALSE, NULL);
     next_wifi_test_released = CreateEventW(NULL, TRUE, FALSE, NULL);
+    next_wifi_test_released_count = 0;
     CHECK(wifi && next_wifi_test_started && next_wifi_test_released);
     if (wifi && next_wifi_test_started && next_wifi_test_released) {
-        next_wifi_set_enabled(wifi, true);
-        send_text(wifi, "AT+CIPDOMAIN=\"pending.invalid\"\r\n");
+        start_pending_dns(wifi);
         CHECK(WaitForSingleObject(next_wifi_test_started, 2000) == WAIT_OBJECT_0);
-        HANDLE thread = CreateThread(NULL, 0, destroy_wifi, wifi, 0, NULL);
-        CHECK(thread && WaitForSingleObject(thread, 2000) == WAIT_OBJECT_0);
-        CHECK(WaitForSingleObject(next_wifi_test_released, 0) == WAIT_TIMEOUT);
-        CHECK(SetEvent(next_wifi_test_completion));
-        if (thread) {
-            CHECK(WaitForSingleObject(thread, 2000) == WAIT_OBJECT_0);
-            CloseHandle(thread);
-            wifi = NULL;
+        const bool destroyed = destroy_wifi_with_timeout(wifi);
+        wifi = NULL;
+        CHECK(destroyed);
+        if (destroyed) {
+            CHECK(WaitForSingleObject(next_wifi_test_released, 0) == WAIT_TIMEOUT);
+            CHECK(SetEvent(next_wifi_test_completion));
+            CHECK(WaitForSingleObject(next_wifi_test_released, 2000) == WAIT_OBJECT_0);
+            CHECK(wait_for_released_lookups(1, 2000));
+            CHECK(next_wifi_test_released_count == 1);
+        } else {
+            /* The destroy thread may still signal the test event. */
+            return;
         }
-        CHECK(WaitForSingleObject(next_wifi_test_released, 2000) == WAIT_OBJECT_0);
     }
     if (wifi) next_wifi_destroy(wifi);
     if (next_wifi_test_started) CloseHandle(next_wifi_test_started);
     if (next_wifi_test_released) CloseHandle(next_wifi_test_released);
+    next_wifi_test_started = NULL;
+    next_wifi_test_released = NULL;
+}
+
+static void test_dns_lookup_lifecycle(void)
+{
+    enum { PENDING_LOOKUPS = 8 };
+    HANDLE completions[PENDING_LOOKUPS] = {0};
+    next_wifi_test_started = CreateEventW(NULL, TRUE, FALSE, NULL);
+    next_wifi_test_released = CreateEventW(NULL, TRUE, FALSE, NULL);
+    next_wifi_test_released_count = 0;
+    next_wifi_test_completion = NULL;
+    CHECK(next_wifi_test_started && next_wifi_test_released);
+    if (next_wifi_test_started && next_wifi_test_released) {
+        bool set_up = true;
+        for (unsigned i = 0; i < PENDING_LOOKUPS && set_up; ++i) {
+            NextWifi *wifi = next_wifi_create();
+            CHECK(wifi != NULL);
+            if (wifi == NULL) {
+                set_up = false;
+                break;
+            }
+            start_pending_dns(wifi);
+            const bool started = WaitForSingleObject(next_wifi_test_started, 2000) == WAIT_OBJECT_0;
+            CHECK(started);
+            completions[i] = next_wifi_test_completion;
+            const bool destroyed = destroy_wifi_with_timeout(wifi);
+            CHECK(destroyed);
+            set_up = started && destroyed && completions[i] != NULL;
+        }
+        if (set_up) {
+            /* All abandoned-lookup slots are occupied. */
+            NextWifi *overflow = next_wifi_create();
+            CHECK(overflow != NULL);
+            if (overflow != NULL) {
+                char response[4096];
+                ResetEvent(next_wifi_test_started);
+                next_wifi_test_completion = NULL;
+                next_wifi_set_enabled(overflow, true);
+                send_text(overflow, "AT+CIPDOMAIN=\"pending.invalid\"\r\n");
+                read_response(overflow, response, sizeof(response));
+                expect_text("DNS lookup cap", response, "ERROR");
+                CHECK(next_wifi_test_completion == NULL);
+                CHECK(WaitForSingleObject(next_wifi_test_started, 0) == WAIT_TIMEOUT);
+                next_wifi_destroy(overflow);
+            }
+            for (unsigned i = 0; i < PENDING_LOOKUPS; ++i)
+                CHECK(SetEvent(completions[i]));
+            CHECK(wait_for_released_lookups(PENDING_LOOKUPS, 5000));
+            CHECK(next_wifi_test_released_count == PENDING_LOOKUPS);
+
+            /* Released slots allow later lookups again. */
+            NextWifi *reused = next_wifi_create();
+            CHECK(reused != NULL);
+            if (reused != NULL) {
+                start_pending_dns(reused);
+                CHECK(WaitForSingleObject(next_wifi_test_started, 2000) == WAIT_OBJECT_0);
+                const bool destroyed = destroy_wifi_with_timeout(reused);
+                CHECK(destroyed);
+                if (destroyed && next_wifi_test_completion != NULL) {
+                    CHECK(SetEvent(next_wifi_test_completion));
+                    CHECK(wait_for_released_lookups(PENDING_LOOKUPS + 1, 5000));
+                }
+            }
+        }
+    }
+    if (next_wifi_test_started) CloseHandle(next_wifi_test_started);
+    if (next_wifi_test_released) CloseHandle(next_wifi_test_released);
+    next_wifi_test_started = NULL;
+    next_wifi_test_released = NULL;
 }
 #endif
 
@@ -579,6 +688,7 @@ int main(void)
     next_wifi_destroy(wifi);
 #ifdef NEXT_WIFI_DNS_TEST
     test_delayed_dns_completion();
+    test_dns_lookup_lifecycle();
 #endif
     if (failures == 0)
         printf("All Next ESP8266 Wi-Fi checks passed.\n");

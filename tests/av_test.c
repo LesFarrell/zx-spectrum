@@ -1308,7 +1308,29 @@ static bool next_i2c_send(NextMachine *next, uint8_t value)
     return acknowledged;
 }
 
+static void next_sd_command_arg32(NextMachine *next, uint8_t command, uint32_t argument)
+{
+    const uint8_t frame[] = {
+        (uint8_t)(0x40 | command),
+        (uint8_t)(argument >> 24), (uint8_t)(argument >> 16),
+        (uint8_t)(argument >> 8), (uint8_t)argument
+    };
+    uint8_t crc = 0;
+    for (unsigned i = 0; i < sizeof(frame); ++i) {
+        next_machine_write_port(next, 0xEB, frame[i]);
+        crc ^= frame[i];
+        for (unsigned bit = 0; bit < 8; ++bit)
+            crc = (uint8_t)((crc << 1) ^ ((crc & 0x80) ? 0x12 : 0));
+    }
+    next_machine_write_port(next, 0xEB, crc | 1);
+}
+
 static void next_sd_command_arg(NextMachine *next, uint8_t command, uint8_t argument)
+{
+    next_sd_command_arg32(next, command, argument);
+}
+
+static void next_sd_command_bad_crc(NextMachine *next, uint8_t command, uint8_t argument)
 {
     const uint8_t frame[] = {(uint8_t)(0x40 | command), 0, 0, 0, argument};
     uint8_t crc = 0;
@@ -1318,7 +1340,7 @@ static void next_sd_command_arg(NextMachine *next, uint8_t command, uint8_t argu
         for (unsigned bit = 0; bit < 8; ++bit)
             crc = (uint8_t)((crc << 1) ^ ((crc & 0x80) ? 0x12 : 0));
     }
-    next_machine_write_port(next, 0xEB, crc | 1);
+    next_machine_write_port(next, 0xEB, (uint8_t)((crc | 1) ^ 0x02));
 }
 
 static void next_sd_command(NextMachine *next, uint8_t command)
@@ -2002,11 +2024,10 @@ static void set_next_sd_crc(NextMachine *next, bool enabled)
     CHECK(next_machine_read_port(next, 0xEB) == 0);
 }
 
-static void check_next_sd_zero_write(NextMachine *next, uint8_t crc_low, uint8_t expected)
+static void write_next_sd_zero_block(NextMachine *next, uint8_t token,
+                                     uint8_t crc_low, uint8_t expected)
 {
-    next_sd_command(next, 24);
-    for (unsigned i = 0; i < 3; ++i) (void)next_machine_read_port(next, 0xEB);
-    next_machine_write_port(next, 0xEB, 0xFE);
+    next_machine_write_port(next, 0xEB, token);
     /* An all-zero sector has CRC-16 zero. */
     for (unsigned i = 0; i < 512; ++i) next_machine_write_port(next, 0xEB, 0);
     next_machine_write_port(next, 0xEB, 0);
@@ -2014,6 +2035,13 @@ static void check_next_sd_zero_write(NextMachine *next, uint8_t crc_low, uint8_t
     CHECK(next_machine_read_port(next, 0xEB) == expected);
     CHECK(next_machine_read_port(next, 0xEB) == 0);
     CHECK(next_machine_read_port(next, 0xEB) == 0xFF);
+}
+
+static void check_next_sd_zero_write(NextMachine *next, uint8_t crc_low, uint8_t expected)
+{
+    next_sd_command(next, 24);
+    for (unsigned i = 0; i < 3; ++i) (void)next_machine_read_port(next, 0xEB);
+    write_next_sd_zero_block(next, 0xFE, crc_low, expected);
 }
 
 static void test_next_sd_slot_persistence(void)
@@ -2034,7 +2062,10 @@ static void test_next_sd_slot_persistence(void)
         CHECK(image != NULL);
         if (image == NULL)
             break;
-        CHECK(fwrite(sector, 1, sizeof(sector), image) == sizeof(sector));
+        for (unsigned block = 0; block < 4; ++block) {
+            memset(sector, block == 0 ? 0 : 0xFF, sizeof(sector));
+            CHECK(fwrite(sector, 1, sizeof(sector), image) == sizeof(sector));
+        }
         CHECK(fclose(image) == 0);
         CHECK(next_sd_open_image(cards[slot], paths[slot], true, error, sizeof(error)));
     }
@@ -2043,6 +2074,20 @@ static void test_next_sd_slot_persistence(void)
         next_sd_command(&next, 1);
         for (unsigned i = 0; i < 3; ++i) (void)next_machine_read_port(&next, 0xEB);
         check_next_sd_zero_write(&next, 1, 0x05);
+        set_next_sd_crc(&next, true);
+        /* Bad CRC-7 command frames are ignored while checking is enabled. */
+        next_sd_command_bad_crc(&next, 1, 0);
+        for (unsigned i = 0; i < 3; ++i)
+            CHECK(next_machine_read_port(&next, 0xEB) == 0xFF);
+        /* CMD0 clears CRC checking, so the next bad-CRC frame is accepted. */
+        next_sd_command(&next, 0);
+        CHECK(next_machine_read_port(&next, 0xEB) == 0xFF);
+        CHECK(next_machine_read_port(&next, 0xEB) == 0xFF);
+        CHECK(next_machine_read_port(&next, 0xEB) == 0x01);
+        next_sd_command_bad_crc(&next, 1, 0);
+        CHECK(next_machine_read_port(&next, 0xEB) == 0xFF);
+        CHECK(next_machine_read_port(&next, 0xEB) == 0xFF);
+        CHECK(next_machine_read_port(&next, 0xEB) == 0x00);
         set_next_sd_crc(&next, true);
         check_next_sd_zero_write(&next, 1, 0x0B);
         set_next_sd_crc(&next, false);
@@ -2068,6 +2113,17 @@ static void test_next_sd_slot_persistence(void)
         (void)next_machine_read_port(&next, 0xEB);
         (void)next_machine_read_port(&next, 0xEB);
         check_next_sd_zero_write(&next, 1, 0x0B);
+        /* CMD25 multi-block writes use one data response per packet. */
+        next_sd_command_arg32(&next, 25, 512);
+        CHECK(next_machine_read_port(&next, 0xEB) == 0xFF);
+        CHECK(next_machine_read_port(&next, 0xEB) == 0xFF);
+        CHECK(next_machine_read_port(&next, 0xEB) == 0x00);
+        write_next_sd_zero_block(&next, 0xFC, 0, 0x05);
+        write_next_sd_zero_block(&next, 0xFC, 1, 0x0B);
+        next_machine_write_port(&next, 0xEB, 0xFD);
+        CHECK(next_machine_read_port(&next, 0xEB) == 0xFF);
+        CHECK(next_machine_read_port(&next, 0xEB) == 0x00);
+        CHECK(next_machine_read_port(&next, 0xEB) == 0xFF);
     }
     for (unsigned slot = 0; slot < 2; ++slot) {
         next_sd_close(cards[slot]);
@@ -2076,11 +2132,34 @@ static void test_next_sd_slot_persistence(void)
         next_sd_command(&next, 1);
         for (unsigned i = 0; i < 3; ++i) (void)next_machine_read_port(&next, 0xEB);
         check_next_sd_zero_write(&next, 0, 0x0D);
+        next_sd_command_arg32(&next, 25, 512);
+        CHECK(next_machine_read_port(&next, 0xEB) == 0xFF);
+        CHECK(next_machine_read_port(&next, 0xEB) == 0xFF);
+        CHECK(next_machine_read_port(&next, 0xEB) == 0x00);
+        write_next_sd_zero_block(&next, 0xFC, 0, 0x0D);
+        next_machine_write_port(&next, 0xEB, 0xFD);
+        CHECK(next_machine_read_port(&next, 0xEB) == 0xFF);
+        CHECK(next_machine_read_port(&next, 0xEB) == 0x00);
+        CHECK(next_machine_read_port(&next, 0xEB) == 0xFF);
         next_sd_command(&next, 17);
         for (unsigned i = 0; i < 4; ++i) (void)next_machine_read_port(&next, 0xEB);
         CHECK(next_machine_read_port(&next, 0xEB) == 0xFE);
         for (unsigned i = 0; i < sizeof(sector); ++i)
             CHECK(next_machine_read_port(&next, 0xEB) == (uint8_t)(i ^ (slot != 0 ? 0xA5 : 0x5A)));
+        (void)next_machine_read_port(&next, 0xEB);
+        (void)next_machine_read_port(&next, 0xEB);
+        next_sd_command_arg32(&next, 17, 512);
+        for (unsigned i = 0; i < 4; ++i) (void)next_machine_read_port(&next, 0xEB);
+        CHECK(next_machine_read_port(&next, 0xEB) == 0xFE);
+        for (unsigned i = 0; i < sizeof(sector); ++i)
+            CHECK(next_machine_read_port(&next, 0xEB) == 0);
+        (void)next_machine_read_port(&next, 0xEB);
+        (void)next_machine_read_port(&next, 0xEB);
+        next_sd_command_arg32(&next, 17, 1024);
+        for (unsigned i = 0; i < 4; ++i) (void)next_machine_read_port(&next, 0xEB);
+        CHECK(next_machine_read_port(&next, 0xEB) == 0xFE);
+        for (unsigned i = 0; i < sizeof(sector); ++i)
+            CHECK(next_machine_read_port(&next, 0xEB) == 0xFF);
     }
     next_machine_discard(&next);
     for (unsigned slot = 0; slot < 2; ++slot)

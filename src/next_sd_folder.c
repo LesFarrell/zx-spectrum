@@ -279,14 +279,12 @@ static bool next_sd_host_stamp(const wchar_t *path, uint32_t *stamp, bool *missi
    variants that Windows would normalise away). */
 static bool next_sd_entry_name_is_safe(const char *name)
 {
-    size_t length = strlen(name);
-    while (length > 0 && (name[length - 1] == ' ' || name[length - 1] == '.'))
-        --length;
+    const size_t length = strlen(name);
     if (length == 0)
         return false;
-    if (length == 1 && name[0] == '.')
-        return false;
-    if (length == 2 && name[0] == '.' && name[1] == '.')
+    /* Reject trailing dots/spaces outright: Windows normalises them away,
+       so "foo." would alias "foo" inside the export folder. */
+    if (name[length - 1] == ' ' || name[length - 1] == '.')
         return false;
     /* Reserved DOS device names (with any extension) cannot be
        created as files on the host. */
@@ -307,7 +305,7 @@ static bool next_sd_entry_name_is_safe(const char *name)
             }
         }
     }
-    for (size_t i = 0; name[i] != '\0'; ++i)
+    for (size_t i = 0; i < length; ++i)
     {
         const unsigned char ch = (unsigned char)name[i];
         if (ch < 0x20 || ch == '/' || ch == '\\' || ch == ':')

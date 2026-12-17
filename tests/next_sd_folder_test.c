@@ -83,6 +83,50 @@ static bool file_starts_with(const char *path, int chr)
     return got == chr;
 }
 
+/* Patch the terminator after `name` in a single-entry FAT LFN record, adding
+   a trailing character that Windows would strip or treat specially. */
+static bool set_lfn_terminator(const char *path, const char *name,
+                               uint16_t expected, uint16_t replacement)
+{
+    static const size_t offsets[13] = {
+        1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30
+    };
+    const size_t length = strlen(name);
+    if (length >= 13)
+        return false;
+    FILE *file = fopen(path, "r+b");
+    if (file == NULL)
+        return false;
+    uint8_t entry[32];
+    bool patched = false;
+    while (fread(entry, 1, sizeof(entry), file) == sizeof(entry))
+    {
+        if (entry[11] != 0x0F || entry[0] != 0x41)
+            continue;
+        uint16_t chars[13];
+        for (size_t i = 0; i < 13; ++i)
+            chars[i] = (uint16_t)(entry[offsets[i]] |
+                                  ((uint16_t)entry[offsets[i] + 1] << 8));
+        bool match = chars[length] == expected;
+        for (size_t i = 0; i < length && match; ++i)
+            if (chars[i] != (uint8_t)name[i])
+                match = false;
+        for (size_t i = length + 1; i < 13 && match; ++i)
+            if (chars[i] != 0xFFFF)
+                match = false;
+        if (!match)
+            continue;
+        const long position = ftell(file) - (long)sizeof(entry) + (long)offsets[length];
+        const uint8_t bytes[2] = {
+            (uint8_t)replacement, (uint8_t)(replacement >> 8)
+        };
+        patched = fseek(file, position, SEEK_SET) == 0 &&
+                  fwrite(bytes, 1, sizeof(bytes), file) == sizeof(bytes);
+        break;
+    }
+    return fclose(file) == 0 && patched;
+}
+
 int main(void)
 {
     char directory[MAX_PATH], boot[MAX_PATH], folder[MAX_PATH], nested[MAX_PATH], host[MAX_PATH];
@@ -165,6 +209,21 @@ int main(void)
         ok = rename(image, legacy) == 0 && legacy_file == NULL &&
              next_sd_prepare_folder(folder, image, boot, error, sizeof(error)) &&
              fopen(legacy, "rb") == NULL && file_starts_with(host, 'G');
+    }
+    if (ok)
+    {
+        /* Card entries with trailing dots or spaces alias an existing host
+           file on Windows and must be rejected before export overwrites it. */
+        char aliased[MAX_PATH];
+        snprintf(aliased, sizeof(aliased), "%s\\Bad Name.txt", folder);
+        ok = write_host_file(aliased) &&
+             next_sd_prepare_folder(folder, image, boot, error, sizeof(error)) &&
+             set_lfn_terminator(image, "Bad Name.txt", 0, '.') &&
+             !next_sd_prepare_folder(folder, image, boot, error, sizeof(error)) &&
+             set_lfn_terminator(image, "Bad Name.txt", '.', ' ') &&
+             !next_sd_prepare_folder(folder, image, boot, error, sizeof(error)) &&
+             file_starts_with(aliased, 'N');
+        remove(aliased);
     }
     if (!ok)
         fprintf(stderr, "Next SD folder test failed: %s\n", error);
