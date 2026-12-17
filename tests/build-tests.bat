@@ -19,7 +19,7 @@ build\tests\core-tests.exe
 set "RESULT=%ERRORLEVEL%"
 del /q build\tests\core-tests.exe build\tests\test_core.obj build\tests\disk.obj build\tests\file_util.obj build\tests\microdrive.obj build\tests\szx_inflate.obj build\tests\tape.obj build\tests\wd1772.obj build\tests\zip.obj 2>nul
 if not "%RESULT%"=="0" goto :finished
-cl /nologo /std:c11 /W4 /wd4324 /wd4702 /D_CRT_SECURE_NO_WARNINGS /I src /I third_party /I third_party\chips /Fo:build\tests\ /Fe:build\tests\next-wifi-tests.exe tests\test_next_wifi.c src\next_wifi.c ws2_32.lib iphlpapi.lib user32.lib secur32.lib
+cl /nologo /std:c11 /W4 /wd4324 /wd4702 /D_CRT_SECURE_NO_WARNINGS /DNEXT_WIFI_DNS_TEST /I src /I third_party /I third_party\chips /Fo:build\tests\ /Fe:build\tests\next-wifi-tests.exe tests\test_next_wifi.c src\next_wifi.c ws2_32.lib iphlpapi.lib user32.lib secur32.lib
 if errorlevel 1 goto :build_failed
 build\tests\next-wifi-tests.exe
 set "RESULT=%ERRORLEVEL%"

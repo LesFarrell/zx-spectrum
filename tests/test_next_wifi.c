@@ -130,6 +130,42 @@ static SOCKET connect_local(unsigned port)
     return socket_handle;
 }
 
+#ifdef NEXT_WIFI_DNS_TEST
+HANDLE next_wifi_test_started, next_wifi_test_completion, next_wifi_test_released;
+
+static DWORD WINAPI destroy_wifi(void *wifi)
+{
+    next_wifi_destroy(wifi);
+    return 0;
+}
+
+static void test_delayed_dns_completion(void)
+{
+    NextWifi *wifi = next_wifi_create();
+    next_wifi_test_started = CreateEventW(NULL, TRUE, FALSE, NULL);
+    next_wifi_test_released = CreateEventW(NULL, TRUE, FALSE, NULL);
+    CHECK(wifi && next_wifi_test_started && next_wifi_test_released);
+    if (wifi && next_wifi_test_started && next_wifi_test_released) {
+        next_wifi_set_enabled(wifi, true);
+        send_text(wifi, "AT+CIPDOMAIN=\"pending.invalid\"\r\n");
+        CHECK(WaitForSingleObject(next_wifi_test_started, 2000) == WAIT_OBJECT_0);
+        HANDLE thread = CreateThread(NULL, 0, destroy_wifi, wifi, 0, NULL);
+        CHECK(thread && WaitForSingleObject(thread, 2000) == WAIT_OBJECT_0);
+        CHECK(WaitForSingleObject(next_wifi_test_released, 0) == WAIT_TIMEOUT);
+        CHECK(SetEvent(next_wifi_test_completion));
+        if (thread) {
+            CHECK(WaitForSingleObject(thread, 2000) == WAIT_OBJECT_0);
+            CloseHandle(thread);
+            wifi = NULL;
+        }
+        CHECK(WaitForSingleObject(next_wifi_test_released, 2000) == WAIT_OBJECT_0);
+    }
+    if (wifi) next_wifi_destroy(wifi);
+    if (next_wifi_test_started) CloseHandle(next_wifi_test_started);
+    if (next_wifi_test_released) CloseHandle(next_wifi_test_released);
+}
+#endif
+
 int main(void)
 {
     NextWifi *wifi = next_wifi_create();
@@ -541,6 +577,9 @@ int main(void)
         ++failures;
     }
     next_wifi_destroy(wifi);
+#ifdef NEXT_WIFI_DNS_TEST
+    test_delayed_dns_completion();
+#endif
     if (failures == 0)
         printf("All Next ESP8266 Wi-Fi checks passed.\n");
     return failures != 0;

@@ -584,46 +584,104 @@ static bool next_wifi_stopping(const NextWifi *wifi)
     return WaitForSingleObject(wifi->stop_event, 0) == WAIT_OBJECT_0;
 }
 
+typedef struct NextWifiLookup
+{
+    wchar_t name[256];
+    wchar_t service[16];
+    ADDRINFOEXW hints;
+    ADDRINFOEXW *addresses;
+    OVERLAPPED request;
+    PTP_WAIT completion;
+} NextWifiLookup;
+
+static void next_wifi_free_lookup(NextWifiLookup *lookup)
+{
+    if (lookup->completion != NULL)
+        CloseThreadpoolWait(lookup->completion);
+    if (lookup->addresses != NULL)
+        FreeAddrInfoExW(lookup->addresses);
+    if (lookup->request.hEvent != NULL)
+        CloseHandle(lookup->request.hEvent);
+    free(lookup);
+    WSACleanup();
+}
+
+static void CALLBACK next_wifi_finish_cancelled_lookup(PTP_CALLBACK_INSTANCE instance,
+                                                       void *context, PTP_WAIT wait,
+                                                       TP_WAIT_RESULT result)
+{
+    (void)instance;
+    (void)wait;
+    (void)result;
+    next_wifi_free_lookup(context);
+#ifdef NEXT_WIFI_DNS_TEST
+    extern HANDLE next_wifi_test_released;
+    SetEvent(next_wifi_test_released);
+#endif
+}
+
 static ADDRINFOEXW *next_wifi_lookup(NextWifi *wifi, const char *host,
                                     const wchar_t *service, const ADDRINFOEXW *hints)
 {
-    wchar_t name[256];
-    ADDRINFOEXW *addresses = NULL;
-    OVERLAPPED request = {0};
     HANDLE query = NULL;
-    if (!MultiByteToWideChar(CP_ACP, 0, host, -1, name, _countof(name)) ||
-        next_wifi_stopping(wifi))
+    if (next_wifi_stopping(wifi))
         return NULL;
-
-    request.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
-    if (request.hEvent == NULL)
+    NextWifiLookup *lookup = calloc(1, sizeof(*lookup));
+    if (lookup == NULL)
         return NULL;
-
-    int result = GetAddrInfoExW(name, service, NS_ALL, NULL, hints, &addresses,
-                                NULL, &request, NULL, &query);
+    /* Reserve cleanup resources before starting asynchronous I/O. A cancelled
+       query can outlive the Wi-Fi worker and its Winsock reference. */
+    WSADATA data;
+    if (WSAStartup(MAKEWORD(2, 2), &data) != 0)
+    {
+        free(lookup);
+        return NULL;
+    }
+    lookup->completion = CreateThreadpoolWait(next_wifi_finish_cancelled_lookup, lookup, NULL);
+    lookup->hints = *hints;
+    lookup->request.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (lookup->completion == NULL || lookup->request.hEvent == NULL ||
+        !MultiByteToWideChar(CP_ACP, 0, host, -1, lookup->name, _countof(lookup->name)) ||
+        (service != NULL && wcscpy_s(lookup->service, _countof(lookup->service), service) != 0))
+    {
+        next_wifi_free_lookup(lookup);
+        return NULL;
+    }
+    int result;
+#ifdef NEXT_WIFI_DNS_TEST
+    if (strcmp(host, "pending.invalid") == 0)
+    {
+        extern HANDLE next_wifi_test_started, next_wifi_test_completion;
+        next_wifi_test_completion = lookup->request.hEvent;
+        SetEvent(next_wifi_test_started);
+        result = WSA_IO_PENDING;
+    }
+    else
+#endif
+        result = GetAddrInfoExW(lookup->name, service ? lookup->service : NULL, NS_ALL,
+                                NULL, &lookup->hints, &lookup->addresses,
+                                NULL, &lookup->request, NULL, &query);
     if (result == WSA_IO_PENDING)
     {
-        HANDLE events[] = {wifi->stop_event, request.hEvent};
+        HANDLE events[] = {wifi->stop_event, lookup->request.hEvent};
         if (WaitForMultipleObjects(_countof(events), events, FALSE, 5000) != WAIT_OBJECT_0 + 1)
         {
-            GetAddrInfoExCancel(&query);
-            /* Bounded wait: if the resolver ignores the cancel, abandon the
-             * request instead of blocking shutdown forever. */
-            if (WaitForSingleObject(request.hEvent, 5000) != WAIT_OBJECT_0)
-            {
-                CloseHandle(request.hEvent);
-                return NULL;
-            }
+            if (query != NULL)
+                GetAddrInfoExCancel(&query);
+            /* Transfer ownership to a one-shot wait, even if completion
+               raced cancellation and the event is already signalled. */
+            SetThreadpoolWait(lookup->completion, lookup->request.hEvent, NULL);
+            return NULL;
         }
-        result = GetAddrInfoExOverlappedResult(&request);
+        result = GetAddrInfoExOverlappedResult(&lookup->request);
     }
-    CloseHandle(request.hEvent);
-    if (result != 0 || next_wifi_stopping(wifi))
+    ADDRINFOEXW *addresses = NULL;
+    if (result == 0 && !next_wifi_stopping(wifi))
     {
-        if (addresses != NULL)
-            FreeAddrInfoExW(addresses);
-        return NULL;
+        addresses = lookup->addresses;
+        lookup->addresses = NULL;
     }
+    next_wifi_free_lookup(lookup);
     return addresses;
 }
 

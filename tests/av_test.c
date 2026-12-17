@@ -1308,12 +1308,22 @@ static bool next_i2c_send(NextMachine *next, uint8_t value)
     return acknowledged;
 }
 
+static void next_sd_command_arg(NextMachine *next, uint8_t command, uint8_t argument)
+{
+    const uint8_t frame[] = {(uint8_t)(0x40 | command), 0, 0, 0, argument};
+    uint8_t crc = 0;
+    for (unsigned i = 0; i < sizeof(frame); ++i) {
+        next_machine_write_port(next, 0xEB, frame[i]);
+        crc ^= frame[i];
+        for (unsigned bit = 0; bit < 8; ++bit)
+            crc = (uint8_t)((crc << 1) ^ ((crc & 0x80) ? 0x12 : 0));
+    }
+    next_machine_write_port(next, 0xEB, crc | 1);
+}
+
 static void next_sd_command(NextMachine *next, uint8_t command)
 {
-    next_machine_write_port(next, 0xEB, 0x40 | command);
-    for (unsigned i = 0; i < 4; ++i)
-        next_machine_write_port(next, 0xEB, 0);
-    next_machine_write_port(next, 0xEB, command == 0 ? 0x95 : 0xFF);
+    next_sd_command_arg(next, command, 0);
 }
 
 static void test_next_peripheral_ports(void)
@@ -1984,6 +1994,28 @@ static void test_next_audit_regressions(void)
     next_machine_discard(&next);
 }
 
+static void set_next_sd_crc(NextMachine *next, bool enabled)
+{
+    next_sd_command_arg(next, 59, enabled ? 1 : 0);
+    CHECK(next_machine_read_port(next, 0xEB) == 0xFF);
+    CHECK(next_machine_read_port(next, 0xEB) == 0xFF);
+    CHECK(next_machine_read_port(next, 0xEB) == 0);
+}
+
+static void check_next_sd_zero_write(NextMachine *next, uint8_t crc_low, uint8_t expected)
+{
+    next_sd_command(next, 24);
+    for (unsigned i = 0; i < 3; ++i) (void)next_machine_read_port(next, 0xEB);
+    next_machine_write_port(next, 0xEB, 0xFE);
+    /* An all-zero sector has CRC-16 zero. */
+    for (unsigned i = 0; i < 512; ++i) next_machine_write_port(next, 0xEB, 0);
+    next_machine_write_port(next, 0xEB, 0);
+    next_machine_write_port(next, 0xEB, crc_low);
+    CHECK(next_machine_read_port(next, 0xEB) == expected);
+    CHECK(next_machine_read_port(next, 0xEB) == 0);
+    CHECK(next_machine_read_port(next, 0xEB) == 0xFF);
+}
+
 static void test_next_sd_slot_persistence(void)
 {
     static NextMachine next;
@@ -2010,6 +2042,12 @@ static void test_next_sd_slot_persistence(void)
         next_machine_write_port(&next, 0xE7, slot == 0 ? 0xFE : 0xFD);
         next_sd_command(&next, 1);
         for (unsigned i = 0; i < 3; ++i) (void)next_machine_read_port(&next, 0xEB);
+        check_next_sd_zero_write(&next, 1, 0x05);
+        set_next_sd_crc(&next, true);
+        check_next_sd_zero_write(&next, 1, 0x0B);
+        set_next_sd_crc(&next, false);
+        check_next_sd_zero_write(&next, 1, 0x05);
+        set_next_sd_crc(&next, true);
         next_sd_command(&next, 24);
         for (unsigned i = 0; i < 3; ++i) (void)next_machine_read_port(&next, 0xEB);
         next_machine_write_port(&next, 0xEB, 0xFE);
@@ -2027,6 +2065,9 @@ static void test_next_sd_slot_persistence(void)
         next_machine_write_port(&next, 0xEB, (uint8_t)(packet_crc >> 8));
         next_machine_write_port(&next, 0xEB, (uint8_t)packet_crc);
         CHECK(next_machine_read_port(&next, 0xEB) == 0x05);
+        (void)next_machine_read_port(&next, 0xEB);
+        (void)next_machine_read_port(&next, 0xEB);
+        check_next_sd_zero_write(&next, 1, 0x0B);
     }
     for (unsigned slot = 0; slot < 2; ++slot) {
         next_sd_close(cards[slot]);
@@ -2034,6 +2075,7 @@ static void test_next_sd_slot_persistence(void)
         next_machine_write_port(&next, 0xE7, slot == 0 ? 0xFE : 0xFD);
         next_sd_command(&next, 1);
         for (unsigned i = 0; i < 3; ++i) (void)next_machine_read_port(&next, 0xEB);
+        check_next_sd_zero_write(&next, 0, 0x0D);
         next_sd_command(&next, 17);
         for (unsigned i = 0; i < 4; ++i) (void)next_machine_read_port(&next, 0xEB);
         CHECK(next_machine_read_port(&next, 0xEB) == 0xFE);
@@ -2122,6 +2164,11 @@ static void test_next_display_and_irq_registers(void)
     next.cpu.im = 2;
     next_machine_write_nextreg(&next, 0xC0, 1);
     next_machine_write_nextreg(&next, 0x20, 0x80);
+    CHECK(next.raster_pending == 0);
+    next_machine_write_nextreg(&next, 0xC4, 2);
+    next_machine_write_nextreg(&next, 0x20, 0x80);
+    /* Mask further line interrupts while the queued request awaits ACK. */
+    next_machine_write_nextreg(&next, 0xC4, 0);
     next_machine_write_nextreg(&next, 0xC8, 2);
     next_machine_exec_frame(&next);
     CHECK(next.raster_pending == 2);

@@ -260,6 +260,7 @@ static void next_sd_dispatch(NextSdCard *card)
     {
     case 0:
         card->idle = true;
+        card->crc_enabled = false;
         card->multi_read = false;
         next_sd_queue_r1(card, 0x01);
         break;
@@ -490,14 +491,12 @@ void next_sd_write_data(NextSdCard *card, uint8_t value)
         }
         if (card->write_length == sizeof(card->write_buffer))
         {
-            /* Verify the packet CRC-16 before committing the block;
-               a bad CRC is rejected with data-response 0x0D. */
-            const uint16_t packet_crc = next_sd_crc16(card->write_buffer + 1,
-                                                      NEXT_SD_BLOCK_SIZE);
+            /* SPI hosts may send dummy CRC bytes until CMD59 enables checking. */
             const uint16_t received_crc =
                 (uint16_t)(((uint16_t)card->write_buffer[NEXT_SD_BLOCK_SIZE + 1] << 8) |
                            card->write_buffer[NEXT_SD_BLOCK_SIZE + 2]);
-            const bool crc_ok = packet_crc == received_crc;
+            const bool crc_ok = !card->crc_enabled ||
+                next_sd_crc16(card->write_buffer + 1, NEXT_SD_BLOCK_SIZE) == received_crc;
             const bool written = crc_ok && next_sd_write_block(card, card->write_lba,
                                                      card->write_buffer + 1);
             card->write_length = 0;
@@ -521,9 +520,8 @@ void next_sd_write_data(NextSdCard *card, uint8_t value)
             {
                 card->write_pending = false;
             }
-            /* SD data-response tokens: 0x05 accepted, 0x0D CRC error,
-               0x0C generic write error (0x0B is not a valid token). */
-            next_sd_queue_byte(card, !crc_ok ? 0x0D : written ? 0x05 : 0x0C);
+            /* Data response: accepted, write error, or CRC error. */
+            next_sd_queue_byte(card, written ? 0x05 : crc_ok ? 0x0D : 0x0B);
             next_sd_queue_byte(card, 0x00);
             next_sd_queue_byte(card, 0xFF);
         }
