@@ -607,7 +607,13 @@ static ADDRINFOEXW *next_wifi_lookup(NextWifi *wifi, const char *host,
         if (WaitForMultipleObjects(_countof(events), events, FALSE, 5000) != WAIT_OBJECT_0 + 1)
         {
             GetAddrInfoExCancel(&query);
-            WaitForSingleObject(request.hEvent, INFINITE);
+            /* Bounded wait: if the resolver ignores the cancel, abandon the
+             * request instead of blocking shutdown forever. */
+            if (WaitForSingleObject(request.hEvent, 5000) != WAIT_OBJECT_0)
+            {
+                CloseHandle(request.hEvent);
+                return NULL;
+            }
         }
         result = GetAddrInfoExOverlappedResult(&request);
     }
@@ -1240,7 +1246,13 @@ static int next_wifi_recv_socket(NextWifi *wifi, NextWifiConnection *connection,
                 return 0;
         }
         if (tls->input_size == sizeof(tls->input))
-            return 0;
+        {
+            /* A TLS record that never completes within the input window is
+               an error, not a clean EOF: report it as a connection reset so
+               callers close the connection instead of treating it as EOF. */
+            WSASetLastError(WSAECONNRESET);
+            return SOCKET_ERROR;
+        }
         const int received = recv(connection->socket, (char *)tls->input + tls->input_size,
                                   (int)(sizeof(tls->input) - tls->input_size), 0);
         if (received <= 0)
@@ -1468,6 +1480,13 @@ static void next_wifi_begin_send(NextWifi *wifi, const char *arguments, bool exp
         length > NEXT_WIFI_MAX_SEND || !wifi->connections[id].active)
     {
         next_wifi_queue_text(wifi, "ERROR\r\n");
+        return;
+    }
+    if (wifi->send_payload != NULL)
+    {
+        /* A previous send has not finished; overwriting send_payload would
+           leak it and silently drop the pending data. */
+        next_wifi_queue_text(wifi, "busy p...\r\n");
         return;
     }
     /* Optional UDP remote override: ,<host>,<port> after the length. */
@@ -3770,10 +3789,21 @@ static bool next_wifi_handle_connection_command(NextWifi *wifi,
         next_wifi_starts_with(command, "AT+CIPCLOSE="))
     {
         int id = 0;
-        if (wifi->multiplex &&
-            (!next_wifi_starts_with(command, "AT+CIPCLOSE=") ||
-             sscanf(command + strlen("AT+CIPCLOSE="), "%d", &id) != 1))
+        const bool has_id = next_wifi_starts_with(command, "AT+CIPCLOSE=");
+        if (has_id &&
+            sscanf(command + strlen("AT+CIPCLOSE="), "%d", &id) != 1)
         {
+            next_wifi_queue_text(wifi, "ERROR\r\n");
+        }
+        else if (!has_id && wifi->multiplex)
+        {
+            /* Multiplex mode always requires an explicit connection id. */
+            next_wifi_queue_text(wifi, "ERROR\r\n");
+        }
+        else if (!wifi->multiplex && has_id && id != 0)
+        {
+            /* Non-multiplex mode has only connection 0; reject other ids
+               instead of silently closing connection 0. */
             next_wifi_queue_text(wifi, "ERROR\r\n");
         }
         else if (id >= 0 && id < NEXT_WIFI_MAX_CONNECTIONS &&
@@ -3884,7 +3914,9 @@ static bool next_wifi_handle_connection_command(NextWifi *wifi,
     }
     if (strcmp(command, "AT+CIPSTATE?") == 0)
     {
-        char response[192];
+        /* Sized for two 256-byte host fields plus framing, so a long
+           hostname cannot truncate the line and wedge the AT parser. */
+        char response[640];
         for (unsigned i = 0; i < NEXT_WIFI_MAX_CONNECTIONS; ++i)
         {
             const NextWifiConnection *connection = &wifi->connections[i];

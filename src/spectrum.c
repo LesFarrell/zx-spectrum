@@ -1178,19 +1178,34 @@ bool spectrum_load_roms(
 
     if (rom_path_b != NULL)
     {
-        size_t second_size = 0;
-        if (!spectrum_load_file_exact(rom_path_b, spec->rom[1], sizeof(spec->rom[1]), &second_size))
+        if (spec->model == SPECTRUM_MODEL_PLUS2A ||
+            spec->model == SPECTRUM_MODEL_PLUS3)
         {
-            snprintf(error_buffer, error_buffer_size, "Could not load ROM file: %s", rom_path_b);
+            snprintf(error_buffer, error_buffer_size,
+                     "+2A/+3 mode uses one combined 64 KB ROM; no second ROM file.");
             return false;
         }
-        if (second_size != 0x4000)
+        if (spec->rom_loaded[1])
         {
-            snprintf(error_buffer, error_buffer_size, "Second ROM must be exactly 16 KB: %s", rom_path_b);
-            return false;
+            /* A combined 32 KB file already filled both banks; ignore the
+               redundant second path instead of corrupting rom[1]. */
         }
-        spec->rom_loaded[1] = true;
-        spec->rom48_index = 1;
+        else
+        {
+            size_t second_size = 0;
+            if (!spectrum_load_file_exact(rom_path_b, spec->rom[1], sizeof(spec->rom[1]), &second_size))
+            {
+                snprintf(error_buffer, error_buffer_size, "Could not load ROM file: %s", rom_path_b);
+                return false;
+            }
+            if (second_size != 0x4000)
+            {
+                snprintf(error_buffer, error_buffer_size, "Second ROM must be exactly 16 KB: %s", rom_path_b);
+                return false;
+            }
+            spec->rom_loaded[1] = true;
+            spec->rom48_index = 1;
+        }
     }
 
     if ((spec->model == SPECTRUM_MODEL_128K ||
@@ -2295,7 +2310,14 @@ bool spectrum_save_snapshot_szx_file(
     *copy = *spec;
     zx_t *view = &copy->machine;
     memset(view, 0, sizeof(*view));
-    zx_load_snapshot(view, version, saved);
+    if (!zx_load_snapshot(view, version, saved))
+    {
+        free(data);
+        _aligned_free(saved);
+        _aligned_free(copy);
+        snprintf(error_buffer, error_buffer_size, "Failed to rebuild the Z80 snapshot view.");
+        return false;
+    }
     view->plusd_rom = copy->plusd_rom;
     view->disciple_rom = copy->disciple_rom;
     view->beta_rom = copy->beta_rom;
@@ -2884,6 +2906,14 @@ bool spectrum_load_snapshot_szx_data(
          (!state.has_if1_rom && !spec->interface1_rom_loaded)))
     {
         snprintf(error_buffer, error_buffer_size, "This SZX needs Interface 1 and an 8 KB Interface 1 ROM.");
+        spectrum_discard_szx_state(&state);
+        return false;
+    }
+    if (state.has_uspeech && !spec->uspeech_rom_loaded)
+    {
+        /* Same guard as Interface 1: paging in a µSpeech ROM that was never
+           loaded overlays 0000h-0FFFh with zeros and destroys the vectors. */
+        snprintf(error_buffer, error_buffer_size, "This SZX needs µSpeech and a 2 KB µSpeech ROM.");
         spectrum_discard_szx_state(&state);
         return false;
     }

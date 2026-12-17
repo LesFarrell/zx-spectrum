@@ -814,7 +814,7 @@ static bool dsk_load_udi_standard(
     const uint32_t extended_size = dsk_read_u32(image->data + 12);
     const size_t track_count = (size_t)cylinders * sides;
     const size_t normalized_size = track_count * MGT_TRACK_SIZE;
-    size_t offset = 16u + extended_size;
+    size_t offset = 16 + (size_t)extended_size;
     uint8_t *normalized;
 
     if (cylinders != 80 || sides != 2 || offset > image->data_size) {
@@ -860,8 +860,12 @@ static bool dsk_load_udi_standard(
             return false;
         }
         cursor = 0;
+        size_t consumed = 0;
         while (cursor + 8u < raw_size) {
-            if (raw[cursor] == 0xFE && cursor + 5u < raw_size) {
+            /* Skip candidate IDAMs inside already-copied sector data: a
+               0xFE byte in payload would otherwise masquerade as an IDAM
+               and overwrite or fabricate a sector. */
+            if (cursor >= consumed && raw[cursor] == 0xFE && cursor + 5u < raw_size) {
                 const uint8_t sector = raw[cursor + 3];
                 const uint8_t size_code = raw[cursor + 4];
                 const uint32_t sector_size = dsk_size_from_code(size_code);
@@ -874,6 +878,7 @@ static bool dsk_load_udi_standard(
                     const size_t destination = (track_index * MGT_TRACK_SIZE) +
                         ((size_t)(sector - 1u) * 512u);
                     memcpy(normalized + destination, raw + data_mark + 1u, sector_size);
+                    consumed = data_mark + 1u + sector_size;
                 }
             }
             ++cursor;

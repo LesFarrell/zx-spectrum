@@ -486,23 +486,16 @@ static void app_debug_decode_instruction_partial(
                 const int8_t cb_disp = (int8_t)app_debug_mem_rd(app, (uint16_t)(addr + 2));
                 const uint8_t cb_x = cb_op >> 6;
                 const uint8_t cb_bit = (cb_op >> 3) & 7;
-                const uint8_t cb_reg = cb_op & 7;
                 *instruction_length = 4;
                 if (cb_x == 0) {
-                    if (cb_reg == 6) {
-                        snprintf(out, out_size, "%s (%s%+d)", cb_rot[cb_bit], index_reg, (int)cb_disp);
-                    } else {
-                        snprintf(out, out_size, "%s (%s%+d),%s", cb_rot[cb_bit], index_reg, (int)cb_disp, reg8[cb_reg]);
-                    }
+                    /* The emulator core always performs DD/FD CB as a memory
+                     * op on (IX+d)/(IY+d), so never print a register suffix. */
+                    snprintf(out, out_size, "%s (%s%+d)", cb_rot[cb_bit], index_reg, (int)cb_disp);
                 } else if (cb_x == 1) {
                     snprintf(out, out_size, "BIT %u,(%s%+d)", cb_bit, index_reg, (int)cb_disp);
                 } else {
                     const char *cb_name = (cb_x == 1) ? "BIT" : (cb_x == 2) ? "RES" : "SET";
-                    if (cb_reg == 6) {
-                        snprintf(out, out_size, "%s %u,(%s%+d)", cb_name, cb_bit, index_reg, (int)cb_disp);
-                    } else {
-                        snprintf(out, out_size, "%s %u,(%s%+d),%s", cb_name, cb_bit, index_reg, (int)cb_disp, reg8[cb_reg]);
-                    }
+                    snprintf(out, out_size, "%s %u,(%s%+d)", cb_name, cb_bit, index_reg, (int)cb_disp);
                 }
                 return;
             }

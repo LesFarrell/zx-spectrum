@@ -117,7 +117,8 @@ static FRESULT next_sd_import_folder(const wchar_t *folder, const char *destinat
 {
     wchar_t search[MAX_PATH];
     WIN32_FIND_DATAW entry;
-    if (swprintf(search, _countof(search), L"%ls\\*", folder) < 0)
+    const int search_len = swprintf(search, _countof(search), L"%ls\\*", folder);
+    if (search_len < 0 || (size_t)search_len >= _countof(search))
         return FR_INVALID_NAME;
     HANDLE find = FindFirstFileW(search, &entry);
     if (find == INVALID_HANDLE_VALUE)
@@ -132,7 +133,8 @@ static FRESULT next_sd_import_folder(const wchar_t *folder, const char *destinat
         wchar_t source[MAX_PATH];
         char target[MAX_PATH * 4];
         char name[MAX_PATH * 4];
-        if (swprintf(source, _countof(source), L"%ls\\%ls", folder, entry.cFileName) < 0 ||
+        const int source_len = swprintf(source, _countof(source), L"%ls\\%ls", folder, entry.cFileName);
+        if (source_len < 0 || (size_t)source_len >= _countof(source) ||
             !WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, entry.cFileName, -1,
                                 name, sizeof(name), NULL, NULL))
         {
@@ -421,10 +423,11 @@ static FRESULT next_sd_export_tree(const char *fat_directory, const wchar_t *hos
                 break;
             }
             const int fat_length = snprintf(fat_path, sizeof(fat_path), "%s/%s", fat_directory, entry.fname);
+            const int host_path_len = swprintf(host_path, _countof(host_path), L"%ls\\%ls", host_directory, host_name);
             if (fat_length < 0 || (size_t)fat_length >= sizeof(fat_path) ||
                 !MultiByteToWideChar(CP_UTF8, 0, entry.fname, -1,
                                      host_name, _countof(host_name)) ||
-                swprintf(host_path, _countof(host_path), L"%ls\\%ls", host_directory, host_name) < 0)
+                host_path_len < 0 || (size_t)host_path_len >= _countof(host_path))
             {
                 result = FR_INVALID_NAME;
                 break;

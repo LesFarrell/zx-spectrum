@@ -5000,7 +5000,8 @@ bool next_machine_load_nex_data(
         next_set_error(error_buffer, error_buffer_size, "Unsupported NEX version.");
         return false;
     }
-    if (data[8] > 1 || data[9] > NEXT_NEX_BANK_COUNT)
+    if (data[8] > 1 || data[9] > NEXT_NEX_BANK_COUNT ||
+        data[139] >= NEXT_NEX_BANK_COUNT)
     {
         next_set_error(error_buffer, error_buffer_size, "Invalid NEX memory requirements.");
         return false;

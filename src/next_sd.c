@@ -491,7 +491,7 @@ void next_sd_write_data(NextSdCard *card, uint8_t value)
         if (card->write_length == sizeof(card->write_buffer))
         {
             /* Verify the packet CRC-16 before committing the block;
-               a bad CRC is rejected with data-response 0x0B. */
+               a bad CRC is rejected with data-response 0x0D. */
             const uint16_t packet_crc = next_sd_crc16(card->write_buffer + 1,
                                                       NEXT_SD_BLOCK_SIZE);
             const uint16_t received_crc =
@@ -503,15 +503,27 @@ void next_sd_write_data(NextSdCard *card, uint8_t value)
             card->write_length = 0;
             if (card->write_multi)
             {
-                /* CMD25 keeps accepting packets until the stop-tran token. */
-                ++card->write_lba;
-                next_sd_clear_response(card);
+                /* CMD25 keeps accepting packets until the stop-tran token.
+                   Stop the stream once the LBA runs past the end of the
+                   image instead of silently failing every later block. */
+                if (!next_sd_block_in_range(card, card->write_lba + 1))
+                {
+                    card->write_pending = false;
+                    card->write_multi = false;
+                }
+                else
+                {
+                    ++card->write_lba;
+                    next_sd_clear_response(card);
+                }
             }
             else
             {
                 card->write_pending = false;
             }
-            next_sd_queue_byte(card, written ? 0x05 : crc_ok ? 0x0D : 0x0B);
+            /* SD data-response tokens: 0x05 accepted, 0x0D CRC error,
+               0x0C generic write error (0x0B is not a valid token). */
+            next_sd_queue_byte(card, !crc_ok ? 0x0D : written ? 0x05 : 0x0C);
             next_sd_queue_byte(card, 0x00);
             next_sd_queue_byte(card, 0xFF);
         }

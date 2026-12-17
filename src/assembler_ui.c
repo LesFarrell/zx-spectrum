@@ -1696,7 +1696,14 @@ static bool app_assembler_export_tap(HWND hwnd, AppState *app, char *status_buff
         if (dot != NULL && (slash == NULL || dot > slash)) {
             *dot = '\0';
         }
-        snprintf(path + strlen(path), sizeof(path) - strlen(path), ".tap");
+        const size_t base_length = strlen(path);
+        if (base_length + 5 > sizeof(path)) {
+            /* The ".tap" suffix will not fit; fall back to the default
+               name instead of exporting with a broken extension. */
+            snprintf(path, sizeof(path), "program.tap");
+        } else {
+            memcpy(path + base_length, ".tap", 5);
+        }
     } else {
         snprintf(path, sizeof(path), "program.tap");
     }
