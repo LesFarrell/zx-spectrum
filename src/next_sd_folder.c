@@ -423,11 +423,17 @@ static FRESULT next_sd_export_tree(const char *fat_directory, const wchar_t *hos
                 break;
             }
             const int fat_length = snprintf(fat_path, sizeof(fat_path), "%s/%s", fat_directory, entry.fname);
-            const int host_path_len = swprintf(host_path, _countof(host_path), L"%ls\\%ls", host_directory, host_name);
             if (fat_length < 0 || (size_t)fat_length >= sizeof(fat_path) ||
                 !MultiByteToWideChar(CP_UTF8, 0, entry.fname, -1,
-                                     host_name, _countof(host_name)) ||
-                host_path_len < 0 || (size_t)host_path_len >= _countof(host_path))
+                                     host_name, _countof(host_name)))
+            {
+                result = FR_INVALID_NAME;
+                break;
+            }
+            /* host_path must be built after host_name is converted, or it
+               joins the directory with stale stack contents. */
+            const int host_path_len = swprintf(host_path, _countof(host_path), L"%ls\\%ls", host_directory, host_name);
+            if (host_path_len < 0 || (size_t)host_path_len >= _countof(host_path))
             {
                 result = FR_INVALID_NAME;
                 break;
