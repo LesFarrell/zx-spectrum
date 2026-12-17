@@ -60,6 +60,40 @@ DRESULT disk_ioctl(BYTE drive, BYTE command, void *buffer)
     return !next_sd_import_writable || fflush(next_sd_import_image) == 0 ? RES_OK : RES_ERROR;
 }
 
+/* OneDrive Files On-Demand marks synced files and folders as cloud reparse
+   points. They stay at their normal path, so allow them while still
+   rejecting junctions and symlinks that could redirect outside the folder. */
+static bool next_sd_reparse_is_cloud(DWORD tag)
+{
+    return (tag & ~(DWORD)IO_REPARSE_TAG_CLOUD_MASK) == (DWORD)IO_REPARSE_TAG_CLOUD;
+}
+
+static bool next_sd_path_is_link(const wchar_t *path)
+{
+    const DWORD attributes = GetFileAttributesW(path);
+    if (attributes == INVALID_FILE_ATTRIBUTES ||
+        (attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0)
+        return false;
+    wchar_t trimmed[MAX_PATH];
+    const wchar_t *query = path;
+    const size_t length = wcslen(path);
+    if (length > 0 && (path[length - 1] == L'\\' || path[length - 1] == L'/') &&
+        length < _countof(trimmed))
+    {
+        wcsncpy(trimmed, path, length);
+        trimmed[length - 1] = L'\0';
+        if (trimmed[0] != L'\0' && trimmed[wcslen(trimmed) - 1] != L':')
+            query = trimmed;
+    }
+    WIN32_FIND_DATAW entry;
+    const HANDLE find = FindFirstFileW(query, &entry);
+    if (find == INVALID_HANDLE_VALUE)
+        return true;
+    const DWORD tag = entry.dwReserved0;
+    FindClose(find);
+    return !next_sd_reparse_is_cloud(tag);
+}
+
 static FRESULT next_sd_copy_host_file(const wchar_t *source, const char *target, const FILINFO *stamp)
 {
     /* Copy to a staging name first and rename over the destination;
@@ -127,7 +161,8 @@ static FRESULT next_sd_import_folder(const wchar_t *folder, const char *destinat
     do
     {
         if (wcscmp(entry.cFileName, L".") == 0 || wcscmp(entry.cFileName, L"..") == 0 ||
-            (entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+            ((entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 &&
+             !next_sd_reparse_is_cloud(entry.dwReserved0)))
             continue;
 
         wchar_t source[MAX_PATH];
@@ -455,9 +490,7 @@ static FRESULT next_sd_export_tree(const char *fat_directory, const wchar_t *hos
             }
             if ((entry.fattrib & AM_DIR) != 0)
             {
-                const DWORD host_attrs = GetFileAttributesW(host_path);
-                if (host_attrs != INVALID_FILE_ATTRIBUTES &&
-                    (host_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+                if (next_sd_path_is_link(host_path))
                 {
                     /* A junction planted inside the sdcard folder must
                        not redirect the export outside it (the textual
@@ -483,9 +516,7 @@ static FRESULT next_sd_export_tree(const char *fat_directory, const wchar_t *hos
             }
             else
             {
-                const DWORD host_attrs = GetFileAttributesW(host_path);
-                if (host_attrs != INVALID_FILE_ATTRIBUTES &&
-                    (host_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+                if (next_sd_path_is_link(host_path))
                 {
                     /* A file link planted at the export destination must
                        not redirect the write outside the sdcard folder,
@@ -582,9 +613,9 @@ bool next_sd_prepare_folder(
     }
     const DWORD folder_attributes = GetFileAttributesW(folder);
     if (folder_attributes == INVALID_FILE_ATTRIBUTES || !(folder_attributes & FILE_ATTRIBUTE_DIRECTORY) ||
-        (folder_attributes & FILE_ATTRIBUTE_REPARSE_POINT))
+        next_sd_path_is_link(folder))
     {
-        snprintf(error, error_size, "The sdcard path must be a local folder beside the emulator.");
+        snprintf(error, error_size, "The sdcard path must be a folder beside the emulator, not a link.");
         return false;
     }
 
