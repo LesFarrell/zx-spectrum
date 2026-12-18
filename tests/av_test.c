@@ -1500,6 +1500,37 @@ static void test_next_nmi_button(void)
     next_machine_discard(&next);
 }
 
+static void test_next_divmmc_automap_ram(void)
+{
+    static NextMachine next;
+    char error[256];
+    if (!next_machine_init(&next, error, sizeof(error))) {
+        CHECK(false);
+        return;
+    }
+    for (unsigned mode = 0; mode < 3; ++mode) {
+        next_machine_reset(&next);
+        next.config_mode = false;
+        next.rom_loaded = true;
+        next.rom_bank = 3;
+        next_machine_write_nextreg(&next, 0x50, mode == 1 ? 0xFF : 2);
+        next_machine_write_nextreg(&next, 0x0A, 0x10);
+        next_machine_write_nextreg(&next, 0xB8, 2);
+        next_machine_write_nextreg(&next, 0xB9, mode == 2 ? 2 : 0);
+        next_machine_write_nextreg(&next, 0xBA, 0);
+        /* Delayed entry at $0008. HALT on either side of the mapping. */
+        next.ram[2 * NEXT_MMU_SLOT_SIZE + 8] = 0;
+        next.ram[2 * NEXT_MMU_SLOT_SIZE + 9] = 0x76;
+        next.rom[3 * NEXT_NEX_BANK_SIZE + 8] = 0;
+        next.rom[3 * NEXT_NEX_BANK_SIZE + 9] = 0x76;
+        next.divmmc_rom[9] = 0x76;
+        next.cpu_pins = z80_prefetch(&next.cpu, 8);
+        next_machine_exec_frame(&next);
+        CHECK(next.divmmc_automap == (mode != 0));
+    }
+    next_machine_discard(&next);
+}
+
 static void test_next_divmmc_automap_exit(void)
 {
     static NextMachine next;
@@ -2588,6 +2619,7 @@ int main(void)
     test_next_reset_and_restore_guards();
     test_next_peripheral_ports();
     test_next_nmi_button();
+    test_next_divmmc_automap_ram();
     test_next_divmmc_automap_exit();
     test_next_input_ports();
     test_next_ctc();

@@ -3666,7 +3666,10 @@ static NEXT_FORCE_INLINE uint64_t next_machine_tick_inline(NextMachine *machine)
         (machine->nextregs[0x0A] & 0x10) != 0)
     {
         const uint16_t address = Z80_GET_ADDR(pins);
-        const bool rom3_eligible = !machine->config_mode && machine->rom_bank == 3;
+        /* A selected ROM bank can be hidden by an 8K RAM mapping.
+           NR $B9 unconditional entries still apply in that case. */
+        const bool rom3_eligible = address < 0x4000 && !machine->config_mode &&
+                                   machine->rom_bank == 3 && machine->mmu[address >> 13] == 0xFF;
 
         if (machine->divmmc_automap_pending)
         {
