@@ -637,8 +637,40 @@ static void test_debugger_options(void)
     CHECK(!test_app.debug.step_out_return_valid);
 }
 
+static void test_startup_media(void)
+{
+    static const char *const extensions[] = {
+        "NEX", "SNX", "NSTATE", "ZIP", "TAP", "TZX", "PZX", "MDR", "RMD",
+        "DSK", "MGT", "IMG", "D40", "D80", "TRD", "SCL", "SAD", "SDF",
+        "OPD", "OPU", "FDI", "UDI", "TD0", "SCR", "Z80", "SNA", "SZX"
+    };
+    /* Exercise the shared dispatcher without starting asynchronous workers
+       or reading a real file. A question mark is invalid in Windows paths. */
+    test_app.tape_load_in_progress = true;
+    for (size_t i = 0; i < _countof(extensions); ++i)
+    {
+        char path[MAX_PATH], error[256] = {0};
+        char *args[] = {"zx-spectrum.exe", path};
+        const char *rom_a, *rom_b, *media, *disk2;
+        SpectrumModel model;
+        bool explicit_model, disciple, explicit_disciple;
+        snprintf(path, sizeof(path), "C:\\Test Folder\\missing?.%s", extensions[i]);
+        CHECK(app_parse_args(2, args, &model, &explicit_model, &rom_a, &rom_b,
+                             &media, &disk2, &disciple, &explicit_disciple));
+        CHECK(media == path && !rom_a && !rom_b && !disk2);
+        CHECK(!app_load_media_path(NULL, &test_app, path, false, error, sizeof(error)));
+        if (!error[0] || strstr(error, "Unsupported file type"))
+        {
+            fprintf(stderr, "Unexpected startup result for %s: %s\n", path, error);
+            ++failures;
+        }
+    }
+    test_app.tape_load_in_progress = false;
+}
+
 int main(void)
 {
+    test_startup_media();
     test_assembler();
     test_debugger_numbers();
     test_debugger_expressions();
@@ -647,6 +679,6 @@ int main(void)
     test_debugger_options();
     test_debugger_tracking();
     if (failures == 0)
-        puts("Assembler and debugger checks passed.");
+        puts("Startup media, assembler and debugger checks passed.");
     return failures != 0;
 }

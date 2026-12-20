@@ -4440,17 +4440,34 @@ static bool app_load_zip_file(
     return loaded;
 }
 
-static bool app_bundled_nex_sd_path(
+static bool app_next_program_sd_path(
     const char *host_path, char *sd_path, size_t sd_path_size)
 {
+    char absolute[MAX_PATH];
+    char directory[MAX_PATH];
+    DWORD length = GetFullPathNameA(host_path, MAX_PATH, absolute, NULL);
     const char *relative = NULL;
     const char *file_name = strrchr(host_path, '\\');
     size_t output = 0;
 
+    /* Explorer can start us in the game's directory. Match the actual
+       folder card beside the executable, including apps and demos. */
+    if (length > 0 && length < MAX_PATH &&
+        app_get_module_file_name(directory, sizeof(directory)) &&
+        app_parent_dir(directory))
+    {
+        size_t base = strlen(directory);
+        if (_strnicmp(absolute, directory, base) == 0 &&
+            _strnicmp(absolute + base, "\\sdcard\\", 8) == 0)
+        {
+            relative = absolute + base + 8;
+        }
+    }
+
     if (file_name == NULL)
         file_name = strrchr(host_path, '/');
     file_name = file_name != NULL ? file_name + 1 : host_path;
-    if (_stricmp(file_name, "pogie2.snx") == 0)
+    if (relative == NULL && _stricmp(file_name, "pogie2.snx") == 0)
     {
         const char *pogie_path = "/games/next/pogie/pogie2.snx";
         if (strlen(pogie_path) + 1 > sd_path_size)
@@ -4459,19 +4476,20 @@ static bool app_bundled_nex_sd_path(
         return true;
     }
 
-    for (const char *scan = host_path; *scan != '\0'; ++scan)
+    /* Also support the original extracted games collection. */
+    for (const char *scan = host_path; relative == NULL && *scan != '\0'; ++scan)
     {
         if (_strnicmp(scan, "nex-corpus", 10) == 0)
         {
             relative = scan + 10;
+            while (*relative == '\\' || *relative == '/')
+                ++relative;
+            if (_strnicmp(relative, "games", 5) != 0)
+                return false;
             break;
         }
     }
     if (relative == NULL)
-        return false;
-    while (*relative == '\\' || *relative == '/')
-        ++relative;
-    if (_strnicmp(relative, "games", 5) != 0)
         return false;
     if (sd_path_size < 2)
         return false;
@@ -4637,7 +4655,8 @@ static bool app_load_media_path(
                 return false;
             }
             if (data_size == 27 + 3 * 0x4000 && data[25] <= 2 &&
-                app_bundled_nex_sd_path(path, sd_path, sizeof(sd_path)) &&
+                !app->next_sd_override &&
+                app_next_program_sd_path(path, sd_path, sizeof(sd_path)) &&
                 app_start_bundled_snx(hwnd, app, path, sd_path, data, data_size,
                                       error_buffer, error_buffer_size))
                 return true;
@@ -4646,7 +4665,8 @@ static bool app_load_media_path(
             free(data);
             return loaded;
         }
-        if (app_bundled_nex_sd_path(path, sd_path, sizeof(sd_path)))
+        if (!app->next_sd_override &&
+            app_next_program_sd_path(path, sd_path, sizeof(sd_path)))
         {
             return app_start_bundled_nex(
                 hwnd, app, path, sd_path, error_buffer, error_buffer_size);
