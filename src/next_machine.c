@@ -1091,7 +1091,8 @@ static bool next_nex_version(const uint8_t *header, NextNexVersion *version)
         *version = NEXT_NEX_VERSION_1_0;
     else if (memcmp(header + 4, "V1.1", 4) == 0)
         *version = NEXT_NEX_VERSION_1_1;
-    else if (memcmp(header + 4, "V1.2", 4) == 0)
+    else if (memcmp(header + 4, "V1.2", 4) == 0 ||
+             memcmp(header + 4, "V1R2", 4) == 0) /* Jumping Jim */
         *version = NEXT_NEX_VERSION_1_2;
     else if (memcmp(header + 4, "V1.3", 4) == 0)
         *version = NEXT_NEX_VERSION_1_3;

@@ -146,7 +146,41 @@ static FRESULT next_sd_copy_host_file(const wchar_t *source, const char *target,
     return result;
 }
 
+/* A NEX may be opened from Downloads or the desktop. Never mirror the
+   whole parent directory to the guest. */
+static bool next_sd_game_asset(const WIN32_FIND_DATAW *entry, bool nested)
+{
+    static const wchar_t *const folders[] = {
+        L"assets", L"gfx", L"music", L"audio", L"data", L"levels", L"common",
+        L"bin", L"pal", L"spr", L"txt", L"maps", L"sound", L"sfx", L"res"
+    };
+    static const wchar_t *const extensions[] = {
+        L".bin", L".dat", L".scr", L".nxi", L".nxa", L".nxp", L".spr", L".pal",
+        L".map", L".til", L".pcm", L".pt3", L".afb", L".raw", L".idx", L".prg",
+        L".mag", L".sav", L".npl", L".ntf", L".wpl", L".rgb"
+    };
+    const wchar_t *name = entry->cFileName;
+    if (entry->dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM))
+        return false;
+    if (entry->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+    {
+        for (size_t i = 0; i < _countof(folders); ++i)
+            if (_wcsicmp(name, folders[i]) == 0)
+                return true;
+        return nested || (_wcsnicmp(name, L"level", 5) == 0 &&
+                          name[5] && wcsspn(name + 5, L"0123456789") == wcslen(name + 5));
+    }
+    const wchar_t *ext = wcsrchr(name, L'.');
+    if (!ext)
+        return false;
+    for (size_t i = 0; i < _countof(extensions); ++i)
+        if (_wcsicmp(ext, extensions[i]) == 0)
+            return true;
+    return nested && _wcsicmp(ext, L".txt") == 0;
+}
+
 static FRESULT next_sd_import_folder(const wchar_t *folder, const char *destination,
+                                    bool game_only, bool nested,
                                     bool write, bool *changed, char *error, size_t error_size)
 {
     wchar_t search[MAX_PATH];
@@ -165,6 +199,8 @@ static FRESULT next_sd_import_folder(const wchar_t *folder, const char *destinat
              !next_sd_reparse_is_cloud(entry.dwReserved0)))
             continue;
 
+        if (game_only && !next_sd_game_asset(&entry, nested))
+            continue;
         wchar_t source[MAX_PATH];
         char target[MAX_PATH * 4];
         char name[MAX_PATH * 4];
@@ -200,7 +236,8 @@ static FRESULT next_sd_import_folder(const wchar_t *folder, const char *destinat
                 result = f_mkdir(target);
             }
             if (result == FR_OK)
-                result = next_sd_import_folder(source, target, write, changed, error, error_size);
+                result = next_sd_import_folder(source, target, game_only, true,
+                                               write, changed, error, error_size);
         }
         else
         {
@@ -234,6 +271,7 @@ static FRESULT next_sd_import_folder(const wchar_t *folder, const char *destinat
 }
 
 static bool next_sd_sync_folder(const wchar_t *image, const wchar_t *folder, bool write, bool *changed,
+                                const wchar_t *program, const char *destination,
                                 char *error, size_t error_size)
 {
     FATFS filesystem;
@@ -248,14 +286,67 @@ static bool next_sd_sync_folder(const wchar_t *image, const wchar_t *folder, boo
     next_sd_import_sectors = size > 0 ? (uint64_t)size / NEXT_SD_BLOCK_SIZE : 0;
     FRESULT result = size > 0 && size % NEXT_SD_BLOCK_SIZE == 0
         ? f_mount(&filesystem, "0:", 1) : FR_DISK_ERR;
+    if (result == FR_OK && program)
+    {
+        result = f_mkdir(destination);
+        if (result == FR_EXIST)
+            result = FR_OK;
+    }
     if (result == FR_OK)
-        result = next_sd_import_folder(folder, "0:", write, changed, error, error_size);
+        result = next_sd_import_folder(folder, destination, program != NULL, false,
+                                       write, changed, error, error_size);
+    if (result == FR_OK && program)
+    {
+        char target[48];
+        FILINFO stamp = {0};
+        WIN32_FILE_ATTRIBUTE_DATA info;
+        FILETIME local;
+        snprintf(target, sizeof(target), "%s/game.nex", destination);
+        if (!GetFileAttributesExW(program, GetFileExInfoStandard, &info) ||
+            !FileTimeToLocalFileTime(&info.ftLastWriteTime, &local) ||
+            !FileTimeToDosDateTime(&local, &stamp.fdate, &stamp.ftime))
+            result = FR_DISK_ERR;
+        else
+            result = next_sd_copy_host_file(program, target, &stamp);
+    }
     f_mount(NULL, "0:", 0);
     const int closed = fclose(next_sd_import_image);
     next_sd_import_image = NULL;
     if ((result != FR_OK || closed != 0) && error[0] == '\0')
         snprintf(error, error_size, "Could not synchronize the Next SD folder (FAT error %d).", (int)result);
     return result == FR_OK && closed == 0;
+}
+
+bool next_sd_stage_nex(const char *image, const char *program,
+                       char *guest_path, size_t capacity, char *error, size_t error_size)
+{
+    wchar_t image_w[MAX_PATH], path[MAX_PATH], absolute[MAX_PATH];
+    wchar_t *name = NULL;
+    bool changed = false;
+    if (!MultiByteToWideChar(CP_ACP, 0, image, -1, image_w, MAX_PATH) ||
+        !MultiByteToWideChar(CP_ACP, 0, program, -1, path, MAX_PATH))
+        goto invalid;
+    const DWORD length = GetFullPathNameW(path, MAX_PATH, absolute, &name);
+    if (!length || length >= MAX_PATH || !name || name <= absolute ||
+        GetFileAttributesW(absolute) == INVALID_FILE_ATTRIBUTES)
+        goto invalid;
+
+    /* Keep commands short and keyboard-safe, with a stable save directory
+       for each host path, including games with identical filenames. */
+    uint32_t id = 2166136261u;
+    for (DWORD i = 0; i < length; ++i)
+        id = (id ^ (uint32_t)towlower(absolute[i])) * 16777619u;
+    char destination[24];
+    snprintf(destination, sizeof(destination), "0:/n%08x", id);
+    if (snprintf(guest_path, capacity, "%s/game.nex", destination + 2) >= (int)capacity)
+        goto invalid;
+    wmemcpy(path, absolute, (size_t)(name - absolute));
+    path[name - absolute - 1] = 0;
+    return next_sd_sync_folder(image_w, path, true, &changed, absolute, destination, error, error_size);
+
+invalid:
+    snprintf(error, error_size, "Invalid or missing Next program path.");
+    return false;
 }
 
 /* ----- Export: files the guest created/updated on the card go back to the
@@ -651,7 +742,7 @@ bool next_sd_prepare_folder(
     }
     if (exists && !next_sd_export_image(image, folder, birth_override, error, error_size))
         return false;
-    if (exists && !next_sd_sync_folder(image, folder, false, &changed, error, error_size))
+    if (exists && !next_sd_sync_folder(image, folder, false, &changed, NULL, "0:", error, error_size))
         return false;
     if (exists && !changed)
         return true;
@@ -671,7 +762,7 @@ bool next_sd_prepare_folder(
     {
         /* A read-only boot template must still produce a writable card. */
         SetFileAttributesW(stage, FILE_ATTRIBUTE_NORMAL);
-        ok = next_sd_sync_folder(stage, folder, true, &changed, error, error_size);
+        ok = next_sd_sync_folder(stage, folder, true, &changed, NULL, "0:", error, error_size);
     }
     if (ok)
         ok = MoveFileExW(stage, image, MOVEFILE_WRITE_THROUGH | (exists ? MOVEFILE_REPLACE_EXISTING : 0)) != 0;

@@ -4688,6 +4688,22 @@ static bool app_load_media_path(
                      "This NEX image has no runnable entry point.");
             return false;
         }
+        /* Boot through NextZXOS so external games inherit the same DOS
+           state, open file handle and working directory as browser launches.
+           Never import host files onto a user-selected disk image. */
+        if (!app->next_sd_override && app->next_sd_folder_backed &&
+            app->next.sd_card.image != NULL)
+        {
+            next_sd_close(&app->next.sd_card);
+            const bool staged = next_sd_stage_nex(app->next_sd_image, path,
+                                                  sd_path, sizeof(sd_path),
+                                                  error_buffer, error_buffer_size);
+            if (!next_machine_open_sd_image(&app->next, app->next_sd_image, true,
+                                            error_buffer, error_buffer_size) || !staged)
+                return false;
+            return app_start_bundled_nex(hwnd, app, path, sd_path,
+                                         error_buffer, error_buffer_size);
+        }
         app->next.loader_active = false;
         next_machine_render_frame(&app->next);
         app_activate_next(hwnd, app);

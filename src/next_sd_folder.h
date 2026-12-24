@@ -4,6 +4,11 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+/* With the guest card closed, stage an external program and its game data.
+   Returns the short guest path for the NextZXOS command line. */
+bool next_sd_stage_nex(const char *image, const char *program,
+                       char *guest_path, size_t capacity, char *error, size_t error_size);
+
 /* The host folder is the canonical, user-visible SD card contents. The
    guest runs on a working FAT image at `image` (a cache beside the
    emulator settings, not a user-facing sdcard.img): preparing syncs in

@@ -225,6 +225,39 @@ int main(void)
              file_starts_with(aliased, 'N');
         remove(aliased);
     }
+    if (ok)
+    {
+        /* Open an external game twice, then check the guest directory by
+           exporting it. Unrelated documents must stay off the card. */
+        char game[MAX_PATH], asset[MAX_PATH], note[MAX_PATH], guest[MAX_PATH], again[MAX_PATH];
+        char exported[MAX_PATH], path[MAX_PATH];
+        const SYSTEMTIME old_time = {2020, 1, 1, 1, 12, 0, 0, 0};
+        snprintf(game, sizeof(game), "%s\\My game.nex", directory);
+        snprintf(asset, sizeof(asset), "%s\\Level.dat", directory);
+        snprintf(note, sizeof(note), "%s\\Private.txt", directory);
+        ok = make_boot_image(image) && set_file_times(image, &old_time, true) &&
+             !next_sd_stage_nex(image, game, guest, sizeof(guest), error, sizeof(error)) &&
+             write_host_file(game) && write_host_file(asset) && write_host_file(note) &&
+             next_sd_stage_nex(image, game, guest, sizeof(guest), error, sizeof(error)) &&
+             next_sd_stage_nex(image, game, again, sizeof(again), error, sizeof(error)) &&
+             strcmp(guest, again) == 0 && strstr(guest, "/game.nex") != NULL &&
+             next_sd_export_folder(folder, image, error, sizeof(error));
+        if (ok)
+        {
+            *strrchr(guest, '/') = 0;
+            snprintf(exported, sizeof(exported), "%s\\%s", folder, guest + 1);
+            snprintf(path, sizeof(path), "%s\\game.nex", exported);
+            ok = file_starts_with(path, 'N');
+            remove(path);
+            snprintf(path, sizeof(path), "%s\\Level.dat", exported);
+            ok = ok && file_starts_with(path, 'N');
+            remove(path);
+            ok = ok && _rmdir(exported) == 0;
+        }
+        remove(game);
+        remove(asset);
+        remove(note);
+    }
     if (!ok)
         fprintf(stderr, "Next SD folder test failed: %s\n", error);
     else
